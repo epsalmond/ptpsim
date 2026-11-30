@@ -72,6 +72,8 @@ A single `ConfigStore`, built once from the bundled manifest YAML, then queried:
 | `pcss_rendezvous(connection)` + `build_pcss_discovery` / `parse_pcss_notify` / `build_pcss_callback_ack` / `build_pcss_init` | typed discovery-target, callback/knock, expected camera identity, and retry policy plus byte-exact PCSS packet codecs. The host supplies the route-selected local IPv4 address, initiator GUID, and friendly name. The camera may keep its callback TCP socket open: stop after receiving the rendezvous record's exact manifest-rendered terminator bytes, including the final CRLF, then pass the accumulated payload to `parse_pcss_notify`. `NOTIFY` supplies the camera address and command port; neither is inferred from a captured default. When the rendezvous record supplies `camera_name`, match it to the parsed typed `CAMERANAME` before acknowledging the callback or opening the command endpoint. |
 | `run_pcss_auto_establishment` / `run_pcss_known_address_establishment` | Rust-owned PCSS discovery and establishment. Auto-discovery uses the first recognized broadcast callback directly; when manifest policy permits, an unavailable command endpoint or first Init transport attempt triggers one fresh rendezvous to the learned address by unicast. Known-address establishment starts with explicit unicast. The host implements raw socket I/O through `PcssExecutorTransport`; `next_callback` returns a typed `PcssCallback` containing the TCP peer IPv4 and payload. |
 | `run_pcss_known_address_establishment_observed` | Known-address establishment with optional typed `PcssEstablishmentObserver` progress. |
+| `pcss_auto_callback_terminator(store)` | Complete TCP callback terminator from the same unambiguous manufacturer family policy used in auto establishment. |
+| `run_pcss_auto_establishment_observed` | Auto establishment with typed `PcssAutoEstablishmentObserver` progress for the broadcast and recovery-unicast phases. |
 | `open_ptp_ip_session(store, connection, transport)` / `close_ptp_ip_session(store, connection, transport)` | Rust-owned session bootstrap and teardown on a host-owned PTP/IP command socket after Init acknowledgement. |
 | `inspect_buffered_ptp_ip_frame_prefix(prefix)` | the required prefix size or the declared frame length for a buffered PTP/IP TCP receive, including init, command, and event frames. A per-frame limit applies before the host reads or allocates the body. |
 | `decode_init_command_response(packet)` | a typed response for canonical standard PTP/IP Ack/InitFail packets and the fixed-width 68-byte PCSS Ack. `Acknowledged.protocol_version` is `Some(version)` for standard Ack and `None` for PCSS, whose wire shape omits that field. The InitFail reason drives manifest-owned retry policy; consumers do not inspect packet-type literals or offsets. |
@@ -254,15 +256,28 @@ canonical JSON leaves so foreign bindings do not invent a second value grammar.
    `terminalName` supplied during pairing; do not synthesize a second PCSS-only
    friendly name.
 
-   The observed known-address entry point reports discovery attempt start and
+   Before automatic discovery, use `pcss_auto_callback_terminator` to set up
+   the callback stream reader. Its bytes include the final CRLF, so the host
+   can return the full callback without waiting for EOF or a NUL. The lookup
+   requires the same unambiguous family PCSS policy as automatic discovery.
+   The observed executor reuses this listener and delimiter for recovery
+   unicast. If the recognized connection specifies a different callback
+   port or protocol, the observed executor returns `UnknownPlan` before
+   sending a recovery knock.
+
+   The observed entry points report discovery attempt start and
    completion, including the actual retry disposition. `CallbackReceiveFailed`
-   covers errors from the receive operation or its deadline clock. Callback receipt means
-   the callback won the executor's deadline race. The accepted callback event
+   covers errors from the receive operation or its deadline clock. Callback
+   receipt means the callback won the executor's deadline race. The accepted callback event
    follows protocol and peer validation, before acknowledgment. The
    command-open event follows successful TCP connect, before Init. Both carry
-   the advertised command port. Use the known target address passed to the
-   executor to correlate stages. The observer runs synchronously at each
-   transition, so keep callbacks short and use a monotonic clock for timing.
+   the advertised command port. In automatic discovery, acceptance also
+   follows model recognition, and each event identifies its broadcast or
+   recovery-unicast phase. Attempt counts start at one within each phase.
+   The successful auto-establishment outcome supplies the camera address.
+   Known-address callers already have the target used to correlate stages.
+   The observer runs synchronously at each transition. Keep callbacks short
+   and use a monotonic clock for timing.
    Dropping an in-flight discovery attempt reports cancellation when Rust
    disposes of the future. Swift hosts using UniFFI 0.31.1 also cancel their I/O
    to end a pending call.

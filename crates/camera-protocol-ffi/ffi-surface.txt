@@ -1526,6 +1526,10 @@ enum OperationKind
 enum PayloadForm
   case RecordStream
 
+enum PcssAutoEstablishmentPhase
+  case Broadcast
+  case RecoveryUnicast
+
 enum PcssDiscoveryAttemptOutcome
   case SendFailed
   case CallbackTimeout
@@ -1889,6 +1893,9 @@ object ConfigStore
 object ConnectionActivityObserver callback_trait
   method on_activity(event: ConnectionActivityEvent)
 
+object PcssAutoEstablishmentObserver callback_trait
+  method record_pcss_auto_establishment_progress(phase: PcssAutoEstablishmentPhase, event: PcssEstablishmentProgress)
+
 object PcssEstablishmentObserver callback_trait
   method record_pcss_establishment_progress(event: PcssEstablishmentProgress)
 
@@ -2000,6 +2007,8 @@ fn parse_record_stream(payload: Bytes, info: PayloadInfo) throws(CodecError) -> 
 
 fn parse_response(framing: PtpFraming, packet: Bytes) throws(CodecError) -> ResponseFrame
 
+fn pcss_auto_callback_terminator(store: ConfigStore) throws(PcssExecutorError) -> Bytes
+
 fn record_stream_value(stream: RecordStreamResult, member: u16) -> Option<PtpValue>
 
 fn run_ble_action(store: ConfigStore, model: String, action: String, transport: BleExecutorTransport, observer: StepObserver, initial_scope: Vec<KeyValue>, runtime_params: Vec<KeyValue>) async throws(ExecutorError) -> ExecutionOutcome
@@ -2021,6 +2030,8 @@ fn run_mode_entry_txn(store: ConfigStore, connection: String, from: Option<Strin
 fn run_mode_reestablishment_exit(store: ConfigStore, connection: String, from: Option<String>, to: String, transport: PtpExecutorTransport, observer: StepObserver, activity_observer: ConnectionActivityObserver, runtime_params: Vec<PtpRuntimeValue>) async throws(PtpExecutorError) -> PtpExecutionOutcome
 
 fn run_pcss_auto_establishment(store: ConfigStore, broadcast_ipv4: String, callback_ipv4: String, initiator_guid: Bytes, friendly_name: String, transport: PcssExecutorTransport, activity_observer: Option<ConnectionActivityObserver>) async throws(PcssExecutorError) -> PcssEstablishmentOutcome
+
+fn run_pcss_auto_establishment_observed(store: ConfigStore, broadcast_ipv4: String, callback_ipv4: String, initiator_guid: Bytes, friendly_name: String, transport: PcssExecutorTransport, progress_observer: Option<PcssAutoEstablishmentObserver>) async throws(PcssExecutorError) -> PcssEstablishmentOutcome
 
 fn run_pcss_known_address_establishment(store: ConfigStore, model: String, connection: String, camera_ipv4: String, callback_ipv4: String, initiator_guid: Bytes, friendly_name: String, transport: PcssExecutorTransport, activity_observer: Option<ConnectionActivityObserver>) async throws(PcssExecutorError) -> PcssEstablishmentOutcome
 

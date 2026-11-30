@@ -114,3 +114,29 @@ func observeKnownAddressPcssBindingShape(
         progressObserver: PcssEstablishmentObserverStub()
     )
 }
+
+final class PcssAutoEstablishmentObserverStub: PcssAutoEstablishmentObserver {
+    func recordPcssAutoEstablishmentProgress(
+        phase: PcssAutoEstablishmentPhase, event: PcssEstablishmentProgress
+    ) {
+        switch phase {
+        case .broadcast, .recoveryUnicast:
+            PcssEstablishmentObserverStub().recordPcssEstablishmentProgress(event: event)
+        }
+    }
+}
+
+func observeAutoPcssBindingShape(
+    _ store: ConfigStore, transport: any PcssExecutorTransport
+) async throws -> PcssEstablishmentOutcome {
+    let _: Data = try pcssAutoCallbackTerminator(store: store)
+    return try await runPcssAutoEstablishmentObserved(
+        store: store,
+        broadcastIpv4: "192.0.2.255",
+        callbackIpv4: "192.0.2.10",
+        initiatorGuid: Data(repeating: 0, count: 16),
+        friendlyName: "Fixture",
+        transport: transport,
+        progressObserver: PcssAutoEstablishmentObserverStub()
+    )
+}

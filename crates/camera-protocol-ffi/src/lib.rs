@@ -35,8 +35,10 @@ pub use ptp_executor::{
 };
 pub mod pcss_executor;
 pub use pcss_executor::{
-    run_pcss_auto_establishment, run_pcss_known_address_establishment,
-    run_pcss_known_address_establishment_observed, PcssCallback, PcssDiscoveryAttemptOutcome,
+    pcss_auto_callback_terminator, run_pcss_auto_establishment,
+    run_pcss_auto_establishment_observed, run_pcss_known_address_establishment,
+    run_pcss_known_address_establishment_observed, PcssAutoEstablishmentObserver,
+    PcssAutoEstablishmentPhase, PcssCallback, PcssDiscoveryAttemptOutcome,
     PcssDiscoveryRetryDisposition, PcssEstablishmentObserver, PcssEstablishmentOutcome,
     PcssEstablishmentProgress, PcssExecutorError, PcssExecutorTransport,
 };
