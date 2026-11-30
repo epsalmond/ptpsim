@@ -12,11 +12,7 @@ use std::sync::Arc;
 use futures_util::future::{select, Either};
 use ptp_core::{PtpCodec, PtpIpPacket};
 
-use crate::executor::ActiveActivity;
-use crate::{
-    ConfigStore, ConnectionActivityFailure, ConnectionActivityObserver, ConnectionActivityRetry,
-    ExecutorStepFailureKind, Recognition, TransportError,
-};
+use crate::{ConfigStore, ConnectionActivityObserver, Recognition, TransportError};
 
 #[uniffi::export(with_foreign)]
 #[async_trait::async_trait]
@@ -70,6 +66,52 @@ pub struct PcssEstablishmentOutcome {
     pub responder_name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PcssDiscoveryAttemptOutcome {
+    SendFailed,
+    CallbackTimeout,
+    CallbackReceiveFailed,
+    CallbackRejected,
+    CallbackAccepted,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PcssDiscoveryRetryDisposition {
+    NotApplicable,
+    Scheduled,
+    Exhausted,
+    Terminal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum PcssEstablishmentProgress {
+    DiscoveryAttemptStarted {
+        ordinal: u32,
+        limit: u32,
+    },
+    DiscoveryAttemptFinished {
+        ordinal: u32,
+        limit: u32,
+        outcome: PcssDiscoveryAttemptOutcome,
+        retry_disposition: PcssDiscoveryRetryDisposition,
+    },
+    CallbackAccepted {
+        command_port: u16,
+    },
+    CommandOpened {
+        command_port: u16,
+    },
+}
+
+/// Synchronous protocol progress for one known-address establishment.
+/// Keep callbacks short. Cancellation is delivered when Rust drops an
+/// unfinished discovery attempt.
+#[uniffi::export(with_foreign)]
+pub trait PcssEstablishmentObserver: Send + Sync {
+    fn record_pcss_establishment_progress(&self, event: PcssEstablishmentProgress);
+}
+
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum PcssExecutorError {
     #[error("unknown PCSS establishment plan: {detail}")]
@@ -113,6 +155,7 @@ pub async fn run_pcss_auto_establishment(
     transport: Arc<dyn PcssExecutorTransport>,
     activity_observer: Option<Arc<dyn ConnectionActivityObserver>>,
 ) -> Result<PcssEstablishmentOutcome, PcssExecutorError> {
+    let _ = activity_observer;
     let broadcast = parse_ipv4(&broadcast_ipv4)?;
     let callback = parse_ipv4(&callback_ipv4)?;
     let init = build_init(initiator_guid, callback, &friendly_name)?;
@@ -175,12 +218,6 @@ pub async fn run_pcss_auto_establishment(
             } => {
                 acknowledge_callback(&transport).await?;
                 let plan = connection_plan(&store, &model, &connection)?;
-                // Connection-level host activities are emitted by the
-                // socket-owning host; this executor must never synthesize
-                // their lifecycle events.
-                let _ = activity_observer;
-                let mut activity = None;
-
                 match establish_endpoint(
                     model.clone(),
                     connection.clone(),
@@ -189,18 +226,17 @@ pub async fn run_pcss_auto_establishment(
                     &plan.retries,
                     plan.knock.connect_timeout_ms,
                     &transport,
-                    &mut activity,
+                    None,
                     true,
                 )
                 .await
                 {
-                    Ok(outcome) => return succeed_activity(activity, outcome),
+                    Ok(outcome) => return Ok(outcome),
                     Err(first)
                         if first.recovery_eligible
                             && plan.knock.discovery_targets.retry_discovered_unicast =>
                     {
-                        record_retry(&mut activity, 2, 2, executor_failure_kind(&first.error));
-                        let recovered = match acquire_explicit_callback(
+                        let recovered = acquire_explicit_callback(
                             &store,
                             &model,
                             &connection,
@@ -208,14 +244,10 @@ pub async fn run_pcss_auto_establishment(
                             &plan.knock,
                             callback,
                             &transport,
-                            &mut activity,
+                            None,
                         )
-                        .await
-                        {
-                            Ok(recovered) => recovered,
-                            Err(error) => return fail_activity(activity, error),
-                        };
-                        return match establish_endpoint(
+                        .await?;
+                        return establish_endpoint(
                             model,
                             connection,
                             recovered,
@@ -223,16 +255,13 @@ pub async fn run_pcss_auto_establishment(
                             &plan.retries,
                             plan.knock.connect_timeout_ms,
                             &transport,
-                            &mut activity,
+                            None,
                             false,
                         )
                         .await
-                        {
-                            Ok(outcome) => succeed_activity(activity, outcome),
-                            Err(error) => fail_activity(activity, error.error),
-                        };
+                        .map_err(|error| error.error);
                     }
-                    Err(error) => return fail_activity(activity, error.error),
+                    Err(error) => return Err(error.error),
                 }
             }
             Recognition::NoMatch | Recognition::Disambiguate { .. } => {
@@ -257,21 +286,43 @@ pub async fn run_pcss_known_address_establishment(
     transport: Arc<dyn PcssExecutorTransport>,
     activity_observer: Option<Arc<dyn ConnectionActivityObserver>>,
 ) -> Result<PcssEstablishmentOutcome, PcssExecutorError> {
+    let _ = activity_observer;
+    run_pcss_known_address_establishment_observed(
+        store,
+        model,
+        connection,
+        camera_ipv4,
+        callback_ipv4,
+        initiator_guid,
+        friendly_name,
+        transport,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub async fn run_pcss_known_address_establishment_observed(
+    store: Arc<ConfigStore>,
+    model: String,
+    connection: String,
+    camera_ipv4: String,
+    callback_ipv4: String,
+    initiator_guid: Vec<u8>,
+    friendly_name: String,
+    transport: Arc<dyn PcssExecutorTransport>,
+    progress_observer: Option<Arc<dyn PcssEstablishmentObserver>>,
+) -> Result<PcssEstablishmentOutcome, PcssExecutorError> {
     let camera = parse_ipv4(&camera_ipv4)?;
     let callback = parse_ipv4(&callback_ipv4)?;
     let init = build_init(initiator_guid, callback, &friendly_name)?;
     let plan = connection_plan(&store, &model, &connection)?;
-    // Connection-level activities are host checkpoints owned by the foreign
-    // socket/session lifecycle, not executor spans.
-    let _ = activity_observer;
-    let mut activity = None;
-    if let Err(error) = transport
+    transport
         .bind_callback_listener(plan.knock.callback_port)
-        .await
-    {
-        return fail_activity(activity, error.into());
-    }
-    let notify = match acquire_explicit_callback(
+        .await?;
+    let observer = progress_observer.as_deref();
+    let notify = acquire_explicit_callback(
         &store,
         &model,
         &connection,
@@ -279,14 +330,10 @@ pub async fn run_pcss_known_address_establishment(
         &plan.knock,
         callback,
         &transport,
-        &mut activity,
+        observer,
     )
-    .await
-    {
-        Ok(notify) => notify,
-        Err(error) => return fail_activity(activity, error),
-    };
-    match establish_endpoint(
+    .await?;
+    establish_endpoint(
         model,
         connection,
         notify,
@@ -294,13 +341,78 @@ pub async fn run_pcss_known_address_establishment(
         &plan.retries,
         plan.knock.connect_timeout_ms,
         &transport,
-        &mut activity,
+        observer,
         false,
     )
     .await
-    {
-        Ok(outcome) => succeed_activity(activity, outcome),
-        Err(error) => fail_activity(activity, error.error),
+    .map_err(|error| error.error)
+}
+
+struct DiscoveryAttempt<'a> {
+    observer: Option<&'a dyn PcssEstablishmentObserver>,
+    ordinal: u32,
+    limit: u32,
+}
+
+impl<'a> DiscoveryAttempt<'a> {
+    fn start(
+        observer: Option<&'a dyn PcssEstablishmentObserver>,
+        ordinal: u32,
+        limit: u32,
+    ) -> Self {
+        if let Some(observer) = observer {
+            observer.record_pcss_establishment_progress(
+                PcssEstablishmentProgress::DiscoveryAttemptStarted { ordinal, limit },
+            );
+        }
+        Self {
+            observer,
+            ordinal,
+            limit,
+        }
+    }
+
+    fn finish_retryable(self, outcome: PcssDiscoveryAttemptOutcome) {
+        let disposition = if self.ordinal < self.limit {
+            PcssDiscoveryRetryDisposition::Scheduled
+        } else {
+            PcssDiscoveryRetryDisposition::Exhausted
+        };
+        self.finish(outcome, disposition);
+    }
+
+    fn finish(
+        mut self,
+        outcome: PcssDiscoveryAttemptOutcome,
+        disposition: PcssDiscoveryRetryDisposition,
+    ) {
+        self.report(outcome, disposition);
+    }
+
+    fn report(
+        &mut self,
+        outcome: PcssDiscoveryAttemptOutcome,
+        retry_disposition: PcssDiscoveryRetryDisposition,
+    ) {
+        if let Some(observer) = self.observer.take() {
+            observer.record_pcss_establishment_progress(
+                PcssEstablishmentProgress::DiscoveryAttemptFinished {
+                    ordinal: self.ordinal,
+                    limit: self.limit,
+                    outcome,
+                    retry_disposition,
+                },
+            );
+        }
+    }
+}
+
+impl Drop for DiscoveryAttempt<'_> {
+    fn drop(&mut self) {
+        self.report(
+            PcssDiscoveryAttemptOutcome::Cancelled,
+            PcssDiscoveryRetryDisposition::Terminal,
+        );
     }
 }
 
@@ -365,14 +477,21 @@ async fn acquire_explicit_callback(
     knock: &camera_config::PcssKnock,
     callback: Ipv4Addr,
     transport: &Arc<dyn PcssExecutorTransport>,
-    activity: &mut Option<ActiveActivity>,
+    observer: Option<&dyn PcssEstablishmentObserver>,
 ) -> Result<protocol_primitives::PcssNotify, PcssExecutorError> {
+    use PcssDiscoveryAttemptOutcome as Outcome;
+    use PcssDiscoveryRetryDisposition as Retry;
+
     let discovery = protocol_primitives::pcss_discovery_message(callback, &knock.protocol);
-    for attempt in 1..=knock.max_attempts {
-        transport
+    for ordinal in 1..=knock.max_attempts {
+        let attempt = DiscoveryAttempt::start(observer, ordinal, knock.max_attempts);
+        if let Err(error) = transport
             .send_discovery(camera.to_string(), knock.knock_port, discovery.clone())
             .await
-            .map_err(PcssExecutorError::from)?;
+        {
+            attempt.finish(Outcome::SendFailed, Retry::Terminal);
+            return Err(error.into());
+        }
         let callback_payload = match with_deadline_source(
             transport,
             knock.retry_interval_ms,
@@ -382,17 +501,13 @@ async fn acquire_explicit_callback(
         {
             Ok(payload) => payload,
             Err(error) if error.callback_timed_out() => {
-                if attempt < knock.max_attempts {
-                    record_retry(
-                        activity,
-                        attempt.saturating_add(1),
-                        knock.max_attempts,
-                        ExecutorStepFailureKind::DeadlineExceeded,
-                    );
-                }
+                attempt.finish_retryable(Outcome::CallbackTimeout);
                 continue;
             }
-            Err(error) => return Err(error.into_executor("unicast callback")),
+            Err(error) => {
+                attempt.finish(Outcome::CallbackReceiveFailed, Retry::Terminal);
+                return Err(error.into_executor("unicast callback"));
+            }
         };
         let notify = match protocol_primitives::parse_pcss_notify(
             &callback_payload.payload,
@@ -400,6 +515,7 @@ async fn acquire_explicit_callback(
         ) {
             Ok(notify) => notify,
             Err(_) => {
+                attempt.finish_retryable(Outcome::CallbackRejected);
                 let _ = transport.close_callback_connection().await;
                 continue;
             }
@@ -407,21 +523,28 @@ async fn acquire_explicit_callback(
         let peer = match parse_ipv4(&callback_payload.peer_ipv4) {
             Ok(peer) => peer,
             Err(error) => {
+                attempt.finish(Outcome::CallbackRejected, Retry::Terminal);
                 let _ = transport.close_callback_connection().await;
                 return Err(error);
             }
         };
-        if peer != camera || notify.camera_address != camera {
+        if peer != camera
+            || notify.camera_address != camera
+            || !matches_model(store, model, connection, &notify)
+        {
+            attempt.finish(Outcome::CallbackRejected, Retry::Terminal);
             let _ = transport.close_callback_connection().await;
             return Err(PcssExecutorError::IdentityMismatch {
                 model: model.into(),
             });
         }
-        if !matches_model(store, model, connection, &notify) {
-            let _ = transport.close_callback_connection().await;
-            return Err(PcssExecutorError::IdentityMismatch {
-                model: model.into(),
-            });
+        attempt.finish(Outcome::CallbackAccepted, Retry::NotApplicable);
+        if let Some(observer) = observer {
+            observer.record_pcss_establishment_progress(
+                PcssEstablishmentProgress::CallbackAccepted {
+                    command_port: notify.command_port,
+                },
+            );
         }
         acknowledge_callback(transport).await?;
         return Ok(notify);
@@ -507,7 +630,7 @@ async fn establish_endpoint(
     retries: &camera_config::InitRetries,
     connect_timeout_ms: u32,
     transport: &Arc<dyn PcssExecutorTransport>,
-    activity: &mut Option<ActiveActivity>,
+    observer: Option<&dyn PcssEstablishmentObserver>,
     permit_recovery: bool,
 ) -> Result<PcssEstablishmentOutcome, EndpointAttemptError> {
     let connected = with_deadline_source(
@@ -520,6 +643,12 @@ async fn establish_endpoint(
         let recovery_eligible = permit_recovery && error.endpoint_eligible();
         let error = error.into_executor("command endpoint connect");
         return Err(finish_failed_endpoint(transport, error, recovery_eligible).await);
+    }
+
+    if let Some(observer) = observer {
+        observer.record_pcss_establishment_progress(PcssEstablishmentProgress::CommandOpened {
+            command_port: notify.command_port,
+        });
     }
 
     for init_attempt in 0..=retries.max {
@@ -570,12 +699,6 @@ async fn establish_endpoint(
                         camera_config::parse_hex_u32(configured).is_some_and(|code| code == reason)
                     }) =>
             {
-                record_retry(
-                    activity,
-                    init_attempt.saturating_add(2),
-                    retries.max.saturating_add(1),
-                    ExecutorStepFailureKind::ConditionRejected,
-                );
                 if let Err(error) = transport.sleep(retries.backoff_ms).await {
                     let _ = transport.close_command_connection().await;
                     return Err(EndpointAttemptError::terminal(error.into()));
@@ -651,51 +774,6 @@ fn select_auto_discovery_policy(
         });
     }
     Ok(policy.clone())
-}
-
-fn record_retry(
-    activity: &mut Option<ActiveActivity>,
-    ordinal: u32,
-    limit: u32,
-    kind: ExecutorStepFailureKind,
-) {
-    if let Some(activity) = activity {
-        activity.retry(ConnectionActivityRetry {
-            ordinal,
-            limit,
-            failure: ConnectionActivityFailure::without_context(kind),
-        });
-    }
-}
-
-fn fail_activity<T>(
-    activity: Option<ActiveActivity>,
-    error: PcssExecutorError,
-) -> Result<T, PcssExecutorError> {
-    if let Some(activity) = activity {
-        activity.fail(ConnectionActivityFailure::without_context(
-            executor_failure_kind(&error),
-        ));
-    }
-    Err(error)
-}
-
-fn executor_failure_kind(error: &PcssExecutorError) -> ExecutorStepFailureKind {
-    if matches!(error, PcssExecutorError::DeadlineExceeded { .. }) {
-        ExecutorStepFailureKind::DeadlineExceeded
-    } else {
-        ExecutorStepFailureKind::Other
-    }
-}
-
-fn succeed_activity(
-    activity: Option<ActiveActivity>,
-    outcome: PcssEstablishmentOutcome,
-) -> Result<PcssEstablishmentOutcome, PcssExecutorError> {
-    if let Some(activity) = activity {
-        activity.succeed();
-    }
-    Ok(outcome)
 }
 
 fn parse_ipv4(value: &str) -> Result<Ipv4Addr, PcssExecutorError> {

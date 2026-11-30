@@ -84,3 +84,33 @@ func retryBindingShape() -> Step {
         failureContext: ["detail"]
     )
 }
+
+final class PcssEstablishmentObserverStub: PcssEstablishmentObserver {
+    func recordPcssEstablishmentProgress(event: PcssEstablishmentProgress) {
+        switch event {
+        case .discoveryAttemptStarted:
+            return
+        case .discoveryAttemptFinished(_, _, let outcome, let retry):
+            let _: PcssDiscoveryAttemptOutcome = outcome
+            let _: PcssDiscoveryRetryDisposition = retry
+        case .callbackAccepted(let port), .commandOpened(let port):
+            let _: UInt16 = port
+        }
+    }
+}
+
+func observeKnownAddressPcssBindingShape(
+    _ store: ConfigStore, transport: any PcssExecutorTransport
+) async throws -> PcssEstablishmentOutcome {
+    try await runPcssKnownAddressEstablishmentObserved(
+        store: store,
+        model: "fixture",
+        connection: "command",
+        cameraIpv4: "192.0.2.44",
+        callbackIpv4: "192.0.2.10",
+        initiatorGuid: Data(repeating: 0, count: 16),
+        friendlyName: "Fixture",
+        transport: transport,
+        progressObserver: PcssEstablishmentObserverStub()
+    )
+}

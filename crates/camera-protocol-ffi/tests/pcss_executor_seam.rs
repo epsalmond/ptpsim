@@ -3,9 +3,11 @@ use std::sync::{Arc, Mutex};
 
 use camera_config::{CapabilitySubject, ObservationLine};
 use camera_protocol_ffi::{
-    run_pcss_auto_establishment, run_pcss_known_address_establishment, ConfigStore,
-    ConnectionActivityEvent, ConnectionActivityObserver, KeyValue, PcssCallback, PcssExecutorError,
-    PcssExecutorTransport, TransportError,
+    run_pcss_auto_establishment, run_pcss_known_address_establishment,
+    run_pcss_known_address_establishment_observed, ConfigStore, ConnectionActivityEvent,
+    ConnectionActivityObserver, KeyValue, PcssCallback, PcssDiscoveryAttemptOutcome,
+    PcssDiscoveryRetryDisposition, PcssEstablishmentObserver, PcssEstablishmentProgress,
+    PcssExecutorError, PcssExecutorTransport, TransportError,
 };
 use futures::executor::block_on;
 use ptp_core::{InitFail, PtpCodec, PtpIpPacket};
@@ -21,6 +23,9 @@ const GENERIC_BODY: &str =
 struct State {
     callbacks: VecDeque<PcssCallback>,
     callback_errors: VecDeque<TransportError>,
+    discovery_error: Option<TransportError>,
+    pending_callbacks: u32,
+    pending_clock: bool,
     command_replies: VecDeque<Result<Vec<u8>, TransportError>>,
     discoveries: Vec<(String, u16, Vec<u8>)>,
     callback_replies: Vec<Vec<u8>>,
@@ -63,15 +68,23 @@ impl PcssExecutorTransport for FakeTransport {
         destination_port: u16,
         payload: Vec<u8>,
     ) -> Result<(), TransportError> {
-        self.0
-            .lock()
-            .unwrap()
+        let mut state = self.0.lock().unwrap();
+        state
             .discoveries
             .push((destination_ipv4, destination_port, payload));
-        Ok(())
+        state.discovery_error.take().map_or(Ok(()), Err)
     }
 
     async fn next_callback(&self) -> Result<PcssCallback, TransportError> {
+        let pending = {
+            let mut state = self.0.lock().unwrap();
+            let pending = state.pending_callbacks > 0;
+            state.pending_callbacks = state.pending_callbacks.saturating_sub(1);
+            pending
+        };
+        if pending {
+            return std::future::pending().await;
+        }
         let mut state = self.0.lock().unwrap();
         if let Some(error) = state.callback_errors.pop_front() {
             return Err(error);
@@ -143,12 +156,14 @@ impl PcssExecutorTransport for FakeTransport {
     }
 
     async fn sleep(&self, _ms: u32) -> Result<(), TransportError> {
-        self.0
-            .lock()
-            .unwrap()
-            .sleep_errors
-            .pop_front()
-            .map_or(Ok(()), Err)
+        let (pending, error) = {
+            let mut state = self.0.lock().unwrap();
+            (state.pending_clock, state.sleep_errors.pop_front())
+        };
+        if pending {
+            return std::future::pending().await;
+        }
+        error.map_or(Ok(()), Err)
     }
 }
 
@@ -1032,4 +1047,206 @@ fn libgphoto2_parity_inventory_is_machine_reviewable() {
     assert_eq!(d20c["rows"].as_sequence().unwrap().len(), 4);
     assert_eq!(d20c["rows"][0]["provenance"], "wirePcssParity20260714");
     assert_eq!(d20c["rows"][2]["provenance"], "sdkPcssParity20260714");
+}
+
+#[derive(Default)]
+struct ProgressRecorder(Mutex<Vec<PcssEstablishmentProgress>>);
+
+impl PcssEstablishmentObserver for ProgressRecorder {
+    fn record_pcss_establishment_progress(&self, event: PcssEstablishmentProgress) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+async fn observe_known_address(
+    store: Arc<ConfigStore>,
+    transport: Arc<FakeTransport>,
+    observer: Arc<ProgressRecorder>,
+) -> Result<camera_protocol_ffi::PcssEstablishmentOutcome, PcssExecutorError> {
+    run_pcss_known_address_establishment_observed(
+        store,
+        "gfx100ii".into(),
+        "wireless-tether".into(),
+        "192.0.2.44".into(),
+        "192.0.2.10".into(),
+        vec![0x11; 16],
+        "host".into(),
+        transport,
+        Some(observer),
+    )
+    .await
+}
+
+fn started(ordinal: u32, limit: u32) -> PcssEstablishmentProgress {
+    PcssEstablishmentProgress::DiscoveryAttemptStarted { ordinal, limit }
+}
+
+fn finished(
+    ordinal: u32,
+    limit: u32,
+    outcome: PcssDiscoveryAttemptOutcome,
+    retry_disposition: PcssDiscoveryRetryDisposition,
+) -> PcssEstablishmentProgress {
+    PcssEstablishmentProgress::DiscoveryAttemptFinished {
+        ordinal,
+        limit,
+        outcome,
+        retry_disposition,
+    }
+}
+
+#[test]
+fn observed_discovery_retries_deadline_and_malformed_callback_then_accepts() {
+    use PcssDiscoveryAttemptOutcome::*;
+    use PcssDiscoveryRetryDisposition::*;
+    use PcssEstablishmentProgress::{CallbackAccepted as Accepted, CommandOpened};
+
+    let transport = Arc::new(FakeTransport::default());
+    {
+        let mut state = transport.0.lock().unwrap();
+        state.pending_callbacks = 1;
+        state.callbacks.push_back(PcssCallback {
+            peer_ipv4: "192.0.2.44".into(),
+            payload: vec![],
+        });
+        state.callbacks.push_back(notify("192.0.2.44", 17555));
+        state.command_replies.push_back(Ok(init_ack()));
+    }
+    let observer = Arc::new(ProgressRecorder::default());
+    let outcome = block_on(observe_known_address(
+        store(),
+        transport.clone(),
+        observer.clone(),
+    ))
+    .expect("observed establishment");
+    assert_eq!(outcome.command_port, 17555);
+    assert_eq!(
+        *observer.0.lock().unwrap(),
+        [
+            started(1, 15),
+            finished(1, 15, CallbackTimeout, Scheduled),
+            started(2, 15),
+            finished(2, 15, CallbackRejected, Scheduled),
+            started(3, 15),
+            finished(3, 15, CallbackAccepted, NotApplicable),
+            Accepted {
+                command_port: 17555
+            },
+            CommandOpened {
+                command_port: 17555
+            },
+        ]
+    );
+    let state = transport.0.lock().unwrap();
+    assert_eq!(state.discoveries.len(), 3);
+    assert_eq!(state.callback_closes, 2);
+    assert_eq!(state.command_connects, [("192.0.2.44".into(), 17555)]);
+}
+
+#[test]
+fn observed_discovery_reports_terminal_failures_before_endpoint_acceptance() {
+    use PcssDiscoveryAttemptOutcome::*;
+    use PcssDiscoveryRetryDisposition::*;
+
+    let io_error = || TransportError::Failed {
+        detail: "fixture I/O".into(),
+    };
+    let mut send_failure = State {
+        discovery_error: Some(io_error()),
+        ..State::default()
+    };
+    send_failure
+        .callbacks
+        .push_back(notify("192.0.2.44", 17555));
+    let receive_failure = State {
+        callback_errors: VecDeque::from([io_error()]),
+        ..State::default()
+    };
+    let identity_failure = State {
+        callbacks: VecDeque::from([notify_from("192.0.2.45", "192.0.2.44", "GFX100 II", 17555)]),
+        ..State::default()
+    };
+    for (state, result) in [
+        (send_failure, SendFailed),
+        (receive_failure, CallbackReceiveFailed),
+        (identity_failure, CallbackRejected),
+    ] {
+        let transport = Arc::new(FakeTransport(Mutex::new(state)));
+        let observer = Arc::new(ProgressRecorder::default());
+        assert!(block_on(observe_known_address(
+            store(),
+            transport.clone(),
+            observer.clone()
+        ))
+        .is_err());
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            [started(1, 15), finished(1, 15, result, Terminal)]
+        );
+        assert!(transport.0.lock().unwrap().command_connects.is_empty());
+    }
+}
+
+#[test]
+fn observed_discovery_distinguishes_exhausted_and_cancelled() {
+    use std::future::Future;
+    use std::task::Context;
+    use PcssDiscoveryAttemptOutcome::*;
+    use PcssDiscoveryRetryDisposition::*;
+
+    let store = store_with_body(&BODY.replace("maxAttempts: 15", "maxAttempts: 1"));
+    let observer = Arc::new(ProgressRecorder::default());
+    let transport = Arc::new(FakeTransport::default());
+    assert!(matches!(
+        block_on(observe_known_address(
+            store.clone(),
+            transport,
+            observer.clone()
+        )),
+        Err(PcssExecutorError::DiscoveryTimedOut)
+    ));
+    assert_eq!(
+        *observer.0.lock().unwrap(),
+        [started(1, 1), finished(1, 1, CallbackTimeout, Exhausted)]
+    );
+
+    let observer = Arc::new(ProgressRecorder::default());
+    let transport = Arc::new(FakeTransport(Mutex::new(State {
+        pending_callbacks: 1,
+        pending_clock: true,
+        ..State::default()
+    })));
+    let mut future = Box::pin(observe_known_address(store, transport, observer.clone()));
+    let mut context = Context::from_waker(futures::task::noop_waker_ref());
+    assert!(future.as_mut().poll(&mut context).is_pending());
+    assert_eq!(*observer.0.lock().unwrap(), [started(1, 1)]);
+    drop(future);
+    assert_eq!(
+        *observer.0.lock().unwrap(),
+        [started(1, 1), finished(1, 1, Cancelled, Terminal)]
+    );
+}
+
+#[test]
+fn observed_command_connect_failure_does_not_report_command_opened() {
+    use PcssDiscoveryAttemptOutcome::CallbackAccepted;
+    use PcssDiscoveryRetryDisposition::NotApplicable;
+
+    let observer = Arc::new(ProgressRecorder::default());
+    let transport = Arc::new(FakeTransport(Mutex::new(State {
+        callbacks: VecDeque::from([notify("192.0.2.44", 17555)]),
+        connect_errors: VecDeque::from([TransportError::NotConnected]),
+        ..State::default()
+    })));
+    assert!(block_on(observe_known_address(store(), transport, observer.clone())).is_err());
+    assert_eq!(
+        *observer.0.lock().unwrap(),
+        [
+            started(1, 15),
+            finished(1, 15, CallbackAccepted, NotApplicable),
+            PcssEstablishmentProgress::CallbackAccepted {
+                command_port: 17555
+            },
+        ]
+    );
 }
