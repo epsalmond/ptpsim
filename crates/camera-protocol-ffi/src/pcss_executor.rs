@@ -117,6 +117,36 @@ pub trait PcssEstablishmentObserver: Send + Sync {
     fn record_pcss_establishment_progress(&self, event: PcssEstablishmentProgress);
 }
 
+/// The rendezvous that owns an automatic establishment progress event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PcssAutoEstablishmentPhase {
+    Broadcast,
+    RecoveryUnicast,
+}
+
+/// Synchronous progress for automatic establishment. Attempt ordinals
+/// restart in the recovery phase. Keep callbacks short.
+#[uniffi::export(with_foreign)]
+pub trait PcssAutoEstablishmentObserver: Send + Sync {
+    fn record_pcss_auto_establishment_progress(
+        &self,
+        phase: PcssAutoEstablishmentPhase,
+        event: PcssEstablishmentProgress,
+    );
+}
+
+struct AutoProgress<'a> {
+    observer: &'a dyn PcssAutoEstablishmentObserver,
+    phase: PcssAutoEstablishmentPhase,
+}
+
+impl PcssEstablishmentObserver for AutoProgress<'_> {
+    fn record_pcss_establishment_progress(&self, event: PcssEstablishmentProgress) {
+        self.observer
+            .record_pcss_auto_establishment_progress(self.phase, event);
+    }
+}
+
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum PcssExecutorError {
     #[error("unknown PCSS establishment plan: {detail}")]
@@ -149,6 +179,19 @@ impl From<TransportError> for PcssExecutorError {
     }
 }
 
+/// Return the complete TCP callback delimiter selected for automatic discovery,
+/// including the final CRLF. The host can return a callback as soon as this
+/// suffix arrives, without waiting for a NUL or socket closure.
+#[uniffi::export]
+pub fn pcss_auto_callback_terminator(
+    store: Arc<ConfigStore>,
+) -> Result<Vec<u8>, PcssExecutorError> {
+    let policy = select_auto_discovery_policy(manufacturer_index(&store)?)?;
+    Ok(protocol_primitives::pcss_notify_message_terminator(
+        &policy.protocol,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[uniffi::export]
 pub async fn run_pcss_auto_establishment(
@@ -161,26 +204,57 @@ pub async fn run_pcss_auto_establishment(
     activity_observer: Option<Arc<dyn ConnectionActivityObserver>>,
 ) -> Result<PcssEstablishmentOutcome, PcssExecutorError> {
     let _ = activity_observer;
+    run_pcss_auto_establishment_observed(
+        store,
+        broadcast_ipv4,
+        callback_ipv4,
+        initiator_guid,
+        friendly_name,
+        transport,
+        None,
+    )
+    .await
+}
+
+#[uniffi::export]
+pub async fn run_pcss_auto_establishment_observed(
+    store: Arc<ConfigStore>,
+    broadcast_ipv4: String,
+    callback_ipv4: String,
+    initiator_guid: Vec<u8>,
+    friendly_name: String,
+    transport: Arc<dyn PcssExecutorTransport>,
+    progress_observer: Option<Arc<dyn PcssAutoEstablishmentObserver>>,
+) -> Result<PcssEstablishmentOutcome, PcssExecutorError> {
+    use PcssDiscoveryAttemptOutcome as Outcome;
+    use PcssDiscoveryRetryDisposition as Retry;
+
     let broadcast = parse_ipv4(&broadcast_ipv4)?;
     let callback = parse_ipv4(&callback_ipv4)?;
     let init = build_init(initiator_guid, callback, &friendly_name)?;
-    let index = store
-        .inner
-        .index
-        .as_ref()
-        .ok_or_else(|| PcssExecutorError::UnknownPlan {
-            detail: "manufacturer index is not loaded".into(),
-        })?;
+    let index = manufacturer_index(&store)?;
     let policy = select_auto_discovery_policy(index)?;
+    let broadcast_progress = progress_observer.as_deref().map(|observer| AutoProgress {
+        observer,
+        phase: PcssAutoEstablishmentPhase::Broadcast,
+    });
+    let observer = broadcast_progress
+        .as_ref()
+        .map(|progress| progress as &dyn PcssEstablishmentObserver);
 
     transport
         .bind_callback_listener(policy.callback_port)
         .await?;
     let discovery = protocol_primitives::pcss_discovery_message(callback, &policy.protocol);
-    for _attempt in 1..=policy.discovery.max_attempts {
-        transport
+    for ordinal in 1..=policy.discovery.max_attempts {
+        let attempt = DiscoveryAttempt::start(observer, ordinal, policy.discovery.max_attempts);
+        if let Err(error) = transport
             .send_discovery(broadcast.to_string(), policy.knock_port, discovery.clone())
-            .await?;
+            .await
+        {
+            attempt.finish(Outcome::SendFailed, Retry::Terminal);
+            return Err(error.into());
+        }
         let payload = match with_deadline_source(
             &transport,
             policy.discovery.retry_interval_ms,
@@ -189,26 +263,34 @@ pub async fn run_pcss_auto_establishment(
         .await
         {
             Ok(payload) => payload,
-            Err(error) if error.callback_timed_out() => continue,
-            Err(error) => return Err(error.into_executor("discovery callback")),
+            Err(error) if error.callback_timed_out() => {
+                attempt.finish_retryable(Outcome::CallbackTimeout);
+                continue;
+            }
+            Err(error) => {
+                attempt.finish(Outcome::CallbackReceiveFailed, Retry::Terminal);
+                return Err(error.into_executor("discovery callback"));
+            }
         };
+        attempt.callback_received();
         let notify =
             match protocol_primitives::parse_pcss_notify(&payload.payload, &policy.protocol) {
                 Ok(notify) => notify,
                 Err(_) => {
-                    let _ = transport.close_callback_connection().await;
+                    attempt.reject_retryable(transport.as_ref()).await;
                     continue;
                 }
             };
         let peer = match parse_ipv4(&payload.peer_ipv4) {
             Ok(peer) => peer,
             Err(error) => {
+                attempt.finish(Outcome::CallbackRejected, Retry::Terminal);
                 let _ = transport.close_callback_connection().await;
                 return Err(error);
             }
         };
         if peer != notify.camera_address {
-            let _ = transport.close_callback_connection().await;
+            attempt.reject_retryable(transport.as_ref()).await;
             continue;
         }
         match crate::mfg_index::recognize_pcss(
@@ -221,6 +303,7 @@ pub async fn run_pcss_auto_establishment(
             Recognition::Candidate {
                 model, connection, ..
             } => {
+                attempt.accept(notify.command_port);
                 acknowledge_callback(&transport).await?;
                 let plan = connection_plan(&store, &model, &connection)?;
                 match establish_endpoint(
@@ -231,7 +314,7 @@ pub async fn run_pcss_auto_establishment(
                     &plan.retries,
                     plan.knock.connect_timeout_ms,
                     &transport,
-                    None,
+                    observer,
                     true,
                 )
                 .await
@@ -241,6 +324,14 @@ pub async fn run_pcss_auto_establishment(
                         if first.recovery_eligible
                             && plan.knock.discovery_targets.retry_discovered_unicast =>
                     {
+                        let recovery_progress =
+                            progress_observer.as_deref().map(|observer| AutoProgress {
+                                observer,
+                                phase: PcssAutoEstablishmentPhase::RecoveryUnicast,
+                            });
+                        let recovery_observer = recovery_progress
+                            .as_ref()
+                            .map(|progress| progress as &dyn PcssEstablishmentObserver);
                         let recovered = acquire_explicit_callback(
                             &store,
                             &model,
@@ -249,7 +340,7 @@ pub async fn run_pcss_auto_establishment(
                             &plan.knock,
                             callback,
                             &transport,
-                            None,
+                            recovery_observer,
                         )
                         .await?;
                         return establish_endpoint(
@@ -260,7 +351,7 @@ pub async fn run_pcss_auto_establishment(
                             &plan.retries,
                             plan.knock.connect_timeout_ms,
                             &transport,
-                            None,
+                            recovery_observer,
                             false,
                         )
                         .await
@@ -270,8 +361,7 @@ pub async fn run_pcss_auto_establishment(
                 }
             }
             Recognition::NoMatch | Recognition::Disambiguate { .. } => {
-                let _ = transport.close_callback_connection().await;
-                continue;
+                attempt.reject_retryable(transport.as_ref()).await;
             }
         }
     }
@@ -375,6 +465,35 @@ impl<'a> DiscoveryAttempt<'a> {
             ordinal,
             limit,
         }
+    }
+
+    fn callback_received(&self) {
+        if let Some(observer) = self.observer {
+            observer.record_pcss_establishment_progress(
+                PcssEstablishmentProgress::CallbackReceived {
+                    ordinal: self.ordinal,
+                    limit: self.limit,
+                },
+            );
+        }
+    }
+
+    fn accept(self, command_port: u16) {
+        let observer = self.observer;
+        self.finish(
+            PcssDiscoveryAttemptOutcome::CallbackAccepted,
+            PcssDiscoveryRetryDisposition::NotApplicable,
+        );
+        if let Some(observer) = observer {
+            observer.record_pcss_establishment_progress(
+                PcssEstablishmentProgress::CallbackAccepted { command_port },
+            );
+        }
+    }
+
+    async fn reject_retryable(self, transport: &dyn PcssExecutorTransport) {
+        let _ = transport.close_callback_connection().await;
+        self.finish_retryable(PcssDiscoveryAttemptOutcome::CallbackRejected);
     }
 
     fn finish_retryable(self, outcome: PcssDiscoveryAttemptOutcome) {
@@ -514,22 +633,14 @@ async fn acquire_explicit_callback(
                 return Err(error.into_executor("unicast callback"));
             }
         };
-        if let Some(observer) = observer {
-            observer.record_pcss_establishment_progress(
-                PcssEstablishmentProgress::CallbackReceived {
-                    ordinal,
-                    limit: knock.max_attempts,
-                },
-            );
-        }
+        attempt.callback_received();
         let notify = match protocol_primitives::parse_pcss_notify(
             &callback_payload.payload,
             &knock.protocol,
         ) {
             Ok(notify) => notify,
             Err(_) => {
-                let _ = transport.close_callback_connection().await;
-                attempt.finish_retryable(Outcome::CallbackRejected);
+                attempt.reject_retryable(transport.as_ref()).await;
                 continue;
             }
         };
@@ -551,14 +662,7 @@ async fn acquire_explicit_callback(
                 model: model.into(),
             });
         }
-        attempt.finish(Outcome::CallbackAccepted, Retry::NotApplicable);
-        if let Some(observer) = observer {
-            observer.record_pcss_establishment_progress(
-                PcssEstablishmentProgress::CallbackAccepted {
-                    command_port: notify.command_port,
-                },
-            );
-        }
+        attempt.accept(notify.command_port);
         acknowledge_callback(transport).await?;
         return Ok(notify);
     }
@@ -764,6 +868,18 @@ fn matches_model(
         Recognition::Candidate { model: matched_model, connection: matched_connection, .. }
             if matched_model == model && matched_connection == connection
     )
+}
+
+fn manufacturer_index(
+    store: &ConfigStore,
+) -> Result<&camera_config::index::ResolvedManufacturerIndex, PcssExecutorError> {
+    store
+        .inner
+        .index
+        .as_ref()
+        .ok_or_else(|| PcssExecutorError::UnknownPlan {
+            detail: "manufacturer index is not loaded".into(),
+        })
 }
 
 fn select_auto_discovery_policy(
