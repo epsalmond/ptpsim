@@ -70,6 +70,7 @@ pub struct PcssEstablishmentOutcome {
 pub enum PcssDiscoveryAttemptOutcome {
     SendFailed,
     CallbackTimeout,
+    /// The receive operation or its deadline clock failed while waiting.
     CallbackReceiveFailed,
     CallbackRejected,
     CallbackAccepted,
@@ -527,8 +528,8 @@ async fn acquire_explicit_callback(
         ) {
             Ok(notify) => notify,
             Err(_) => {
-                attempt.finish_retryable(Outcome::CallbackRejected);
                 let _ = transport.close_callback_connection().await;
+                attempt.finish_retryable(Outcome::CallbackRejected);
                 continue;
             }
         };

@@ -26,6 +26,7 @@ struct State {
     discovery_error: Option<TransportError>,
     pending_callbacks: u32,
     pending_clock: bool,
+    pending_callback_close: bool,
     command_replies: VecDeque<Result<Vec<u8>, TransportError>>,
     discoveries: Vec<(String, u16, Vec<u8>)>,
     callback_replies: Vec<Vec<u8>>,
@@ -104,7 +105,14 @@ impl PcssExecutorTransport for FakeTransport {
     }
 
     async fn close_callback_connection(&self) -> Result<(), TransportError> {
-        self.0.lock().unwrap().callback_closes += 1;
+        let pending = {
+            let mut state = self.0.lock().unwrap();
+            state.callback_closes += 1;
+            state.pending_callback_close
+        };
+        if pending {
+            return std::future::pending().await;
+        }
         Ok(())
     }
 
@@ -1266,6 +1274,70 @@ fn observed_command_connect_failure_does_not_report_command_opened() {
             PcssEstablishmentProgress::CallbackAccepted {
                 command_port: 17555
             },
+        ]
+    );
+}
+
+#[test]
+fn observed_discovery_cancelled_during_malformed_callback_cleanup() {
+    use std::future::Future;
+    use std::task::Context;
+    use PcssDiscoveryAttemptOutcome::Cancelled;
+    use PcssDiscoveryRetryDisposition::Terminal;
+
+    let observer = Arc::new(ProgressRecorder::default());
+    let transport = Arc::new(FakeTransport(Mutex::new(State {
+        callbacks: VecDeque::from([PcssCallback {
+            peer_ipv4: "192.0.2.44".into(),
+            payload: vec![],
+        }]),
+        pending_callback_close: true,
+        ..State::default()
+    })));
+    let mut future = Box::pin(observe_known_address(
+        store(),
+        transport.clone(),
+        observer.clone(),
+    ));
+    let mut context = Context::from_waker(futures::task::noop_waker_ref());
+    assert!(future.as_mut().poll(&mut context).is_pending());
+    assert_eq!(transport.0.lock().unwrap().callback_closes, 1);
+    drop(future);
+    assert_eq!(
+        *observer.0.lock().unwrap(),
+        [
+            started(1, 15),
+            PcssEstablishmentProgress::CallbackReceived {
+                ordinal: 1,
+                limit: 15
+            },
+            finished(1, 15, Cancelled, Terminal),
+        ]
+    );
+}
+
+#[test]
+fn observed_discovery_preserves_deadline_clock_error_as_terminal_wait_failure() {
+    use PcssDiscoveryAttemptOutcome::CallbackReceiveFailed;
+    use PcssDiscoveryRetryDisposition::Terminal;
+
+    let observer = Arc::new(ProgressRecorder::default());
+    let transport = Arc::new(FakeTransport(Mutex::new(State {
+        pending_callbacks: 1,
+        sleep_errors: VecDeque::from([TransportError::Failed {
+            detail: "fixture clock".into(),
+        }]),
+        ..State::default()
+    })));
+    assert!(matches!(
+        block_on(observe_known_address(store(), transport, observer.clone())),
+        Err(PcssExecutorError::Transport { detail }) if detail == "transport failure: fixture clock"
+    ));
+    assert_eq!(
+        *observer.0.lock().unwrap(),
+        [
+            started(1, 15),
+            finished(1, 15, CallbackReceiveFailed, Terminal)
         ]
     );
 }
