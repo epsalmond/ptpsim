@@ -1547,6 +1547,7 @@ enum PcssDiscoveryTarget
 enum PcssEstablishmentProgress
   case DiscoveryAttemptStarted(ordinal: u32, limit: u32)
   case DiscoveryAttemptFinished(ordinal: u32, limit: u32, outcome: PcssDiscoveryAttemptOutcome, retry_disposition: PcssDiscoveryRetryDisposition)
+  case CallbackReceived(ordinal: u32, limit: u32)
   case CallbackAccepted(command_port: u16)
   case CommandOpened(command_port: u16)
 

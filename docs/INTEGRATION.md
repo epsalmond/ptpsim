@@ -255,14 +255,16 @@ canonical JSON leaves so foreign bindings do not invent a second value grammar.
    friendly name.
 
    The observed known-address entry point reports discovery attempt start and
-   completion, including the actual retry disposition. The accepted callback
-   event follows protocol and peer validation, before acknowledgment. The
+   completion, including the actual retry disposition. Callback receipt means
+   the callback won the executor's deadline race. The accepted callback event
+   follows protocol and peer validation, before acknowledgment. The
    command-open event follows successful TCP connect, before Init. Both carry
    the advertised command port. Use the known target address passed to the
    executor to correlate stages. The observer runs synchronously at each
    transition, so keep callbacks short and use a monotonic clock for timing.
    Dropping an in-flight discovery attempt reports cancellation when Rust
-   disposes of the future.
+   disposes of the future. Swift task cancellation in UniFFI 0.31.1 does not
+   drop a pending Rust future by itself. The host owns cancellation of its I/O.
 3. **Enter a mode.** `mode_entry(connection, from, to)` returns one
    `ModeEntryExecution`: execute `Ptp.steps` with `run_mode_entry` over the
    current transport, surface `UserInstruction`, or orchestrate

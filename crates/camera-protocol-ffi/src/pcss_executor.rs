@@ -96,6 +96,10 @@ pub enum PcssEstablishmentProgress {
         outcome: PcssDiscoveryAttemptOutcome,
         retry_disposition: PcssDiscoveryRetryDisposition,
     },
+    CallbackReceived {
+        ordinal: u32,
+        limit: u32,
+    },
     CallbackAccepted {
         command_port: u16,
     },
@@ -509,6 +513,14 @@ async fn acquire_explicit_callback(
                 return Err(error.into_executor("unicast callback"));
             }
         };
+        if let Some(observer) = observer {
+            observer.record_pcss_establishment_progress(
+                PcssEstablishmentProgress::CallbackReceived {
+                    ordinal,
+                    limit: knock.max_attempts,
+                },
+            );
+        }
         let notify = match protocol_primitives::parse_pcss_notify(
             &callback_payload.payload,
             &knock.protocol,

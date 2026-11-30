@@ -1099,7 +1099,9 @@ fn finished(
 fn observed_discovery_retries_deadline_and_malformed_callback_then_accepts() {
     use PcssDiscoveryAttemptOutcome::*;
     use PcssDiscoveryRetryDisposition::*;
-    use PcssEstablishmentProgress::{CallbackAccepted as Accepted, CommandOpened};
+    use PcssEstablishmentProgress::{
+        CallbackAccepted as Accepted, CallbackReceived, CommandOpened,
+    };
 
     let transport = Arc::new(FakeTransport::default());
     {
@@ -1126,8 +1128,16 @@ fn observed_discovery_retries_deadline_and_malformed_callback_then_accepts() {
             started(1, 15),
             finished(1, 15, CallbackTimeout, Scheduled),
             started(2, 15),
+            CallbackReceived {
+                ordinal: 2,
+                limit: 15
+            },
             finished(2, 15, CallbackRejected, Scheduled),
             started(3, 15),
+            CallbackReceived {
+                ordinal: 3,
+                limit: 15
+            },
             finished(3, 15, CallbackAccepted, NotApplicable),
             Accepted {
                 command_port: 17555
@@ -1179,10 +1189,15 @@ fn observed_discovery_reports_terminal_failures_before_endpoint_acceptance() {
             observer.clone()
         ))
         .is_err());
-        assert_eq!(
-            *observer.0.lock().unwrap(),
-            [started(1, 15), finished(1, 15, result, Terminal)]
-        );
+        let mut expected = vec![started(1, 15)];
+        if result == CallbackRejected {
+            expected.push(PcssEstablishmentProgress::CallbackReceived {
+                ordinal: 1,
+                limit: 15,
+            });
+        }
+        expected.push(finished(1, 15, result, Terminal));
+        assert_eq!(*observer.0.lock().unwrap(), expected);
         assert!(transport.0.lock().unwrap().command_connects.is_empty());
     }
 }
@@ -1243,6 +1258,10 @@ fn observed_command_connect_failure_does_not_report_command_opened() {
         *observer.0.lock().unwrap(),
         [
             started(1, 15),
+            PcssEstablishmentProgress::CallbackReceived {
+                ordinal: 1,
+                limit: 15
+            },
             finished(1, 15, CallbackAccepted, NotApplicable),
             PcssEstablishmentProgress::CallbackAccepted {
                 command_port: 17555

@@ -88,7 +88,7 @@ func retryBindingShape() -> Step {
 final class PcssEstablishmentObserverStub: PcssEstablishmentObserver {
     func recordPcssEstablishmentProgress(event: PcssEstablishmentProgress) {
         switch event {
-        case .discoveryAttemptStarted:
+        case .discoveryAttemptStarted, .callbackReceived:
             return
         case .discoveryAttemptFinished(_, _, let outcome, let retry):
             let _: PcssDiscoveryAttemptOutcome = outcome
