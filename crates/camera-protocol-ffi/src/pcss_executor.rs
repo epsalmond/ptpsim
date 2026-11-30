@@ -135,6 +135,37 @@ pub trait PcssAutoEstablishmentObserver: Send + Sync {
     );
 }
 
+enum AutoCallbackFraming {
+    HostManaged,
+    FamilyTerminator(Option<Arc<dyn PcssAutoEstablishmentObserver>>),
+}
+
+impl AutoCallbackFraming {
+    fn progress(&self, phase: PcssAutoEstablishmentPhase) -> Option<AutoProgress<'_>> {
+        match self {
+            Self::HostManaged => None,
+            Self::FamilyTerminator(observer) => observer
+                .as_deref()
+                .map(|observer| AutoProgress { observer, phase }),
+        }
+    }
+
+    fn require_recovery_compatibility(
+        &self,
+        family: &camera_config::index::FamilyPcssBlock,
+        knock: &camera_config::PcssKnock,
+    ) -> Result<(), PcssExecutorError> {
+        if matches!(self, Self::FamilyTerminator(_))
+            && (knock.callback_port != family.callback_port || knock.protocol != family.protocol)
+        {
+            return Err(PcssExecutorError::UnknownPlan {
+                detail: "automatic recovery requires the family callback port and protocol".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
 struct AutoProgress<'a> {
     observer: &'a dyn PcssAutoEstablishmentObserver,
     phase: PcssAutoEstablishmentPhase,
@@ -204,18 +235,21 @@ pub async fn run_pcss_auto_establishment(
     activity_observer: Option<Arc<dyn ConnectionActivityObserver>>,
 ) -> Result<PcssEstablishmentOutcome, PcssExecutorError> {
     let _ = activity_observer;
-    run_pcss_auto_establishment_observed(
+    run_pcss_auto_establishment_with_framing(
         store,
         broadcast_ipv4,
         callback_ipv4,
         initiator_guid,
         friendly_name,
         transport,
-        None,
+        AutoCallbackFraming::HostManaged,
     )
     .await
 }
 
+/// Drive automatic establishment over a listener using the family callback
+/// terminator. An eligible recovery requires the same callback port and
+/// protocol as the listener already uses.
 #[uniffi::export]
 pub async fn run_pcss_auto_establishment_observed(
     store: Arc<ConfigStore>,
@@ -226,6 +260,27 @@ pub async fn run_pcss_auto_establishment_observed(
     transport: Arc<dyn PcssExecutorTransport>,
     progress_observer: Option<Arc<dyn PcssAutoEstablishmentObserver>>,
 ) -> Result<PcssEstablishmentOutcome, PcssExecutorError> {
+    run_pcss_auto_establishment_with_framing(
+        store,
+        broadcast_ipv4,
+        callback_ipv4,
+        initiator_guid,
+        friendly_name,
+        transport,
+        AutoCallbackFraming::FamilyTerminator(progress_observer),
+    )
+    .await
+}
+
+async fn run_pcss_auto_establishment_with_framing(
+    store: Arc<ConfigStore>,
+    broadcast_ipv4: String,
+    callback_ipv4: String,
+    initiator_guid: Vec<u8>,
+    friendly_name: String,
+    transport: Arc<dyn PcssExecutorTransport>,
+    framing: AutoCallbackFraming,
+) -> Result<PcssEstablishmentOutcome, PcssExecutorError> {
     use PcssDiscoveryAttemptOutcome as Outcome;
     use PcssDiscoveryRetryDisposition as Retry;
 
@@ -234,10 +289,7 @@ pub async fn run_pcss_auto_establishment_observed(
     let init = build_init(initiator_guid, callback, &friendly_name)?;
     let index = manufacturer_index(&store)?;
     let policy = select_auto_discovery_policy(index)?;
-    let broadcast_progress = progress_observer.as_deref().map(|observer| AutoProgress {
-        observer,
-        phase: PcssAutoEstablishmentPhase::Broadcast,
-    });
+    let broadcast_progress = framing.progress(PcssAutoEstablishmentPhase::Broadcast);
     let observer = broadcast_progress
         .as_ref()
         .map(|progress| progress as &dyn PcssEstablishmentObserver);
@@ -324,11 +376,9 @@ pub async fn run_pcss_auto_establishment_observed(
                         if first.recovery_eligible
                             && plan.knock.discovery_targets.retry_discovered_unicast =>
                     {
+                        framing.require_recovery_compatibility(&policy, &plan.knock)?;
                         let recovery_progress =
-                            progress_observer.as_deref().map(|observer| AutoProgress {
-                                observer,
-                                phase: PcssAutoEstablishmentPhase::RecoveryUnicast,
-                            });
+                            framing.progress(PcssAutoEstablishmentPhase::RecoveryUnicast);
                         let recovery_observer = recovery_progress
                             .as_ref()
                             .map(|progress| progress as &dyn PcssEstablishmentObserver);

@@ -1119,11 +1119,12 @@ impl PcssAutoEstablishmentObserver for AutoProgressRecorder {
 }
 
 async fn observe_auto(
+    store: Arc<ConfigStore>,
     transport: Arc<FakeTransport>,
     observer: Arc<AutoProgressRecorder>,
 ) -> Result<camera_protocol_ffi::PcssEstablishmentOutcome, PcssExecutorError> {
     run_pcss_auto_establishment_observed(
-        store(),
+        store,
         "192.0.2.255".into(),
         "192.0.2.10".into(),
         vec![0x11; 16],
@@ -1138,7 +1139,10 @@ async fn observe_auto(
 fn auto_callback_terminator_uses_the_selected_family_policy() {
     let terminator = pcss_auto_callback_terminator(store()).unwrap();
     let callback = notify("192.0.2.44", 17555);
-    assert!(!terminator.is_empty());
+    assert_eq!(
+        terminator,
+        protocol_primitives::pcss_notify_message_terminator("PCSS/1.0")
+    );
     assert!(callback.payload.ends_with(&terminator));
 
     let store_without_index =
@@ -1181,7 +1185,7 @@ fn observed_auto_reports_only_validated_endpoints_and_distinguishes_recovery() {
     }
     let observer = Arc::new(AutoProgressRecorder::default());
     assert_eq!(
-        block_on(observe_auto(transport.clone(), observer.clone()))
+        block_on(observe_auto(store(), transport.clone(), observer.clone()))
             .unwrap()
             .command_port,
         17556
@@ -1258,7 +1262,7 @@ fn observed_auto_reports_exhaustion_and_terminal_receive_failure() {
     let transport = Arc::new(FakeTransport::default());
     let observer = Arc::new(AutoProgressRecorder::default());
     assert!(matches!(
-        block_on(observe_auto(transport.clone(), observer.clone())),
+        block_on(observe_auto(store(), transport.clone(), observer.clone())),
         Err(PcssExecutorError::DiscoveryTimedOut)
     ));
     let mut expected = Vec::new();
@@ -1282,7 +1286,7 @@ fn observed_auto_reports_exhaustion_and_terminal_receive_failure() {
         });
     observer.0.lock().unwrap().clear();
     assert!(matches!(
-        block_on(observe_auto(transport, observer.clone())),
+        block_on(observe_auto(store(), transport, observer.clone())),
         Err(PcssExecutorError::Transport { .. })
     ));
     assert_eq!(
@@ -1290,6 +1294,74 @@ fn observed_auto_reports_exhaustion_and_terminal_receive_failure() {
         [
             (Broadcast, started(1, 60)),
             (Broadcast, finished(1, 60, CallbackReceiveFailed, Terminal)),
+        ]
+    );
+}
+
+#[test]
+fn observed_auto_rejects_incompatible_recovery_callback_framing_before_sending() {
+    use PcssAutoEstablishmentPhase::Broadcast;
+    use PcssEstablishmentProgress::CallbackAccepted;
+
+    for body in [
+        BODY.replace("callbackPort: 51560", "callbackPort: 51561"),
+        BODY.replace("PCSS/1.0", "PCSS/test"),
+    ] {
+        let transport = Arc::new(FakeTransport(Mutex::new(State {
+            callbacks: VecDeque::from([notify("192.0.2.44", 17555)]),
+            connect_errors: VecDeque::from([TransportError::ConnectFailed {
+                detail: "broadcast endpoint unavailable".into(),
+            }]),
+            ..State::default()
+        })));
+        let observer = Arc::new(AutoProgressRecorder::default());
+        assert!(matches!(
+            block_on(observe_auto(
+                store_with_body(&body),
+                transport.clone(),
+                observer.clone(),
+            )),
+            Err(PcssExecutorError::UnknownPlan { .. })
+        ));
+        let state = transport.0.lock().unwrap();
+        assert_eq!(state.discoveries.len(), 1);
+        assert_eq!(state.command_connects.len(), 1);
+        assert_eq!(
+            observer.0.lock().unwrap().last(),
+            Some(&(
+                Broadcast,
+                CallbackAccepted {
+                    command_port: 17555
+                }
+            ))
+        );
+    }
+}
+
+#[test]
+fn observed_auto_labels_cancelled_broadcast_attempt() {
+    use std::future::Future;
+    use std::task::Context;
+    use PcssAutoEstablishmentPhase::Broadcast;
+    use PcssDiscoveryAttemptOutcome::Cancelled;
+    use PcssDiscoveryRetryDisposition::Terminal;
+
+    let transport = Arc::new(FakeTransport(Mutex::new(State {
+        pending_callbacks: 1,
+        pending_clock: true,
+        ..State::default()
+    })));
+    let observer = Arc::new(AutoProgressRecorder::default());
+    let mut future = Box::pin(observe_auto(store(), transport, observer.clone()));
+    let mut context = Context::from_waker(futures::task::noop_waker_ref());
+    assert!(future.as_mut().poll(&mut context).is_pending());
+    assert_eq!(*observer.0.lock().unwrap(), [(Broadcast, started(1, 60))]);
+    drop(future);
+    assert_eq!(
+        *observer.0.lock().unwrap(),
+        [
+            (Broadcast, started(1, 60)),
+            (Broadcast, finished(1, 60, Cancelled, Terminal)),
         ]
     );
 }

@@ -260,6 +260,10 @@ canonical JSON leaves so foreign bindings do not invent a second value grammar.
    the callback stream reader. Its bytes include the final CRLF, so the host
    can return the full callback without waiting for EOF or a NUL. The lookup
    requires the same unambiguous family PCSS policy as automatic discovery.
+   The observed executor reuses this listener and delimiter for recovery
+   unicast. If the recognized connection specifies a different callback
+   port or protocol, the observed executor returns `UnknownPlan` before
+   sending a recovery knock.
 
    The observed entry points report discovery attempt start and
    completion, including the actual retry disposition. `CallbackReceiveFailed`
