@@ -35,8 +35,10 @@ pub use ptp_executor::{
 };
 pub mod pcss_executor;
 pub use pcss_executor::{
-    run_pcss_auto_establishment, run_pcss_known_address_establishment, PcssCallback,
-    PcssEstablishmentOutcome, PcssExecutorError, PcssExecutorTransport,
+    run_pcss_auto_establishment, run_pcss_known_address_establishment,
+    run_pcss_known_address_establishment_observed, PcssCallback, PcssDiscoveryAttemptOutcome,
+    PcssDiscoveryRetryDisposition, PcssEstablishmentObserver, PcssEstablishmentOutcome,
+    PcssEstablishmentProgress, PcssExecutorError, PcssExecutorTransport,
 };
 pub mod usb_executor;
 pub use usb_executor::{
