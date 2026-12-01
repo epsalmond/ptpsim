@@ -271,6 +271,33 @@ fn scenario_with_an_unknown_gatt_name_fails_to_load() {
     );
 }
 
+#[test]
+fn scenario_with_an_empty_pairing_key_gate_key_fails_to_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = repo("packages/camera-config-data/fuji/index.yaml");
+    for (name, key_yaml) in [
+        ("empty-hex", "{ hex: \"\" }"),
+        ("empty-utf8", "{ utf8: \"\" }"),
+    ] {
+        let path = dir.path().join(format!("{name}.yaml"));
+        std::fs::write(
+            &path,
+            format!(
+                "schema: ptpsim-ble-scenario/v1\nprovenance: test-scripted\nindex: {}\nmodel: gfx100ii\nmtu: 247\nperipherals: []\npairingKeyGate:\n  gatt: pairingKey\n  key: {key_yaml}\n",
+                index.display()
+            ),
+        )
+        .unwrap();
+        let error = BleScenario::load(&path, SharedLink::default())
+            .err()
+            .unwrap_or_else(|| panic!("{name} must fail to load"));
+        assert!(
+            error.to_string().contains("pairingKeyGate.key"),
+            "{name} error names pairingKeyGate.key: {error}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Server over TCP
 // ---------------------------------------------------------------------------

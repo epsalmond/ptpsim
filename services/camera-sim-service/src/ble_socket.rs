@@ -411,6 +411,9 @@ impl BleScenario {
                 let key_uuid = resolve_or_uuid(&gate.gatt)?;
                 let expected_key =
                     value_bytes(&gate.key.hex, &gate.key.utf8, "pairingKeyGate.key")?;
+                if expected_key.is_empty() {
+                    return Err(scenario_error("pairingKeyGate.key must not be empty"));
+                }
                 let ungated = gate
                     .ungated
                     .iter()
