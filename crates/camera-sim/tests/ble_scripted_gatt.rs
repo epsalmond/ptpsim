@@ -1,3 +1,4 @@
+use camera_config::index::CccdMode;
 use camera_sim::{BleError, BleResponder};
 
 const AUTH: &str = "00002000-3DD4-4255-8D62-6DC7B9BD5561";
@@ -6,6 +7,7 @@ const OTHER: &str = "00002001-3DD4-4255-8D62-6DC7B9BD5561";
 fn connected(mut responder: BleResponder) -> BleResponder {
     responder.connect();
     responder.discover_services().unwrap();
+    responder.subscribe(AUTH, CccdMode::Indicate).unwrap();
     responder
 }
 
@@ -42,6 +44,7 @@ fn exact_write_rejects_bytes_and_indications_cannot_be_taken_out_of_order() {
             .expect_exact_write(AUTH, &stage1)
             .queue_ordered_indication(AUTH, &stage2),
     );
+    responder.subscribe(OTHER, CccdMode::Indicate).unwrap();
 
     assert_eq!(responder.take_notification(AUTH), None);
     let mut malformed = stage1;

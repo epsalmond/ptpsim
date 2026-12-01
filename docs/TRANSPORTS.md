@@ -263,7 +263,8 @@ The server handles one request at a time per connection. After it writes a
 response it pushes the events that request made eligible, then reads the next
 request. Request-driven events follow the response to the request that
 produced them. Notification fencing depends on this order. An active transfer
-scenario can also push notifications in response to a control-state change.
+scenario or an active `apClientWait` timer expiry can also push notifications
+between requests.
 
 #### Connection lifecycle
 
@@ -438,14 +439,21 @@ pairingKeyGate:                  # optional, per-connection GATT access gate
   ungated: [<gattName-or-uuid>]  # optional, accessible while locked
   lockedAttErrors:               # optional, ATT error code while locked (link stays open)
     <gattName-or-uuid>: 0x80
+apClientWait:                    # optional, AP-launch state and client-wait timeout
+  launch: <gattName-or-uuid>
+  apState: <gattName-or-uuid>
+  timeoutMs: 125000              # must be greater than 0
+  launchValue: { hex: "0400" }   # optional, match only this launch payload
+  launched: { hex: "0100" }      # optional, default 0100
+  expired: { hex: "0000" }       # optional, default 0000
 cameraInitiatedTransfer: true    # optional, serves the loaded manifest's trigger state
 ```
 
 The catalog served is the model's whole GATT map, with every UUID in
-uppercase canonical form; a malformed UUID fails startup. Entries in `reads`
-and `pairingKeyGate` accept either a symbolic GATT name from the model's
-index or a canonical UUID string (so standard characteristics such as
-`0x2A24` or `0x2A29` work without adding them to the manufacturer index).
+uppercase canonical form; a malformed UUID fails startup. Entries in `reads`,
+`pairingKeyGate`, and `apClientWait` accept either a symbolic GATT name from
+the model's index or a canonical UUID string (so standard characteristics such
+as `0x2A24` or `0x2A29` work without adding them to the manufacturer index).
 `arming` wires the responder's prep, launch and device-name writes to the
 engine's `CameraLink`, so the PTP/IP init gates apply to a handoff that
 arrives over the socket.
@@ -459,6 +467,16 @@ on another catalog characteristic returns `att_error` (keeping the link open)
 if listed in `lockedAttErrors`, proceeds if listed in `ungated`, and otherwise
 drops the link with `peer_disconnected` and `disconnected`. Reconnecting starts
 locked again.
+
+`apClientWait` is optional. When present, a write to `launch` (matching
+`launchValue` when set) while no wait is active sets `apState` to `launched`
+(default `0100`), pushes `launched` if `apState` is subscribed, and starts a
+`timeoutMs` timer (`timeoutMs` must be positive). Additional matching writes
+while the wait is active produce no new indication and do not reset the timer.
+When `timeoutMs` elapses, `apState` returns to `expired` (default `0000`) and
+pushes `expired` if `apState` is subscribed; a later launch write can then
+start a new wait. Disconnecting or resetting the GATT link clears the active
+timer.
 
 `peerDisconnects` is optional. Its steps are consumed in order once per TCP
 connection. Each step declares either a successful read of the named GATT
@@ -498,7 +516,9 @@ Limits:
 
 - Advert fields are literal scenario values. A scenario can select them by
   peer-disconnect stage.
-- The responder answers immediately. AP-launch timing is not modeled.
+- The responder answers requests immediately. AP-launch startup delay is not
+  modeled; an optional `apClientWait` block models the AP-ready state
+  transition and client-wait timeout.
 - Within one connection the prep flag is never cleared, so after a prep write
   every later launch on that connection arms the engine. A new connection
   clears it.

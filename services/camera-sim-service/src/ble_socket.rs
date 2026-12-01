@@ -64,6 +64,7 @@ pub struct BleScenario {
     peripheral_name: Option<String>,
     factory: ResponderFactory,
     peer_disconnects: Vec<PeerDisconnectTrigger>,
+    ap_client_wait_timeout: Option<Duration>,
     /// The engine link the scenario's arming writes reach. Each BLE
     /// connection clears its prep flag when it starts.
     link: Option<SharedLink>,
@@ -106,7 +107,23 @@ struct ScenarioFile {
     #[serde(default)]
     pairing_key_gate: Option<PairingKeyGateFile>,
     #[serde(default)]
+    ap_client_wait: Option<ApClientWaitFile>,
+    #[serde(default)]
     camera_initiated_transfer: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ApClientWaitFile {
+    launch: String,
+    ap_state: String,
+    timeout_ms: u64,
+    #[serde(default)]
+    launch_value: Option<ValueFile>,
+    #[serde(default)]
+    launched: Option<ValueFile>,
+    #[serde(default)]
+    expired: Option<ValueFile>,
 }
 
 #[derive(Deserialize)]
@@ -244,6 +261,14 @@ struct ScriptedPairingKeyGate {
     locked_att_errors: BTreeMap<String, u8>,
 }
 
+struct ScriptedApClientWait {
+    launch_uuid: String,
+    launch_value: Option<Vec<u8>>,
+    ap_state_uuid: String,
+    launched_value: Vec<u8>,
+    expired_value: Vec<u8>,
+}
+
 impl BleScenario {
     /// A scenario from already-resolved values. `factory` runs once per
     /// accepted connection.
@@ -277,6 +302,7 @@ impl BleScenario {
             peripheral_name,
             factory: Arc::new(factory),
             peer_disconnects: Vec::new(),
+            ap_client_wait_timeout: None,
             link: None,
         }
     }
@@ -436,6 +462,61 @@ impl BleScenario {
                 })
             }
         };
+        let (ap_client_wait, ap_client_wait_timeout) = match &file.ap_client_wait {
+            None => (None, None),
+            Some(wait) => {
+                if wait.timeout_ms == 0 {
+                    return Err(scenario_error(
+                        "apClientWait.timeoutMs must be greater than 0",
+                    ));
+                }
+                let launch_uuid = resolve_or_uuid(&wait.launch)?;
+                let ap_state_uuid = resolve_or_uuid(&wait.ap_state)?;
+                let launch_value = match &wait.launch_value {
+                    Some(value) => {
+                        let bytes =
+                            value_bytes(&value.hex, &value.utf8, "apClientWait.launchValue")?;
+                        if bytes.is_empty() {
+                            return Err(scenario_error(
+                                "apClientWait.launchValue must not be empty",
+                            ));
+                        }
+                        Some(bytes)
+                    }
+                    None => None,
+                };
+                let launched_value = match &wait.launched {
+                    Some(value) => {
+                        let bytes = value_bytes(&value.hex, &value.utf8, "apClientWait.launched")?;
+                        if bytes.is_empty() {
+                            return Err(scenario_error("apClientWait.launched must not be empty"));
+                        }
+                        bytes
+                    }
+                    None => vec![0x01, 0x00],
+                };
+                let expired_value = match &wait.expired {
+                    Some(value) => {
+                        let bytes = value_bytes(&value.hex, &value.utf8, "apClientWait.expired")?;
+                        if bytes.is_empty() {
+                            return Err(scenario_error("apClientWait.expired must not be empty"));
+                        }
+                        bytes
+                    }
+                    None => vec![0x00, 0x00],
+                };
+                (
+                    Some(ScriptedApClientWait {
+                        launch_uuid,
+                        launch_value,
+                        ap_state_uuid,
+                        launched_value,
+                        expired_value,
+                    }),
+                    Some(Duration::from_millis(wait.timeout_ms)),
+                )
+            }
+        };
         let notifications = file
             .notifications
             .iter()
@@ -545,12 +626,22 @@ impl BleScenario {
                     responder = responder.with_locked_att_error(uuid, code);
                 }
             }
+            if let Some(wait) = &ap_client_wait {
+                responder = responder.with_ap_client_wait(
+                    &wait.launch_uuid,
+                    wait.launch_value.as_deref(),
+                    &wait.ap_state_uuid,
+                    &wait.launched_value,
+                    &wait.expired_value,
+                );
+            }
             responder
         };
         let mut scenario = BleScenario::new(peripherals, mtu, file.peripheral_name, factory);
         scenario.advert_stages = advert_stages;
         scenario.transfer_values = transfer_values;
         scenario.peer_disconnects = peer_disconnects;
+        scenario.ap_client_wait_timeout = ap_client_wait_timeout;
         scenario.link = Some(session_link);
         Ok(scenario)
     }
@@ -660,6 +751,15 @@ struct Connection {
     subscribed: Vec<String>,
     peripheral: Option<String>,
     next_peer_disconnect: usize,
+    ap_wait_generation: u64,
+    ap_wait_deadline: Option<Instant>,
+}
+
+impl Connection {
+    fn clear_ap_wait(&mut self) {
+        self.ap_wait_generation = 0;
+        self.ap_wait_deadline = None;
+    }
 }
 
 struct WireError {
@@ -824,6 +924,18 @@ impl BleSocket {
                     send(&mut write, &notifications).await?;
                     continue;
                 }
+                () = async {
+                    if let Some(deadline) = connection.ap_wait_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if connection.ap_wait_deadline.is_some() => {
+                    connection.ap_wait_deadline = None;
+                    let notifications = self.expire_ap_wait_notifications(&connection);
+                    if !notifications.is_empty() {
+                        send(&mut write, &notifications).await?;
+                    }
+                    continue;
+                }
             };
             if read == 0 && line.is_empty() {
                 break;
@@ -864,6 +976,7 @@ impl BleSocket {
         let mut after = After::Continue;
         let response = match self.dispatch(connection, op, &request, &mut events, &mut after) {
             Ok(mut result) => {
+                self.sync_ap_wait_deadline(connection);
                 let logged = Value::Object(result.clone());
                 tracing::info!(target: "ble", id, op, request = %request, result = %logged, "ok");
                 result.insert("id".into(), id.into());
@@ -876,6 +989,7 @@ impl BleSocket {
                     if let Some(peripheral) = connection.peripheral.take() {
                         events.push(json!({"event": "disconnected", "peripheral": peripheral}));
                         connection.subscribed.clear();
+                        connection.clear_ap_wait();
                         self.reset_responder(connection.next_peer_disconnect);
                     }
                 }
@@ -934,6 +1048,7 @@ impl BleSocket {
         events.push(json!({"event": "disconnected", "peripheral": peripheral}));
         connection.peripheral = None;
         connection.subscribed.clear();
+        connection.clear_ap_wait();
         connection.next_peer_disconnect += 1;
         self.reset_responder(connection.next_peer_disconnect);
         Ok(())
@@ -1065,11 +1180,39 @@ impl BleSocket {
             "disconnect" => {
                 connection.subscribed.clear();
                 connection.peripheral = None;
+                connection.clear_ap_wait();
                 *after = After::Close;
             }
             other => return Err(wire_error("bad_request", format!("unknown op '{other}'"))),
         }
         Ok(result)
+    }
+
+    fn sync_ap_wait_deadline(&self, connection: &mut Connection) {
+        let Some(timeout) = self.inner.scenario.ap_client_wait_timeout else {
+            return;
+        };
+        let active = lock(&self.inner.active);
+        let Some(responder) = active.as_ref() else {
+            return;
+        };
+        let generation = responder.ap_wait_generation();
+        if generation > connection.ap_wait_generation {
+            connection.ap_wait_generation = generation;
+            connection.ap_wait_deadline = Some(Instant::now() + timeout);
+        }
+    }
+
+    fn expire_ap_wait_notifications(&self, connection: &Connection) -> Vec<Value> {
+        let expired = {
+            let mut active = lock(&self.inner.active);
+            active.as_mut().is_some_and(BleResponder::expire_ap_wait)
+        };
+        if expired {
+            self.drain_notifications(connection)
+        } else {
+            Vec::new()
+        }
     }
 
     fn transfer_notifications(&self, connection: &Connection, active: bool) -> Vec<Value> {

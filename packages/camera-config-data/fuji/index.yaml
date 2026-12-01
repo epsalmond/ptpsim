@@ -690,17 +690,20 @@ families:
             - bleWrite:
                 gatt: functionLaunchRequest
                 value: { runtime: launchMode, encoding: u16-le }
-            # AP state is a u16-le. The app reads it as 0 not launched or
-            # failed, 1 launched and connectable, 2 launching, and 3 reserved
-            # or automatic transfer (the launch ends as not connectable).
-            # The app waits for an AP-state indication with no timeout. This
-            # plan polls by read instead, because two indication waits on an
-            # X-A7 received nothing while reads worked (#412). One read cannot
-            # tell "not launched yet" from "launch failed", so 0 keeps the poll
-            # waiting, as 2 does; 3 ends the walk with ConditionRejected. The
-            # 1000 ms interval and 45000 ms timeout are client policy. The poll
-            # is unverified on hardware: its one recorded run timed out with no
-            # AP-state change (#355).
+            # AP state is a u16-le with READ and INDICATE properties and a
+            # 0x2902 CCCD (#621). The app reads it as 0 not launched or failed,
+            # 1 launched and connectable, 2 launching, and 3 reserved or
+            # automatic transfer (the launch ends as not connectable).
+            # Hardware runs on a paired X-A7 in shooting mode confirmed that
+            # both indication waits (01 00 in about 0.44 s to 1.2 s) and read
+            # polling (00 00 then 01 00 from about 1.1 s) observe 01 00 after
+            # function launch 04 00, while enabling indications sometimes
+            # immediately indicates 00 00. This plan keeps read polling so an
+            # immediate 00 00 on subscribe or pre-launch reads do not fail the
+            # launch: 0 and 2 keep polling, and 3 ends with ConditionRejected.
+            # The 1000 ms interval and 45000 ms timeout are client policy.
+            # Launch values 01 00, 02 00, and 03 00 and AP-state values other
+            # than 00 00 and 01 00 remain unverified on hardware.
             - bleAwaitUntil:
                 source: { read: apState }
                 capture: { at: 0, length: 2, encoding: u16-le, name: apState }
@@ -711,8 +714,10 @@ families:
                 intervalMs: 1000
             - bleRead: { gatt: cameraSSIDNameString, encoding: utf8-cstring, captureAs: ssid }
           # The same Wi-Fi handoff policy as ble-establish-wifi-ap (schema
-          # §11.31). No X-A7 join or session-open timing has been observed;
-          # the values are applied unchanged and are unverified for this body.
+          # §11.31). Hardware runs on a paired X-A7 saw the open AP become
+          # visible within about 16 s of launch (#621), which fits inside
+          # settleMs (4000) plus associationTimeoutMs (20000). Wi-Fi client
+          # join and PTP/IP session-open timing remain unverified for this body.
           wifiHandoff: *fujiWifiHandoff
 
       actions:

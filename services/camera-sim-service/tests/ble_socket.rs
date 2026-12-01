@@ -298,6 +298,51 @@ fn scenario_with_an_empty_pairing_key_gate_key_fails_to_load() {
     }
 }
 
+#[test]
+fn scenario_with_invalid_ap_client_wait_fails_to_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = repo("packages/camera-config-data/fuji/index.yaml");
+    for (name, block, want) in [
+        (
+            "zero-timeout",
+            "  launch: functionLaunchRequest\n  apState: apState\n  timeoutMs: 0\n",
+            "apClientWait.timeoutMs",
+        ),
+        (
+            "empty-launch-value",
+            "  launch: functionLaunchRequest\n  apState: apState\n  timeoutMs: 50\n  launchValue: { hex: \"\" }\n",
+            "apClientWait.launchValue",
+        ),
+        (
+            "empty-launched",
+            "  launch: functionLaunchRequest\n  apState: apState\n  timeoutMs: 50\n  launched: { hex: \"\" }\n",
+            "apClientWait.launched",
+        ),
+        (
+            "empty-expired",
+            "  launch: functionLaunchRequest\n  apState: apState\n  timeoutMs: 50\n  expired: { hex: \"\" }\n",
+            "apClientWait.expired",
+        ),
+    ] {
+        let path = dir.path().join(format!("{name}.yaml"));
+        std::fs::write(
+            &path,
+            format!(
+                "schema: ptpsim-ble-scenario/v1\nprovenance: test-scripted\nindex: {}\nmodel: gfx100ii\nmtu: 247\nperipherals: []\napClientWait:\n{block}",
+                index.display()
+            ),
+        )
+        .unwrap();
+        let error = BleScenario::load(&path, SharedLink::default())
+            .err()
+            .unwrap_or_else(|| panic!("{name} must fail to load"));
+        assert!(
+            error.to_string().contains(want),
+            "{name} error names {want}: {error}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Server over TCP
 // ---------------------------------------------------------------------------
@@ -1516,6 +1561,162 @@ async fn pairing_key_gate_enforces_per_connection_access_over_the_socket() {
         .await;
     client.ok("await_disconnect", json!({})).await;
     assert_eq!(client.next_message().await, Some(disconnected));
+
+    drop(client);
+    running.stop().await;
+}
+
+fn write_ap_client_wait_scenario(dir: &tempfile::TempDir, timeout_ms: u64) -> PathBuf {
+    let index = repo("packages/camera-config-data/fuji/index.yaml");
+    let path = dir.path().join("ap-client-wait.yaml");
+    let yaml = [
+        "schema: ptpsim-ble-scenario/v1".to_string(),
+        "provenance: test-scripted".to_string(),
+        format!("index: {}", index.display()),
+        "model: xa7".to_string(),
+        "mtu: 247".to_string(),
+        "peripherals:".to_string(),
+        format!("  - id: \"{PERIPHERAL}\""),
+        "    advert: {}".to_string(),
+        "apClientWait:".to_string(),
+        "  launch: functionLaunchRequest".to_string(),
+        "  apState: apState".to_string(),
+        format!("  timeoutMs: {timeout_ms}"),
+        "  launchValue: { hex: \"0400\" }".to_string(),
+    ]
+    .join("\n");
+    std::fs::write(&path, format!("{yaml}\n")).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn ap_client_wait_pushes_launched_and_expired_indications_ignores_duplicates_and_allows_relaunch(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_ap_client_wait_scenario(&dir, 300);
+    let running = start_server_with_scenario(&path).await;
+    let view = gfx100ii();
+    let ble = view.ble.as_ref().unwrap();
+    let launch = uuid(ble, "functionLaunchRequest");
+    let ap_state = uuid(ble, "apState");
+
+    let mut client = Client::connect(running.ble_addr).await;
+    client
+        .ok("connect", json!({"peripheral": PERIPHERAL}))
+        .await;
+    client.ok("discover", json!({})).await;
+    client.ok("subscribe", json!({"uuid": ap_state})).await;
+
+    let initial = client.ok("read", json!({"uuid": ap_state})).await;
+    assert_eq!(initial["value"], json!("0000"));
+
+    // First launch emits 0100 and updates the readable AP state.
+    client
+        .ok("write", json!({"uuid": launch, "value": "0400"}))
+        .await;
+    assert_eq!(
+        client.next_message().await,
+        Some(json!({"event": "notification", "uuid": ap_state, "value": "0100"}))
+    );
+    let launched = client.ok("read", json!({"uuid": ap_state})).await;
+    assert_eq!(launched["value"], json!("0100"));
+
+    // A duplicate launch while active produces no new 0100 indication.
+    let before_dup = client.received.len();
+    client
+        .ok("write", json!({"uuid": launch, "value": "0400"}))
+        .await;
+    // Wait for expiry 0000 notification (may arrive during or after a flush).
+    let mut expired = false;
+    for msg in &client.received[before_dup..] {
+        if msg["event"] == json!("notification") && msg["uuid"] == json!(ap_state) {
+            assert_eq!(
+                msg["value"],
+                json!("0000"),
+                "duplicate launch must not emit another 0100: {msg}"
+            );
+            expired = true;
+        }
+    }
+    if !expired {
+        let msg = client.next_message().await.expect("expiry notification");
+        assert_eq!(
+            msg,
+            json!({"event": "notification", "uuid": ap_state, "value": "0000"})
+        );
+    }
+    let after_expiry = client.ok("read", json!({"uuid": ap_state})).await;
+    assert_eq!(after_expiry["value"], json!("0000"));
+
+    // A second launch after expiry activates cleanly and expires again.
+    client
+        .ok("write", json!({"uuid": launch, "value": "0400"}))
+        .await;
+    assert_eq!(
+        client.next_message().await,
+        Some(json!({"event": "notification", "uuid": ap_state, "value": "0100"}))
+    );
+    assert_eq!(
+        client.next_message().await,
+        Some(json!({"event": "notification", "uuid": ap_state, "value": "0000"}))
+    );
+
+    drop(client);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn ap_client_wait_updates_reads_without_pushing_indications_when_unsubscribed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_ap_client_wait_scenario(&dir, 300);
+    let running = start_server_with_scenario(&path).await;
+    let view = gfx100ii();
+    let ble = view.ble.as_ref().unwrap();
+    let launch = uuid(ble, "functionLaunchRequest");
+    let ap_state = uuid(ble, "apState");
+
+    let mut client = Client::connect(running.ble_addr).await;
+    client
+        .ok("connect", json!({"peripheral": PERIPHERAL}))
+        .await;
+    client.ok("discover", json!({})).await;
+
+    let initial = client.ok("read", json!({"uuid": ap_state})).await;
+    assert_eq!(initial["value"], json!("0000"));
+
+    // Launch without subscribing updates the read state to 0100.
+    client
+        .ok("write", json!({"uuid": launch, "value": "0400"}))
+        .await;
+    let launched = client.ok("read", json!({"uuid": ap_state})).await;
+    assert_eq!(launched["value"], json!("0100"));
+
+    // Poll reads until the client-wait timeout returns AP state to 0000.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let value = client.ok("read", json!({"uuid": ap_state})).await;
+        if value["value"] == json!("0000") {
+            break;
+        }
+        assert_eq!(value["value"], json!("0100"));
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "apState did not expire to 0000 within 3s"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        client.notifications(&ap_state).is_empty(),
+        "unsubscribed client receives no AP-state indications"
+    );
+
+    // Late subscribe receives none of the earlier transitions.
+    client.ok("subscribe", json!({"uuid": ap_state})).await;
+    client.ok("scan_stop", json!({})).await;
+    assert!(
+        client.notifications(&ap_state).is_empty(),
+        "late subscribe receives no historical AP-state indications"
+    );
 
     drop(client);
     running.stop().await;
