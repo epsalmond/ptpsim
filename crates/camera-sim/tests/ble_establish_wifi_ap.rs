@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use camera_config::index::{
-    FamilyBleBlock, ModelView, ResolvedManufacturerIndex, RetryFailureKind,
+    CccdMode, FamilyBleBlock, ModelView, ResolvedManufacturerIndex, RetryFailureKind,
 };
 use camera_sim::{walk_establishment, BleEvent, BleResponder, WalkError};
 
@@ -292,6 +292,9 @@ fn fence_discards_buffered_notifications_from_a_different_prior_write() {
     responder.connect();
     responder.discover_services().expect("discover");
     responder
+        .subscribe(notification, CccdMode::Notify)
+        .expect("subscribe");
+    responder
         .write_with_notification_fence(first_write, &[0x01], notification)
         .expect("first fenced write");
     responder
@@ -312,6 +315,9 @@ fn failed_fenced_write_does_not_mutate_the_notification_stream() {
         BleResponder::new([notification.to_string()]).queue_notification(notification, &[0x01]);
     responder.connect();
     responder.discover_services().expect("discover");
+    responder
+        .subscribe(notification, CccdMode::Notify)
+        .expect("subscribe");
     assert!(responder
         .write_with_notification_fence(missing_write, &[0x01], notification)
         .is_err());

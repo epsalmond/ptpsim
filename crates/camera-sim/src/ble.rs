@@ -128,6 +128,17 @@ struct PairingKeyGate {
     unlocked: bool,
 }
 
+/// Optional AP client-wait session triggered by a matching launch write.
+struct ApClientWait {
+    launch_uuid: String,
+    launch_value: Option<Vec<u8>>,
+    ap_state_uuid: String,
+    launched_value: Vec<u8>,
+    expired_value: Vec<u8>,
+    active: bool,
+    generation: u64,
+}
+
 /// Deterministic in-memory GATT peripheral. Construct from the manifest's
 /// symbolic-name → UUID catalog, then script per-characteristic behavior:
 /// [`serve_read`](Self::serve_read) values and
@@ -169,11 +180,16 @@ pub struct BleResponder {
     /// A write to `name_uuid` (`deviceNameString`) registers the host's device
     /// name on the linked engine (#109) — the init handshake gates on it.
     name_uuid: Option<String>,
+    /// Active CCCD subscriptions on the current connection. Cleared on
+    /// connect, peer disconnect, and gate-triggered link drops.
+    subscriptions: BTreeMap<String, CccdMode>,
     /// Optional per-connection pairing-key gate: while locked, non-exempt
     /// GATT access drops the link or returns a configured ATT error.
     pairing_key_gate: Option<PairingKeyGate>,
     gate_ungated: BTreeSet<String>,
     gate_locked_att_errors: BTreeMap<String, u8>,
+    /// Optional AP client-wait model triggered by a launch write.
+    ap_client_wait: Option<ApClientWait>,
 }
 
 impl BleResponder {
@@ -198,9 +214,11 @@ impl BleResponder {
             arm_uuid: None,
             launch_uuid: None,
             name_uuid: None,
+            subscriptions: BTreeMap::new(),
             pairing_key_gate: None,
             gate_ungated: BTreeSet::new(),
             gate_locked_att_errors: BTreeMap::new(),
+            ap_client_wait: None,
         }
     }
 
@@ -363,6 +381,39 @@ impl BleResponder {
         self
     }
 
+    /// Model an AP client-wait session triggered by a write to `launch_uuid`
+    /// (matching `launch_value` when provided). When inactive, a matching write
+    /// sets `ap_state_uuid` to `launched_value`, queues that payload when
+    /// `ap_state_uuid` is subscribed, marks the wait active, and increments
+    /// [`Self::ap_wait_generation`]. Additional matching writes while active do
+    /// not re-emit or advance the generation. Calling [`Self::expire_ap_wait`]
+    /// ends the session, restores `ap_state_uuid` to `expired_value`, and queues
+    /// that payload when subscribed.
+    pub fn with_ap_client_wait(
+        mut self,
+        launch_uuid: &str,
+        launch_value: Option<&[u8]>,
+        ap_state_uuid: &str,
+        launched_value: &[u8],
+        expired_value: &[u8],
+    ) -> Self {
+        self.catalog.insert(launch_uuid.to_string());
+        self.catalog.insert(ap_state_uuid.to_string());
+        self.read_values
+            .entry(ap_state_uuid.to_string())
+            .or_insert_with(|| expired_value.to_vec());
+        self.ap_client_wait = Some(ApClientWait {
+            launch_uuid: launch_uuid.to_string(),
+            launch_value: launch_value.map(<[u8]>::to_vec),
+            ap_state_uuid: ap_state_uuid.to_string(),
+            launched_value: launched_value.to_vec(),
+            expired_value: expired_value.to_vec(),
+            active: false,
+            generation: 0,
+        });
+        self
+    }
+
     /// The platform peripheral-name lookup: host-side on stacks that hide the
     /// GAP service, never a GATT read. Unserved fails like an unserved read.
     pub fn peripheral_name(&mut self) -> Result<String, BleError> {
@@ -378,6 +429,7 @@ impl BleResponder {
     pub fn connect(&mut self) {
         self.connected = true;
         self.services_discovered = false;
+        self.subscriptions.clear();
         if let Some(gate) = &mut self.pairing_key_gate {
             gate.unlocked = false;
         }
@@ -387,6 +439,7 @@ impl BleResponder {
     fn drop_link_by_peer(&mut self) {
         self.connected = false;
         self.services_discovered = false;
+        self.subscriptions.clear();
         if let Some(gate) = &mut self.pairing_key_gate {
             gate.unlocked = false;
         }
@@ -546,6 +599,39 @@ impl BleResponder {
                 }
             }
         }
+        let launched_ap = if let Some(ap_wait) = &mut self.ap_client_wait {
+            let matches_launch = ap_wait.launch_uuid == uuid
+                && ap_wait
+                    .launch_value
+                    .as_deref()
+                    .is_none_or(|expected| expected == value);
+            if matches_launch && !ap_wait.active {
+                ap_wait.active = true;
+                ap_wait.generation += 1;
+                Some((
+                    ap_wait.ap_state_uuid.clone(),
+                    ap_wait.launched_value.clone(),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((ap_state_uuid, launched_value)) = launched_ap {
+            self.read_sequences.remove(&ap_state_uuid);
+            self.read_values
+                .insert(ap_state_uuid.clone(), launched_value.clone());
+            if self.is_subscribed(&ap_state_uuid) {
+                self.notify_queues
+                    .entry(ap_state_uuid)
+                    .or_default()
+                    .push(ScriptedNotification {
+                        payload: launched_value,
+                        after_fenced_write: None,
+                    });
+            }
+        }
     }
 
     fn preflight_write(&self, uuid: &str, value: &[u8]) -> Result<(), BleError> {
@@ -614,6 +700,7 @@ impl BleResponder {
     pub fn subscribe(&mut self, uuid: &str, mode: CccdMode) -> Result<(), BleError> {
         self.require_char(uuid)?;
         self.enforce_non_key_write_gate(uuid)?;
+        self.subscriptions.insert(uuid.to_string(), mode);
         self.log.push(BleEvent::Subscribe {
             uuid: uuid.to_string(),
             mode,
@@ -621,8 +708,57 @@ impl BleResponder {
         Ok(())
     }
 
+    /// Whether `uuid` currently has an active CCCD subscription on this link.
+    pub fn is_subscribed(&self, uuid: &str) -> bool {
+        self.connected && self.services_discovered && self.subscriptions.contains_key(uuid)
+    }
+
+    /// Monotonic counter incremented each time an AP client-wait session starts.
+    pub fn ap_wait_generation(&self) -> u64 {
+        self.ap_client_wait
+            .as_ref()
+            .map_or(0, |wait| wait.generation)
+    }
+
+    /// Whether an AP client-wait session is currently active.
+    pub fn ap_wait_active(&self) -> bool {
+        self.ap_client_wait.as_ref().is_some_and(|wait| wait.active)
+    }
+
+    /// End the active AP client-wait session, restoring the configured expired
+    /// AP-state value and queuing an indication when subscribed. Returns `true`
+    /// when an active session expired.
+    pub fn expire_ap_wait(&mut self) -> bool {
+        let expired = match &mut self.ap_client_wait {
+            Some(ap_wait) if ap_wait.active => {
+                ap_wait.active = false;
+                Some((ap_wait.ap_state_uuid.clone(), ap_wait.expired_value.clone()))
+            }
+            _ => None,
+        };
+        let Some((ap_state_uuid, expired_value)) = expired else {
+            return false;
+        };
+        self.read_sequences.remove(&ap_state_uuid);
+        self.read_values
+            .insert(ap_state_uuid.clone(), expired_value.clone());
+        if self.is_subscribed(&ap_state_uuid) {
+            self.notify_queues
+                .entry(ap_state_uuid)
+                .or_default()
+                .push(ScriptedNotification {
+                    payload: expired_value,
+                    after_fenced_write: None,
+                });
+        }
+        true
+    }
+
     /// Pop the next queued notification payload for `uuid`, if any.
     pub fn take_notification(&mut self, uuid: &str) -> Option<Vec<u8>> {
+        if !self.is_subscribed(uuid) {
+            return None;
+        }
         if let Some(action) = self.gatt_script.first() {
             match action {
                 ScriptedGattAction::Indication {
@@ -881,16 +1017,20 @@ fn run_step(ctx: &mut WalkCtx<'_>, step: &Step, here: &str) -> Result<(), WalkEr
     match step {
         Step::BleConnect(_) => {
             ctx.responder.connect();
+            ctx.subscriptions.clear();
             Ok(())
         }
         // The deterministic reference walker has no clock. Successful
         // traversal is sufficient to prove the authored delay is accepted;
         // the asynchronous dispatcher above owns elapsed-time behavior.
         Step::BleDelay(_) => Ok(()),
-        Step::BleAwaitDisconnect(_) => ctx
-            .responder
-            .await_disconnect()
-            .map_err(|e| err(e.to_string())),
+        Step::BleAwaitDisconnect(_) => {
+            ctx.responder
+                .await_disconnect()
+                .map_err(|e| err(e.to_string()))?;
+            ctx.subscriptions.clear();
+            Ok(())
+        }
         Step::BleRequestMtu(s) => {
             let negotiated = ctx
                 .responder
@@ -1511,6 +1651,8 @@ mod tests {
             .queue_notification_after_fenced_write("N", "W", 2, &[0x02]);
         responder.connect();
         responder.discover_services().unwrap();
+        responder.subscribe("N", CccdMode::Notify).unwrap();
+        responder.subscribe("M", CccdMode::Notify).unwrap();
         responder
             .write_with_notification_fence("W", &[0x00], "N")
             .unwrap();
@@ -1625,7 +1767,13 @@ mod tests {
             responder.write_with_notification_fence(target, &[0x04, 0x00], notify),
             Err(BleError::PeerDisconnected)
         );
-        // The pre-existing uncaused notification is untouched, and ordinal 1 is still unreleased.
+        assert_eq!(responder.take_notification(notify), None);
+        // Reconnect, unlock, and subscribe: the pre-existing uncaused
+        // notification is untouched, and ordinal 1 is still unreleased.
+        responder.connect();
+        responder.discover_services().unwrap();
+        responder.write(key, &expected).unwrap();
+        responder.subscribe(notify, CccdMode::Notify).unwrap();
         assert_eq!(responder.take_notification(notify), Some(vec![0xee]));
         assert_eq!(responder.take_notification(notify), None);
 
@@ -1641,5 +1789,228 @@ mod tests {
             Err(BleError::UnexpectedWrite { .. })
         ));
         assert_eq!(scripted.read(target), Err(BleError::PeerDisconnected));
+    }
+
+    #[test]
+    fn take_notification_requires_active_subscription_and_clears_on_disconnect_or_reconnect() {
+        let notify = "NOTIFY";
+        let key = "KEY";
+        let expected = [0x09, 0x5e, 0xe9, 0x04];
+        let mut responder = BleResponder::new([notify.to_string()])
+            .queue_notification(notify, &[0x01, 0x00])
+            .queue_notification(notify, &[0x02, 0x00])
+            .queue_peer_disconnect()
+            .with_pairing_key_gate(key, &expected);
+
+        // Disconnected and undiscovered links cannot deliver notifications.
+        assert!(!responder.is_subscribed(notify));
+        assert_eq!(responder.take_notification(notify), None);
+
+        responder.connect();
+        assert!(!responder.is_subscribed(notify));
+        assert_eq!(responder.take_notification(notify), None);
+
+        responder.discover_services().unwrap();
+        responder.write(key, &expected).unwrap();
+        // Connected and discovered, but not subscribed.
+        assert!(!responder.is_subscribed(notify));
+        assert_eq!(responder.take_notification(notify), None);
+
+        // Subscribing enables delivery regardless of Notify vs Indicate mode.
+        responder.subscribe(notify, CccdMode::Indicate).unwrap();
+        assert!(responder.is_subscribed(notify));
+        assert_eq!(responder.take_notification(notify), Some(vec![0x01, 0x00]));
+
+        // Reconnect clears active subscriptions while preserving history log.
+        responder.connect();
+        assert!(!responder.is_subscribed(notify));
+        assert_eq!(responder.subscribed(), vec![notify]);
+        responder.discover_services().unwrap();
+        responder.write(key, &expected).unwrap();
+        assert_eq!(responder.take_notification(notify), None);
+
+        // Peer disconnect clears active subscriptions.
+        responder.subscribe(notify, CccdMode::Notify).unwrap();
+        assert!(responder.is_subscribed(notify));
+        responder.await_disconnect().unwrap();
+        assert!(!responder.is_subscribed(notify));
+        assert_eq!(responder.take_notification(notify), None);
+
+        // Gate-triggered link drop clears active subscriptions.
+        responder.connect();
+        responder.discover_services().unwrap();
+        responder.write(key, &expected).unwrap();
+        responder.subscribe(notify, CccdMode::Indicate).unwrap();
+        assert!(responder.is_subscribed(notify));
+        assert_eq!(
+            responder.write(key, &[0xff, 0xff, 0xff, 0xff]),
+            Err(BleError::PeerDisconnected)
+        );
+        assert!(!responder.is_subscribed(notify));
+        assert_eq!(responder.take_notification(notify), None);
+
+        // Resubscribing after a fresh connection delivers the remaining entry.
+        responder.connect();
+        responder.discover_services().unwrap();
+        responder.write(key, &expected).unwrap();
+        responder.subscribe(notify, CccdMode::Indicate).unwrap();
+        assert_eq!(responder.take_notification(notify), Some(vec![0x02, 0x00]));
+    }
+
+    #[test]
+    fn ap_client_wait_models_launch_duplicate_expiry_and_relaunch() {
+        let launch = "LAUNCH";
+        let ap_state = "AP_STATE";
+        let key = "KEY";
+        let expected_key = [0x09, 0x5e, 0xe9, 0x04];
+
+        let mut responder = BleResponder::new([launch, ap_state].map(String::from))
+            .with_pairing_key_gate(key, &expected_key)
+            .with_ap_client_wait(
+                launch,
+                Some(&[0x04, 0x00]),
+                ap_state,
+                &[0x01, 0x00],
+                &[0x00, 0x00],
+            );
+
+        // Locked launch write drops the link without activating AP wait.
+        responder.connect();
+        responder.discover_services().unwrap();
+        assert_eq!(
+            responder.write(launch, &[0x04, 0x00]),
+            Err(BleError::PeerDisconnected)
+        );
+        assert!(!responder.ap_wait_active());
+        assert_eq!(responder.ap_wait_generation(), 0);
+
+        // Unlock, subscribe, and verify initial state.
+        responder.connect();
+        responder.discover_services().unwrap();
+        responder.write(key, &expected_key).unwrap();
+        responder.subscribe(ap_state, CccdMode::Indicate).unwrap();
+        assert_eq!(responder.read(ap_state).unwrap(), vec![0x00, 0x00]);
+        assert!(!responder.expire_ap_wait());
+
+        // Non-matching launch payload does not start AP wait.
+        responder.write(launch, &[0x01, 0x00]).unwrap();
+        assert!(!responder.ap_wait_active());
+        assert_eq!(responder.ap_wait_generation(), 0);
+        assert_eq!(responder.read(ap_state).unwrap(), vec![0x00, 0x00]);
+        assert_eq!(responder.take_notification(ap_state), None);
+
+        // Matching launch activates AP wait, updates read value, and queues indication.
+        responder.write(launch, &[0x04, 0x00]).unwrap();
+        assert!(responder.ap_wait_active());
+        assert_eq!(responder.ap_wait_generation(), 1);
+        assert_eq!(responder.read(ap_state).unwrap(), vec![0x01, 0x00]);
+        assert_eq!(
+            responder.take_notification(ap_state),
+            Some(vec![0x01, 0x00])
+        );
+
+        // Duplicate launch while active produces no new indication and keeps generation.
+        responder.write(launch, &[0x04, 0x00]).unwrap();
+        assert!(responder.ap_wait_active());
+        assert_eq!(responder.ap_wait_generation(), 1);
+        assert_eq!(responder.take_notification(ap_state), None);
+
+        // Expiry resets AP state to 00 00 and queues indication.
+        assert!(responder.expire_ap_wait());
+        assert!(!responder.ap_wait_active());
+        assert!(!responder.expire_ap_wait());
+        assert_eq!(responder.read(ap_state).unwrap(), vec![0x00, 0x00]);
+        assert_eq!(
+            responder.take_notification(ap_state),
+            Some(vec![0x00, 0x00])
+        );
+
+        // A second launch after expiry activates cleanly with incremented generation.
+        responder.write(launch, &[0x04, 0x00]).unwrap();
+        assert!(responder.ap_wait_active());
+        assert_eq!(responder.ap_wait_generation(), 2);
+        assert_eq!(responder.read(ap_state).unwrap(), vec![0x01, 0x00]);
+        assert_eq!(
+            responder.take_notification(ap_state),
+            Some(vec![0x01, 0x00])
+        );
+    }
+
+    #[test]
+    fn ap_client_wait_updates_reads_without_queuing_when_unsubscribed() {
+        let launch = "LAUNCH";
+        let ap_state = "AP_STATE";
+
+        let mut responder = BleResponder::new([launch, ap_state].map(String::from))
+            .serve_read_sequence(ap_state, vec![vec![0x00, 0x00], vec![0x02, 0x00]])
+            .with_ap_client_wait(launch, None, ap_state, &[0x01, 0x00], &[0x00, 0x00]);
+
+        responder.connect();
+        responder.discover_services().unwrap();
+        assert_eq!(responder.read(ap_state).unwrap(), vec![0x00, 0x00]);
+
+        // Unsubscribed launch updates read state (clearing any read sequence)
+        // and queues no indication.
+        responder.write(launch, &[0x04, 0x00]).unwrap();
+        assert!(responder.ap_wait_active());
+        assert_eq!(responder.read(ap_state).unwrap(), vec![0x01, 0x00]);
+        assert_eq!(responder.take_notification(ap_state), None);
+
+        // Unsubscribed expiry restores read state to 00 00 without queuing.
+        assert!(responder.expire_ap_wait());
+        assert_eq!(responder.read(ap_state).unwrap(), vec![0x00, 0x00]);
+
+        // Late subscribe receives none of the earlier transitions.
+        responder.subscribe(ap_state, CccdMode::Indicate).unwrap();
+        assert_eq!(responder.take_notification(ap_state), None);
+    }
+
+    #[test]
+    fn walk_establishment_clears_subscriptions_across_disconnect_and_reconnect() {
+        use camera_config::index::{
+            BleAwaitDisconnectStep, BleConnectStep, BleDiscoverServicesStep, BleNotifyStep,
+            StepOptions,
+        };
+
+        let notify = "NOTIFY";
+        let mut responder = BleResponder::new([notify.to_string()])
+            .queue_notification(notify, &[0x01, 0x00])
+            .queue_notification(notify, &[0x02, 0x00])
+            .queue_peer_disconnect();
+
+        let notify_step = || {
+            Step::BleNotify(BleNotifyStep {
+                gatt: notify.to_string(),
+                until: BleNotifyUntil::Any,
+                capture_as: Some("last".to_string()),
+                capture: Vec::new(),
+                mode: CccdMode::Indicate,
+                timeout_ms: 1000,
+                opts: StepOptions::default(),
+            })
+        };
+        let steps = vec![
+            Step::BleConnect(BleConnectStep::default()),
+            Step::BleDiscoverServices(BleDiscoverServicesStep::default()),
+            notify_step(),
+            Step::BleAwaitDisconnect(BleAwaitDisconnectStep {
+                timeout_ms: 1000,
+                opts: StepOptions::default(),
+            }),
+            Step::BleConnect(BleConnectStep::default()),
+            Step::BleDiscoverServices(BleDiscoverServicesStep::default()),
+            notify_step(),
+        ];
+
+        let outcome = walk_establishment(
+            &mut responder,
+            &steps,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .expect("walk re-subscribes after disconnect and reconnect");
+        assert_eq!(outcome.scope.get("last").map(String::as_str), Some("0200"));
+        assert_eq!(responder.subscribed(), vec![notify, notify]);
     }
 }

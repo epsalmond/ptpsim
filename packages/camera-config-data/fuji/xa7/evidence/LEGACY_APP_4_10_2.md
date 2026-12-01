@@ -117,6 +117,36 @@ Hardware runs on an X-A7 (2026-11-30, firmware revision unread) and firmware
   behavior of an already-paired camera when the key write is skipped (firmware
   1.33 analysis indicates the gate resets on each connection).
 
+Hardware runs on an X-A7 (2026-11-30 raw ATT and HCI runs, firmware revision
+unread) and firmware 1.33 (model C8131, `FWUP0022.DAT`) analysis established
+AP-state and function-launch behavior (#621):
+
+- AP state (`A68E3F66-0FCC-4395-8D4C-AA980B5877FA`) is a 2-byte characteristic
+  with READ and INDICATE properties and a `0x2902` CCCD directly after its
+  value.
+- On a paired X-A7 in shooting mode, writing the key, phone name, and protocol
+  version, enabling AP-state and transfer-state indications, then writing
+  function launch `04 00` yields AP-state indication `01 00` in about 0.44 s
+  (0.47 s and 1.2 s with date and location sync). The camera's open Wi-Fi
+  network (no passphrase; BSSID differs from the Bluetooth address) is visible
+  within about 16 s.
+- Without descriptor writes, polling AP state by read returns `00 00` then
+  `01 00` from about 1.1 s after `04 00` (transfer state reads `00 00`
+  throughout), and the open Wi-Fi network becomes visible.
+- With no Wi-Fi client joining, the camera indicates `00 00` about 125.8 s
+  after `01 00` (the screen shows "Not found" before that). A second launch
+  needs no power cycle once that timeout ends the earlier AP session.
+- A launch written while an earlier AP session is still up produces no new
+  indication.
+- Enabling AP-state indications sometimes immediately indicates the current
+  value (`00 00`).
+- Launching before pairing finishes on the camera (while showing the
+  post-pairing date prompt) returns a Write Response, keeps AP state at
+  `00 00`, and starts no Wi-Fi network.
+- Not established on hardware: launch values `01 00`, `02 00`, and `03 00`;
+  AP-state values other than `00 00` and `01 00`; and behavior once a Wi-Fi
+  client joins.
+
 The app reads AP state as a `u16-le`:
 
 | Value | Meaning in the app | What the app does after a launch write |
@@ -170,13 +200,18 @@ step in the app.
 
 - **AP-state read poll.** `legacy-app-establish-wifi-ap` reads AP state every
   1000 ms for up to 45000 ms instead of waiting for an indication with no
-  timeout. Both values are client policy. The poll exists because two
-  indication waits on an X-A7 received nothing while reads of the
-  characteristic worked (#412). States 0 and 2 keep the poll waiting, because
-  one read cannot tell "not launched yet" from "launch failed". State 3 ends
-  the walk. The poll has no recorded success on hardware: its one recorded run
-  timed out with no AP-state change (#355). The run that brought the access
-  point up used fixed delays and reads (#412).
+  timeout. Both values are client policy. Hardware runs on a paired X-A7 in
+  shooting mode (#621) confirmed that both paths reach `01 00` after `04 00`:
+  with indications enabled, `01 00` arrives in about 0.44 s to 1.2 s (and
+  enabling the CCCD sometimes immediately indicates `00 00`); without
+  descriptor writes, read polling returns `00 00` then `01 00` from about
+  1.1 s. The manifest keeps read polling so an immediate `00 00` indication on
+  subscribe or a pre-launch `00 00` read does not end the launch. States 0 and
+  2 keep the poll waiting because one read cannot tell "not launched yet" from
+  "launch failed". State 3 ends the walk. Earlier hardware runs where
+  indication waits or read polling saw no AP-state change (#355, #412) matched
+  the behavior seen when launching before pairing finishes on the camera (for
+  example while the post-pairing date prompt is still shown).
 - **Strict serial and SSID reads.** The app continues past any read failure.
   The manifest fails the walk if the `2A25` or SSID read fails: on iOS the
   `2A25` read starts bonding, both values are persisted, and the SSID drives
