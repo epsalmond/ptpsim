@@ -378,14 +378,13 @@ async fn apply_state_patch(context: &Context, body: &[u8]) -> Result<String, Str
     overlay.validate_context(&context.health.profile, &context.health.connection)?;
     let _declared_aux_sync = context.declared_aux_sync.lock().await;
     let (applied, aux_readiness) = {
+        let selection = context
+            .frames
+            .prepare_selection(overlay.liveview_fixture.as_deref())
+            .await?;
         let mut engine = context.engine.lock().await;
-        let applied = crate::apply_state_overlay(
-            &mut engine,
-            &overlay,
-            context.ble.as_ref(),
-            &context.frames,
-        )
-        .await?;
+        let applied =
+            crate::apply_state_overlay(&mut engine, &overlay, context.ble.as_ref(), selection)?;
         let aux_readiness = context
             .declared_aux
             .iter()

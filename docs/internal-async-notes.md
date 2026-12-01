@@ -59,9 +59,10 @@ These sites exist in the current code and are not covered by the tables above.
 - `lib.rs` `handle_command_conn` and `control.rs` `apply_state_patch`: both
   hold the `declared_aux_sync` mutex across `.await`. The command path takes
   `declared_aux_sync`, then the engine, then the session owner; the state patch
-  takes `declared_aux_sync`, then the engine. Session teardown takes the engine,
-  then the session owner. No path acquires these in the reverse order, so they
-  cannot deadlock. The engine guard is dropped before
+  takes `declared_aux_sync`, then the engine. Live-view polls and fixture
+  selections lock the frame source before the engine. Session teardown takes
+  the engine, then the session owner. The push stream drops the engine guard
+  from its phase check before pulling a frame. The engine guard is dropped before
   `DeclaredAuxListener::set_ready(...).await`, which takes the listener's
   `transition` mutex and can wait for an in-flight accept while rebinding. The
   cost is serialization: command operations and `PATCH /state` queue behind a

@@ -61,7 +61,7 @@ fn unique_temp_root(prefix: &str) -> std::path::PathBuf {
 }
 use inbound::{Admission, FrameReadPolicy, FrameReader};
 use tokio::sync::broadcast;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, MutexGuard, Notify};
 use tokio::time::{timeout_at, Duration, Instant};
 
 pub const SERVICE_CONNECTION_LIFECYCLES_SCHEMA_VERSION: &str =
@@ -464,6 +464,29 @@ struct LiveViewFrames {
     fixtures: BTreeMap<String, Arc<[Vec<u8>]>>,
 }
 
+struct LiveViewSelection<'a> {
+    fixture: &'a Arc<[Vec<u8>]>,
+    source: MutexGuard<'a, LoopingFrameSource>,
+}
+
+impl LiveViewFrames {
+    async fn prepare_selection(
+        &self,
+        id: Option<&str>,
+    ) -> Result<Option<LiveViewSelection<'_>>, String> {
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let fixture = self
+            .fixtures
+            .get(id)
+            .ok_or_else(|| format!("unknown live-view fixture '{id}'"))?;
+        // Take the source before the engine, as the command poll does.
+        let source = self.source.lock().await;
+        Ok(Some(LiveViewSelection { fixture, source }))
+    }
+}
+
 fn load_liveview_fixtures(
     directories: Vec<(String, PathBuf)>,
 ) -> std::io::Result<BTreeMap<String, Arc<[Vec<u8>]>>> {
@@ -489,6 +512,11 @@ fn load_liveview_fixtures(
                 format!("could not load live-view fixture '{id}': {error}"),
             )
         })?;
+        if frames.is_empty() {
+            return Err(invalid_config(format!(
+                "live-view fixture '{id}' contains no .jpg frames"
+            )));
+        }
         fixtures.insert(id, frames.into());
     }
     Ok(fixtures)
@@ -591,26 +619,22 @@ struct BleListener {
     socket: ble_socket::BleSocket,
 }
 
-async fn apply_state_overlay(
+fn apply_state_overlay(
     engine: &mut Engine,
     overlay: &StateOverlay,
     ble: Option<&ble_socket::BleSocket>,
-    frames: &LiveViewFrames,
+    selection: Option<LiveViewSelection<'_>>,
 ) -> Result<AppliedStateOverlay, String> {
     let mut engine_overlay = Cow::Borrowed(overlay);
-    let selection = if let Some(id) = overlay.liveview_fixture.as_deref() {
-        let fixture = frames
-            .fixtures
-            .get(id)
-            .ok_or_else(|| format!("unknown live-view fixture '{id}'"))?;
+    if selection.is_some() {
         engine_overlay.to_mut().liveview_fixture = None;
-        // Callers hold the engine lock, matching the engine-to-frames order used by polls.
-        Some((fixture, frames.source.lock().await))
-    } else {
-        None
-    };
+    }
     let mut applied = engine.apply_state_overlay(&engine_overlay)?;
-    if let Some((fixture, mut source)) = selection {
+    if let Some(LiveViewSelection {
+        fixture,
+        mut source,
+    }) = selection
+    {
         *source = LoopingFrameSource::from_shared(Arc::clone(fixture));
         applied.liveview_fixture = true;
     }
@@ -1434,14 +1458,17 @@ impl Server {
         overlay: &StateOverlay,
     ) -> Result<AppliedStateOverlay, String> {
         overlay.validate_context(&self.config.profile, &self.config.connection)?;
+        let selection = self
+            .frames
+            .prepare_selection(overlay.liveview_fixture.as_deref())
+            .await?;
         let mut engine = self.engine.lock().await;
         apply_state_overlay(
             &mut engine,
             overlay,
             self.ble.as_ref().map(|ble| &ble.socket),
-            &self.frames,
+            selection,
         )
-        .await
     }
 
     /// Serve until `shutdown` resolves (the `/shutdown` endpoint or a SIGTERM
@@ -3819,6 +3846,18 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn named_liveview_fixture_requires_frames() {
+        let empty = tempfile::tempdir().unwrap();
+        assert!(load_liveview_frames(Some(empty.path()), None)
+            .unwrap()
+            .is_empty());
+        let error =
+            load_liveview_fixtures(vec![("wide".into(), empty.path().to_path_buf())]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("wide"));
+    }
 
     const LIFECYCLE_MANIFEST: &str = r#"
 schema: camera-config/v1
