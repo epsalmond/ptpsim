@@ -41,10 +41,17 @@ Fresh pairing and saved-key reconnect run the same queue:
 5. When the `2A00` read completes with status 0, the app issues a second,
    byte-identical name write outside the queue. It races the next queued read
    (`2A25`), so either can reach the wire first.
-6. Enable CCCDs, in order, for SSID, AP state, transfer state, date sync,
-   location sync, and firmware state (only when discovered). SSID, AP state,
-   transfer state, and firmware state use indication (`02 00`). Date sync and
-   location sync use notification (`01 00`).
+6. Enable CCCDs, in order, for AP state, transfer state, date sync, location
+   sync, and firmware state (only when discovered). AP state, transfer state,
+   and firmware state use indication (`02 00`). Date sync and location sync use
+   notification (`01 00`). On X-A7 hardware (firmware 1.33), the SSID
+   characteristic (`BF6DC9CF-3606-4EC9-A4C8-D77576E93EA4`) is read-only with no
+   `0x2902` CCCD descriptor; under the app's missing-descriptor rule below, it
+   is skipped rather than subscribed. Exactly five characteristics in that
+   service have a `0x2902` descriptor directly after their value: AP state,
+   transfer state, date sync, location sync, and firmware state. A hardware run
+   that skipped subscribing to SSID and enabled the other four in the app's
+   order completed pairing ("Pairing complete") (#622).
 7. When the last descriptor callback finds the CCCD queue empty, the app marks
    the link ready. In parallel it reads AP state, then transfer state. Ready
    does not wait for those two reads.
@@ -148,6 +155,10 @@ step in the app.
   The manifest fails the walk if the `2A25` or SSID read fails: on iOS the
   `2A25` read starts bonding, both values are persisted, and the SSID drives
   the Wi-Fi join.
+- **No SSID subscribe.** On X-A7 hardware, the SSID characteristic is read-only
+  with no `0x2902` CCCD descriptor, so the manifest omits subscribing to SSID
+  and subscribes only to the five characteristics in that service that expose a
+  `0x2902` descriptor (#622).
 - **AP-state subscribe.** Strict, unlike a single CCCD in the app: the app
   never marks the link ready when the remaining CCCD writes fail without a
   callback, as on a dropped link, and a tolerant step cannot express that.

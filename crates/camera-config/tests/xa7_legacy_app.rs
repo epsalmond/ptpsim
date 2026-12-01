@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use camera_config::index::{ResolvedManufacturerIndex, Step};
+use camera_config::index::{FamilyBleBlock, ResolvedManufacturerIndex, Step};
 use camera_config::{CameraManifest, ModeEntryExecution, SocketRole, WireFraming};
 
 fn body_text() -> String {
@@ -11,7 +11,7 @@ fn body_text() -> String {
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
-fn xa7_plan_steps(mechanism: &str) -> Vec<Step> {
+fn xa7_ble() -> FamilyBleBlock {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/camera-config-data/fuji/index.yaml");
     let yaml = std::fs::read_to_string(&path)
@@ -24,6 +24,10 @@ fn xa7_plan_steps(mechanism: &str) -> Vec<Step> {
         .expect("X-A7 model")
         .ble
         .expect("X-A7 BLE block")
+}
+
+fn xa7_plan_steps(mechanism: &str) -> Vec<Step> {
+    xa7_ble()
         .establishment(mechanism)
         .unwrap_or_else(|| panic!("X-A7 {mechanism} plan"))
         .steps
@@ -149,7 +153,7 @@ fn xa7_manifest_contains_only_public_relative_evidence_paths() {
 #[test]
 fn xa7_registration_tolerates_what_the_legacy_app_tolerates() {
     let pair = xa7_plan_steps("legacy-app-pair");
-    assert_eq!(pair.len(), 30, "the step count is unchanged");
+    assert_eq!(pair.len(), 29, "registration plan has 29 steps");
     assert_eq!(
         strict_paths(&pair),
         [
@@ -162,9 +166,31 @@ fn xa7_registration_tolerates_what_the_legacy_app_tolerates() {
             "steps[8].bleWrite",
             "steps[9].bleRead",
             "steps[10].bleRead",
-            "steps[23].bleSubscribe",
-            "steps[28].bleRead",
+            "steps[22].bleSubscribe",
+            "steps[27].bleRead",
         ]
+    );
+    let ble = xa7_ble();
+    let subscribed_uuids: Vec<&str> = pair
+        .iter()
+        .filter_map(|step| match step {
+            Step::BleSubscribe(sub) => Some(sub.gatt.as_str()),
+            _ => None,
+        })
+        .collect();
+    let expected_uuids: Vec<&str> = [
+        "apState",
+        "transferState",
+        "dateSyncState",
+        "locationSyncState",
+        "firmwareUpdateState",
+    ]
+    .into_iter()
+    .map(|key| ble.gatt[key].as_str())
+    .collect();
+    assert_eq!(
+        subscribed_uuids, expected_uuids,
+        "SSID is read-only with no 0x2902 descriptor and must not be subscribed (#622)"
     );
     for (index, capture) in [
         (11, "reservationAfterShooting"),

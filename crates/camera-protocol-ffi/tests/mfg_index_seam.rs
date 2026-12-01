@@ -1002,7 +1002,7 @@ fn xa7_signature_selects_the_dedicated_legacy_app_manifest() {
         .expect("legacy app registration plan");
     assert_eq!(plan.plan_handle, "xa7:ble");
     assert_eq!(plan.mechanism, "legacy-app-pair");
-    assert_eq!(plan.steps.len(), 30);
+    assert_eq!(plan.steps.len(), 29);
     assert!(matches!(
         plan.steps.get(2),
         Some(Step::BleRequestMtu {
