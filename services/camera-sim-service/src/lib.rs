@@ -381,6 +381,7 @@ pub mod control;
 #[doc(hidden)]
 pub mod inbound;
 mod metrics;
+mod overlay_history;
 mod state_callback;
 mod state_json;
 mod trace;
@@ -1643,6 +1644,7 @@ impl Server {
                 lifecycles: lifecycles.clone(),
                 state_notify: state_dirty.clone(),
                 callbacks: state_callbacks.clone(),
+                overlays: Arc::new(Mutex::new(overlay_history::OverlayHistory::default())),
                 trace: trace.clone(),
                 observations: observations.clone(),
                 metrics: metrics.clone(),

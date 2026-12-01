@@ -353,6 +353,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "zune-jpeg",
 ]
 

@@ -833,6 +833,7 @@ Implemented:
 - `GET /healthz`
 - `GET /state`
 - `PATCH /state`
+- `GET /state-overlays` and `GET /state-overlays?after=<cursor>` ([capture and replay](docs/INTEGRATION.md#8-validate-against-the-simulator))
 - `POST /control/advance-property`
 - `GET /connection-lifecycles`
 - `POST /callbacks`

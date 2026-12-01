@@ -24,6 +24,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{broadcast, Mutex, Notify};
 use tokio::time::{timeout_at, Instant};
 
+use crate::overlay_history::OverlayHistory;
 use crate::state_callback::Registry;
 use crate::state_json::snapshot_json;
 use crate::trace::TraceLog;
@@ -80,6 +81,7 @@ pub struct Context {
     pub(crate) state_notify: Arc<Notify>,
     pub(crate) callbacks: Registry,
     pub(crate) trace: TraceLog,
+    pub(crate) overlays: Arc<Mutex<OverlayHistory>>,
     pub(crate) observations: ObservationRecorder,
     pub(crate) metrics: Metrics,
     pub(crate) shutdown: broadcast::Sender<()>,
@@ -113,6 +115,24 @@ pub async fn handle(mut stream: TcpStream, context: Context) {
                 snapshot_json(&engine)
             };
             Response::ok(body)
+        }
+        ("GET", path) if path == "/state-overlays" || path.starts_with("/state-overlays?") => {
+            let after = path
+                .split_once('?')
+                .map(|(_, query)| {
+                    query
+                        .strip_prefix("after=")
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .ok_or_else(|| "expected state-overlays?after=<unsigned cursor>".to_owned())
+                })
+                .transpose();
+            let history = context.overlays.lock().await;
+            match after.and_then(|after| {
+                history.export(&context.health.profile, &context.health.connection, after)
+            }) {
+                Ok(body) => Response::ok(body),
+                Err(error) => Response::bad_request(error),
+            }
         }
         ("GET", "/connection-lifecycles") => match context.lifecycles.json() {
             Ok(body) => Response::ok(body),
@@ -398,6 +418,8 @@ async fn apply_state_patch(context: &Context, body: &[u8]) -> Result<String, Str
             .await
             .map_err(|error| error.to_string())?;
     }
+    // The patch lock still orders this append with every other control client's mutation.
+    context.overlays.lock().await.record(overlay);
     Ok(serde_json::json!({ "ok": true, "applied": applied }).to_string())
 }
 
