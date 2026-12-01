@@ -5084,6 +5084,185 @@ properties: {}
         task.await.unwrap();
     }
 
+    fn hold_listening_aux_listener(listener: &DeclaredAuxListener) -> Arc<TcpListener> {
+        let state = listener.state.lock().unwrap();
+        let DeclaredAuxListenerState::Listening { listener, .. } = &*state else {
+            panic!("declared listener should be listening");
+        };
+        Arc::clone(listener)
+    }
+
+    async fn bind_two_declared_aux_server(root: &std::path::Path) -> Server {
+        let addr = "127.0.0.1:0".parse().unwrap();
+        Server::bind(Config {
+            instance_id: "aux-update-test".into(),
+            profile: "test".into(),
+            connection: "app".into(),
+            manifest_yaml: r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: Overlay, firmware: "1" }
+connections:
+  app:
+    kind: ptpip-app
+    initShape: app82
+    commandFraming: compressed
+    eventFraming: usb
+    bindings:
+      command: 15740
+      event: { port: 15741, availableAfter: { operation: "0x1002" } }
+      liveView: { port: 15742, availableAfter: { operation: "0x1002" } }
+operations:
+  "0x1002": { name: OpenSession, connections: [app] }
+properties: {}
+"#
+            .into(),
+            media_root: root.into(),
+            command_bind: Some(addr),
+            event_bind: Some(addr),
+            liveview_bind: Some(addr),
+            knock_bind: None,
+            pcss_init_fails: 0,
+            pcss_shutter_enqueue_count: 0,
+            control_bind: addr,
+            liveview_dir: None,
+            state_callback: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn send_state_patch(control: SocketAddr, body: &str) -> (String, serde_json::Value) {
+        let mut patch = TcpStream::connect(control).await.unwrap();
+        patch
+            .write_all(
+                format!(
+                    "PATCH /state HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = String::new();
+        patch.read_to_string(&mut response).await.unwrap();
+        let (headers, json_body) = response
+            .split_once("\r\n\r\n")
+            .expect("control response header terminator");
+        let status = headers.lines().next().unwrap_or("").to_string();
+        let payload = serde_json::from_str(json_body).unwrap();
+        (status, payload)
+    }
+
+    #[tokio::test]
+    async fn state_patch_updates_remaining_aux_listeners_after_first_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let server = bind_two_declared_aux_server(root.path()).await;
+        let command = server.command_addr();
+        let control = server.control_addr();
+        let liveview_addr = server.liveview_addr_opt().unwrap();
+        let event = server.event.as_ref().unwrap().declared().unwrap();
+        let liveview = server.liveview.as_ref().unwrap().declared().unwrap();
+        let (shutdown, receiver) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server.run(receiver));
+
+        let mut command_stream = connect_lifecycle_command(command).await;
+        assert_eq!(
+            lifecycle_operation(&mut command_stream, op::OPEN_SESSION, 1, vec![1])
+                .await
+                .code,
+            resp::OK
+        );
+        let active_liveview =
+            tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(liveview_addr))
+                .await
+                .expect("live-view connect should not time out")
+                .expect("live-view listener should accept connections after OpenSession");
+        drop(active_liveview);
+        // Holding the event listener keeps its port occupied across deactivation rebind.
+        let _held_event = hold_listening_aux_listener(&event);
+
+        let (status, payload) = send_state_patch(control, r#"{"phase":"liveView"}"#).await;
+        assert!(
+            matches!(
+                *liveview.state.lock().unwrap(),
+                DeclaredAuxListenerState::Bound(_)
+            ),
+            "second auxiliary listener should deactivate after first fails"
+        );
+        assert!(
+            TcpStream::connect(liveview_addr).await.is_err(),
+            "second auxiliary listener should refuse connections after deactivation"
+        );
+
+        let error = payload["error"].as_str().unwrap_or("");
+        assert!(status.starts_with("HTTP/1.1 500"), "{status} {payload}");
+        assert!(error.contains("state overlay applied"), "{payload}");
+        assert!(error.contains("event:"), "{payload}");
+        assert!(
+            !error.contains("liveView:"),
+            "succeeding listener should not appear in errors: {payload}"
+        );
+
+        let export = control_json(control, "/state-overlays?after=0").await;
+        assert_eq!(
+            export["entries"],
+            serde_json::json!([{
+                "cursor": 1, "overlay": {"phase": "liveView"}
+            }])
+        );
+
+        drop(command_stream);
+        shutdown.send(()).unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn state_patch_preserves_all_aux_listener_failures() {
+        let root = tempfile::tempdir().unwrap();
+        let server = bind_two_declared_aux_server(root.path()).await;
+        let command = server.command_addr();
+        let control = server.control_addr();
+        let event = server.event.as_ref().unwrap().declared().unwrap();
+        let liveview = server.liveview.as_ref().unwrap().declared().unwrap();
+        let (shutdown, receiver) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server.run(receiver));
+
+        let mut command_stream = connect_lifecycle_command(command).await;
+        assert_eq!(
+            lifecycle_operation(&mut command_stream, op::OPEN_SESSION, 1, vec![1])
+                .await
+                .code,
+            resp::OK
+        );
+        let _held_event = hold_listening_aux_listener(&event);
+        let _held_liveview = hold_listening_aux_listener(&liveview);
+
+        let (status, payload) = send_state_patch(control, r#"{"phase":"liveView"}"#).await;
+        let error = payload["error"].as_str().unwrap_or("");
+        assert!(status.starts_with("HTTP/1.1 500"), "{status} {payload}");
+        assert!(error.contains("state overlay applied"), "{payload}");
+        assert!(
+            error.contains("event:"),
+            "first listener failure should be preserved: {payload}"
+        );
+        assert!(
+            error.contains("liveView:"),
+            "second listener failure should be preserved: {payload}"
+        );
+
+        let export = control_json(control, "/state-overlays?after=0").await;
+        assert_eq!(
+            export["entries"],
+            serde_json::json!([{
+                "cursor": 1, "overlay": {"phase": "liveView"}
+            }])
+        );
+
+        drop(command_stream);
+        shutdown.send(()).unwrap();
+        task.await.unwrap();
+    }
+
     #[test]
     fn declared_aux_socket_enables_reuseaddr() {
         let socket = bind_declared_socket("127.0.0.1:0".parse().unwrap()).unwrap();
