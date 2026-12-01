@@ -36,3 +36,4 @@ protocol-primitives = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
+zune-jpeg = "0.5.12"

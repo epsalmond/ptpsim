@@ -1,6 +1,8 @@
 //! Live-view frame sources. The engine pulls frames independently of the
 //! command channel, so control operations never stall the stream.
 
+use std::sync::Arc;
+
 /// A source of JPEG frames for the live-view socket.
 pub trait FrameSource: Send {
     fn next_frame(&mut self) -> Option<Vec<u8>>;
@@ -8,13 +10,18 @@ pub trait FrameSource: Send {
 
 /// Cycles through a fixed set of frames (e.g. a directory of MJPEG frames).
 pub struct LoopingFrameSource {
-    frames: Vec<Vec<u8>>,
+    frames: Arc<[Vec<u8>]>,
     idx: usize,
 }
 
 impl LoopingFrameSource {
     pub fn new(frames: Vec<Vec<u8>>) -> Self {
-        LoopingFrameSource { frames, idx: 0 }
+        Self::from_shared(frames.into())
+    }
+
+    /// Start a fresh cursor over an already loaded set of frames.
+    pub fn from_shared(frames: Arc<[Vec<u8>]>) -> Self {
+        Self { frames, idx: 0 }
     }
 }
 

@@ -7,8 +7,10 @@
 //! switches to the manifest-selected standard, compressed, or USB/PIMA
 //! operation framing.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -457,6 +459,41 @@ fn load_liveview_frames(
     Ok(out)
 }
 
+struct LiveViewFrames {
+    source: Mutex<LoopingFrameSource>,
+    fixtures: BTreeMap<String, Arc<[Vec<u8>]>>,
+}
+
+fn load_liveview_fixtures(
+    directories: Vec<(String, PathBuf)>,
+) -> std::io::Result<BTreeMap<String, Arc<[Vec<u8>]>>> {
+    let mut fixtures = BTreeMap::new();
+    for (id, directory) in directories {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(invalid_config(format!(
+                "invalid live-view fixture identifier '{id}'"
+            )));
+        }
+        if fixtures.contains_key(&id) {
+            return Err(invalid_config(format!(
+                "duplicate live-view fixture identifier '{id}'"
+            )));
+        }
+        let frames = load_liveview_frames(Some(&directory), None).map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("could not load live-view fixture '{id}': {error}"),
+            )
+        })?;
+        fixtures.insert(id, frames.into());
+    }
+    Ok(fixtures)
+}
+
 fn observation_recorder(
     config: &Config,
     manifest: &CameraManifest,
@@ -542,7 +579,7 @@ pub struct Server {
     /// Shared looping frame source (one cursor across all live-view clients —
     /// the normal lease shape is one camera = one client; cursor sharing is
     /// harmless if a smoke client connects alongside the real one).
-    frames: Arc<Mutex<LoopingFrameSource>>,
+    frames: Arc<LiveViewFrames>,
     observations: ObservationRecorder,
     /// Opt-in BLE socket (`docs/TRANSPORTS.md` "BLE socket"). Absent unless
     /// [`Server::enable_ble_socket`] ran.
@@ -554,12 +591,29 @@ struct BleListener {
     socket: ble_socket::BleSocket,
 }
 
-fn apply_state_overlay(
+async fn apply_state_overlay(
     engine: &mut Engine,
     overlay: &StateOverlay,
     ble: Option<&ble_socket::BleSocket>,
+    frames: &LiveViewFrames,
 ) -> Result<AppliedStateOverlay, String> {
-    let applied = engine.apply_state_overlay(overlay)?;
+    let mut engine_overlay = Cow::Borrowed(overlay);
+    let selection = if let Some(id) = overlay.liveview_fixture.as_deref() {
+        let fixture = frames
+            .fixtures
+            .get(id)
+            .ok_or_else(|| format!("unknown live-view fixture '{id}'"))?;
+        engine_overlay.to_mut().liveview_fixture = None;
+        // Callers hold the engine lock, matching the engine-to-frames order used by polls.
+        Some((fixture, frames.source.lock().await))
+    } else {
+        None
+    };
+    let mut applied = engine.apply_state_overlay(&engine_overlay)?;
+    if let Some((fixture, mut source)) = selection {
+        *source = LoopingFrameSource::from_shared(Arc::clone(fixture));
+        applied.liveview_fixture = true;
+    }
     if let Some(ble) = ble {
         ble.set_transfer_active(engine.camera_initiated_transfer_active());
     }
@@ -854,7 +908,7 @@ struct CommandResources {
     engine: Arc<Mutex<Engine>>,
     session_owner: Arc<Mutex<Option<u64>>>,
     lifecycles: ConnectionLifecycles,
-    frames: Arc<Mutex<LoopingFrameSource>>,
+    frames: Arc<LiveViewFrames>,
     event_tx: broadcast::Sender<camera_sim::QueuedEvent>,
     state_dirty: Arc<Notify>,
     context: CommandContext,
@@ -1047,6 +1101,14 @@ fn bind_declared_socket(addr: SocketAddr) -> std::io::Result<TcpSocket> {
 
 impl Server {
     pub async fn bind(config: Config) -> std::io::Result<Self> {
+        Self::bind_with_liveview_fixtures(config, Vec::new()).await
+    }
+
+    /// Load named local fixture directories before binding the service.
+    pub async fn bind_with_liveview_fixtures(
+        config: Config,
+        fixture_directories: Vec<(String, PathBuf)>,
+    ) -> std::io::Result<Self> {
         let manifest = CameraManifest::from_yaml(&config.manifest_yaml)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         // Refuse to boot with a manifest this build can't faithfully serve —
@@ -1229,7 +1291,11 @@ impl Server {
         let engine = Arc::new(Mutex::new(engine_value));
         let frame_bytes = load_liveview_frames(config.liveview_dir.as_deref(), liveview_fixture)?;
         let frame_count = frame_bytes.len();
-        let frames = Arc::new(Mutex::new(LoopingFrameSource::new(frame_bytes)));
+        let fixtures = load_liveview_fixtures(fixture_directories)?;
+        let frames = Arc::new(LiveViewFrames {
+            source: Mutex::new(LoopingFrameSource::new(frame_bytes)),
+            fixtures,
+        });
         tracing::info!(frame_count, "live-view frame source loaded");
         let command = TcpListener::bind(command_bind).await?;
         let liveview = match liveview_bind {
@@ -1373,7 +1439,9 @@ impl Server {
             &mut engine,
             overlay,
             self.ble.as_ref().map(|ble| &ble.socket),
+            &self.frames,
         )
+        .await
     }
 
     /// Serve until `shutdown` resolves (the `/shutdown` endpoint or a SIGTERM
@@ -1544,6 +1612,7 @@ impl Server {
             let context = control::Context {
                 health,
                 engine: engine.clone(),
+                frames: frames.clone(),
                 lifecycles: lifecycles.clone(),
                 state_notify: state_dirty.clone(),
                 callbacks: state_callbacks.clone(),
@@ -1792,7 +1861,7 @@ impl Server {
 async fn stream_liveview(
     mut stream: TcpStream,
     engine: Arc<Mutex<Engine>>,
-    frames: Arc<Mutex<LoopingFrameSource>>,
+    frames: Arc<LiveViewFrames>,
     metrics: Metrics,
     timing: Option<LiveViewSimulationTiming>,
 ) {
@@ -1851,7 +1920,7 @@ async fn stream_liveview(
                 }
                 // Lock → pull frame → guard drops at end of statement; the
                 // network write below never executes under either mutex.
-                let Some(jpeg) = frames.lock().await.next_frame() else {
+                let Some(jpeg) = frames.source.lock().await.next_frame() else {
                     continue;
                 };
                 let packet = protocol_primitives::liveview::frame_packet(&jpeg, frame_counter);
@@ -2511,7 +2580,7 @@ async fn handle_command_conn_inner(
         let _declared_aux_sync = declared_aux_sync.lock().await;
         let (reply, applied_fault, events, observation_context, aux_readiness, event_generation) = {
             let mut live_view_frames = if context.poll_live_view_op == Some(req.code) {
-                Some(frames.lock().await)
+                Some(frames.source.lock().await)
             } else {
                 None
             };

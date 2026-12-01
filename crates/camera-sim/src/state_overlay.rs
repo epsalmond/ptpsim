@@ -42,6 +42,9 @@ pub struct StateOverlay {
     /// name. An undeclared name rejects the whole overlay.
     #[serde(default)]
     pub states: BTreeMap<String, bool>,
+    /// Select a configured frame set on the service. The engine has no fixture catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveview_fixture: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -56,6 +59,8 @@ pub struct AppliedStateOverlay {
     pub aux_reset: bool,
     /// How many simulator-state entries the overlay set.
     pub states: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub liveview_fixture: bool,
 }
 
 impl StateOverlay {
@@ -172,6 +177,7 @@ impl StagedOverlay {
                 aux_descriptor_budget: overlay.aux_descriptor_budget.is_some(),
                 aux_reset: overlay.aux_reset.is_some(),
                 states: states.len(),
+                liveview_fixture: false,
             },
             props,
             states,
