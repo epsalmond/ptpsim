@@ -110,6 +110,48 @@ example. `packages/fixtures/startup-state/gfx100ii-memory-card-slot1-empty.yaml`
 starts the GFX100 II in its manifest-declared `memoryCardSlot1Empty` state, in
 which App image import answers `0x2019`.
 
+To select live-view JPEGs from a state file, configure fixture directories at
+launch with repeatable `--liveview-fixture ID=DIR` options. The selector is an
+identifier made of ASCII letters, digits, hyphens, or underscores. Each named
+directory must contain at least one `.jpg` frame. The service loads them in
+filename order before accepting requests.
+
+```sh
+card=$(mktemp -d)
+cargo run -p camera-sim-service -- \
+  --manifest packages/camera-config-data/fuji/gfx100ii/gfx100ii.consolidated.yaml \
+  --connection wireless-tether --media-root "$card" \
+  --liveview-fixture 4x3=packages/fixtures/liveview/640x480 \
+  --liveview-fixture 3x2=packages/fixtures/liveview/720x480 \
+  --liveview-fixture 16x9=packages/fixtures/liveview/768x432 \
+  --startup-state packages/fixtures/startup-state/gfx100ii-liveview-4x3.yaml
+```
+
+The example state file sets `liveview_fixture: 4x3`. While the service is
+running, `camera-simctl state patch --overlay '{"liveview_fixture":"16x9"}'`
+changes the source for the next frame selected by the service. Reapplying a
+fixture starts its sequence from the first JPEG. An overlay that omits the
+selector keeps the current source. An unknown identifier rejects the entire
+overlay. File paths are supplied at launch only. When startup omits a selector,
+`--liveview-dir` and the connection's built-in fixtures retain their existing
+precedence. Use the JPEGs on the wire to verify the selected frame set.
+`GET /state` reports camera state. The patch reply reports whether it applied
+a fixture selection.
+
+The 3:2 and 16:9 fixture JPEGs are solid-color images for layout and decoding.
+They were generated with ImageMagick 7.1.2-35 from the repository root.
+
+```sh
+magick -size 720x480 'xc:#286348' -strip -sampling-factor 4:2:0 -quality 85 \
+  packages/fixtures/liveview/720x480/frame_01.jpg
+magick -size 768x432 'xc:#4a3976' -strip -sampling-factor 4:2:0 -quality 85 \
+  packages/fixtures/liveview/768x432/frame_01.jpg
+```
+
+The wire regression is `cargo test -p camera-sim-service --test smoke
+pcss_liveview_selects_configured_fixtures`. It decodes the JPEGs from the
+camera connection after applying the fixture selectors.
+
 For CI, build the container image:
 
 ```sh

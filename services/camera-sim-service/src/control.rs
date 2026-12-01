@@ -27,7 +27,7 @@ use tokio::time::{timeout_at, Instant};
 use crate::state_callback::Registry;
 use crate::state_json::snapshot_json;
 use crate::trace::TraceLog;
-use crate::{ConnectionLifecycles, DeclaredAuxListener, Metrics};
+use crate::{ConnectionLifecycles, DeclaredAuxListener, LiveViewFrames, Metrics};
 
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -75,6 +75,7 @@ impl Health {
 pub struct Context {
     pub(crate) health: Health,
     pub(crate) engine: Arc<Mutex<Engine>>,
+    pub(crate) frames: Arc<LiveViewFrames>,
     pub(crate) lifecycles: ConnectionLifecycles,
     pub(crate) state_notify: Arc<Notify>,
     pub(crate) callbacks: Registry,
@@ -377,8 +378,13 @@ async fn apply_state_patch(context: &Context, body: &[u8]) -> Result<String, Str
     overlay.validate_context(&context.health.profile, &context.health.connection)?;
     let _declared_aux_sync = context.declared_aux_sync.lock().await;
     let (applied, aux_readiness) = {
+        let selection = context
+            .frames
+            .prepare_selection(overlay.liveview_fixture.as_deref())
+            .await?;
         let mut engine = context.engine.lock().await;
-        let applied = crate::apply_state_overlay(&mut engine, &overlay, context.ble.as_ref())?;
+        let applied =
+            crate::apply_state_overlay(&mut engine, &overlay, context.ble.as_ref(), selection)?;
         let aux_readiness = context
             .declared_aux
             .iter()

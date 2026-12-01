@@ -1,0 +1,3 @@
+schema: ptpsim-startup-state/v1
+connection: wireless-tether
+liveview_fixture: 4x3

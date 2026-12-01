@@ -61,6 +61,9 @@ struct Args {
     /// Poll delivery sends a frame per successful poll.
     #[arg(long)]
     liveview_dir: Option<PathBuf>,
+    /// Configure a named local JPEG set for startup and live state overlays. Repeat for each set.
+    #[arg(long = "liveview-fixture", value_name = "ID=DIR", value_parser = parse_liveview_fixture)]
+    liveview_fixtures: Vec<(String, PathBuf)>,
     /// Optional observer URL. When set, the service POSTs a JSON snapshot of
     /// camera state (phase, session, device-property map, media object count) to
     /// this URL whenever it changes — fire-and-forget, debounced, never blocks
@@ -115,7 +118,7 @@ async fn main() -> anyhow::Result<()> {
         state_callback: args.state_callback,
     };
 
-    let mut server = Server::bind(config).await?;
+    let mut server = Server::bind_with_liveview_fixtures(config, args.liveview_fixtures).await?;
     if let (Some(bind), Some(scenario)) = (args.ble_bind, args.ble_scenario.as_deref()) {
         server
             .enable_ble_socket(bind, scenario, args.ble_allow_non_loopback)
@@ -133,6 +136,7 @@ async fn main() -> anyhow::Result<()> {
             phase = applied.phase,
             session_open = applied.session_open,
             camera_initiated_transfer_active = applied.camera_initiated_transfer_active,
+            liveview_fixture = overlay.liveview_fixture.as_deref(),
             "startup state applied"
         );
     }
@@ -156,6 +160,14 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn parse_liveview_fixture(value: &str) -> Result<(String, PathBuf), String> {
+    let (id, directory) = value
+        .split_once('=')
+        .filter(|(id, directory)| !id.is_empty() && !directory.is_empty())
+        .ok_or_else(|| "expected a live-view fixture as ID=DIR".to_string())?;
+    Ok((id.to_string(), PathBuf::from(directory)))
+}
+
 fn load_startup_state(path: &std::path::Path) -> anyhow::Result<StateOverlay> {
     let raw = std::fs::read_to_string(path)?;
     serde_yaml::from_str(&raw)
@@ -176,6 +188,27 @@ mod tests {
 
     fn parse(extra: &[&str]) -> Result<Args, clap::Error> {
         Args::try_parse_from(REQUIRED.iter().chain(extra))
+    }
+
+    #[test]
+    fn liveview_fixture_flag_accepts_repeated_id_and_directory_pairs() {
+        let args = parse(&[
+            "--liveview-fixture",
+            "narrow=fixtures/narrow",
+            "--liveview-fixture",
+            "wide=fixtures/wide",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.liveview_fixtures,
+            vec![
+                ("narrow".into(), "fixtures/narrow".into()),
+                ("wide".into(), "fixtures/wide".into()),
+            ],
+        );
+        for malformed in ["fixtures/wide", "=fixtures/wide", "wide="] {
+            assert!(parse(&["--liveview-fixture", malformed]).is_err());
+        }
     }
 
     #[test]

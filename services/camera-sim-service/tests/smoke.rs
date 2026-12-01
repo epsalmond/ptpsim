@@ -2405,13 +2405,25 @@ properties: {}
     });
 }
 
+fn liveview_fixture_dir(dimensions: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/fixtures/liveview")
+        .join(dimensions)
+}
+
+fn decode_jpeg_dimensions(jpeg: &[u8]) -> (usize, usize) {
+    let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg));
+    assert!(!decoder.decode().unwrap().is_empty());
+    decoder.dimensions().unwrap()
+}
+
 #[tokio::test]
 async fn service_serves_builtin_wireless_tether_liveview() {
     use ptp_core::codes::{op as code, resp};
 
     // The wireless-tether recipe requires the object queue to be clear.
     let card = tempfile::tempdir().unwrap();
-    let server = Server::bind(Config {
+    let config = Config {
         instance_id: "pcss-liveview".into(),
         profile: "fuji/gfx100ii/fw0230".into(),
         connection: "wireless-tether".into(),
@@ -2426,7 +2438,11 @@ async fn service_serves_builtin_wireless_tether_liveview() {
         control_bind: "127.0.0.1:0".parse().unwrap(),
         liveview_dir: None,
         state_callback: None,
-    })
+    };
+    let server = Server::bind_with_liveview_fixtures(
+        config,
+        vec![("4x3".into(), liveview_fixture_dir("640x480"))],
+    )
     .await
     .unwrap();
     let command_addr = server.command_addr();
@@ -2464,11 +2480,7 @@ async fn service_serves_builtin_wireless_tether_liveview() {
             assert_eq!(frame.transaction_id, tid);
             let jpeg = frame.payload;
             assert!(jpeg.starts_with(&[0xff, 0xd8]) && jpeg.ends_with(&[0xff, 0xd9]));
-            // SOF0, segment length, precision, height 768, width 1024.
-            let baseline_dimensions = [0xff, 0xc0, 0, 0x11, 8, 3, 0, 4, 0];
-            assert!(jpeg
-                .windows(baseline_dimensions.len())
-                .any(|part| part == baseline_dimensions));
+            assert_eq!(decode_jpeg_dimensions(&jpeg), (1024, 768));
             let PtpIpPacket::OperationResponse(response) =
                 fuji_framing::decode(&read_frame(&mut cmd)).unwrap()
             else {
@@ -2479,6 +2491,122 @@ async fn service_serves_builtin_wireless_tether_liveview() {
         }
         assert_ne!(frames[0], frames[1]);
         assert_eq!(frames[0], frames[2]);
+    })
+    .await
+    .unwrap();
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn pcss_liveview_selects_configured_fixtures() {
+    use camera_sim::StateOverlay;
+    use ptp_core::codes::op as code;
+
+    let card = tempfile::tempdir().unwrap();
+    let config = Config {
+        instance_id: "pcss-liveview-fixtures".into(),
+        profile: "fuji/gfx100ii/fw0230".into(),
+        connection: "wireless-tether".into(),
+        manifest_yaml: real_gfx_manifest(),
+        media_root: card.path().to_path_buf(),
+        command_bind: Some("127.0.0.1:0".parse().unwrap()),
+        liveview_bind: None,
+        event_bind: None,
+        knock_bind: None,
+        pcss_init_fails: 0,
+        pcss_shutter_enqueue_count: 0,
+        control_bind: "127.0.0.1:0".parse().unwrap(),
+        liveview_dir: None,
+        state_callback: None,
+    };
+    let server = Server::bind_with_liveview_fixtures(
+        config,
+        vec![
+            ("4x3".into(), liveview_fixture_dir("640x480")),
+            ("3x2".into(), liveview_fixture_dir("720x480")),
+            ("16x9".into(), liveview_fixture_dir("768x432")),
+        ],
+    )
+    .await
+    .unwrap();
+    let startup = serde_yaml::from_str(include_str!(
+        "../../../packages/fixtures/startup-state/gfx100ii-liveview-4x3.yaml"
+    ))
+    .unwrap();
+    server.apply_startup_state(&startup).await.unwrap();
+    let command = server.command_addr();
+    let control = server.control_addr();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(server.run(shutdown_rx));
+
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = connect_pcss(command, "sim");
+        cmd.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        open_session(&mut cmd);
+        set_prop(&mut cmd, 2, 0xd1bc, &2u16.to_le_bytes());
+        write_frame(&mut cmd, &op(code::INITIATE_OPEN_CAPTURE, 3, vec![0, 0]));
+        read_ok(&mut cmd);
+
+        let mut transaction_id = 3;
+        let mut poll = || {
+            transaction_id += 1;
+            write_frame(&mut cmd, &op(0x9018, transaction_id, vec![]));
+            let jpeg = read_data_reply(&mut cmd);
+            (decode_jpeg_dimensions(&jpeg), jpeg)
+        };
+
+        let first = poll();
+        assert_eq!(first.0, (640, 480));
+
+        let patch = |body: &str| http_patch(control, "/state", body);
+        let props_only = patch(r#"{"props":{"0xd02a":2000}}"#);
+        assert!(props_only.starts_with("HTTP/1.1 200"), "{props_only}");
+        assert!(!props_only.contains("liveview_fixture"), "{props_only}");
+
+        let unknown = patch(r#"{"liveview_fixture":"../640x480","props":{"0xd02a":4000}}"#);
+        assert!(unknown.starts_with("HTTP/1.1 400"), "{unknown}");
+        assert!(unknown.contains("unknown live-view fixture"), "{unknown}");
+        assert!(http_get(control, "/state").contains("\"0xd02a\":2000"));
+        let (_, second) = poll();
+        assert_eq!(
+            second,
+            std::fs::read(liveview_fixture_dir("640x480").join("frame_02.jpg")).unwrap(),
+        );
+
+        let invalid_props = patch(r#"{"liveview_fixture":"4x3","props":{"0x0000":1}}"#);
+        assert!(invalid_props.starts_with("HTTP/1.1 400"), "{invalid_props}");
+        let (_, third) = poll();
+        assert_eq!(
+            third,
+            std::fs::read(liveview_fixture_dir("640x480").join("frame_03.jpg")).unwrap(),
+        );
+
+        for (state_file, dimensions) in [
+            (
+                include_str!("../../../packages/fixtures/startup-state/gfx100ii-liveview-3x2.yaml"),
+                (720, 480),
+            ),
+            (
+                include_str!(
+                    "../../../packages/fixtures/startup-state/gfx100ii-liveview-16x9.yaml"
+                ),
+                (768, 432),
+            ),
+        ] {
+            let overlay: StateOverlay = serde_yaml::from_str(state_file).unwrap();
+            let body = serde_json::to_string(&overlay).unwrap();
+            let response = patch(&body);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(response.contains("\"liveview_fixture\":true"), "{response}");
+            assert_eq!(poll().0, dimensions);
+        }
+
+        let reapply = patch(r#"{"liveview_fixture":"4x3"}"#);
+        assert!(reapply.starts_with("HTTP/1.1 200"), "{reapply}");
+        assert_eq!(poll(), first, "fixture selection resets to its first JPEG");
     })
     .await
     .unwrap();
@@ -3677,7 +3805,7 @@ fn service_streams_liveview_after_open_capture() {
     let root = _tmp_card.path().to_path_buf();
     let lv_dir = root.join("liveview");
     std::fs::create_dir_all(&lv_dir).unwrap();
-    let lv_jpeg = b"\xFF\xD8\xFF\xE0FRAME\xFF\xD9";
+    let lv_jpeg = include_bytes!("../../../packages/fixtures/liveview/720x480/frame_01.jpg");
     std::fs::write(lv_dir.join("frame_001.jpg"), lv_jpeg).unwrap();
 
     let manifest = r#"
@@ -3716,7 +3844,7 @@ properties:
 "#;
 
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let (command_addr, event_addr, liveview_addr, shutdown_tx, handle) = rt.block_on(async {
+    let endpoints = rt.block_on(async {
         let config = Config {
             instance_id: "test".into(),
             profile: "fuji/gfx100ii".into(),
@@ -3733,7 +3861,13 @@ properties:
             liveview_dir: Some(lv_dir.clone()),
             state_callback: None,
         };
-        let server = Server::bind(config).await.unwrap();
+        let server = Server::bind_with_liveview_fixtures(
+            config,
+            vec![("16x9".into(), liveview_fixture_dir("768x432"))],
+        )
+        .await
+        .unwrap();
+        let control = server.control_addr();
         let cmd = server.command_addr();
         let lv = server
             .liveview_addr_opt()
@@ -3743,8 +3877,10 @@ properties:
             .expect("app connection has event socket");
         let (tx, rx) = tokio::sync::oneshot::channel();
         let h = tokio::spawn(async move { server.run(rx).await });
-        (cmd, event, lv, tx, h)
+        (cmd, event, lv, control, tx, h)
     });
+
+    let (command_addr, event_addr, liveview_addr, control_addr, shutdown_tx, handle) = endpoints;
 
     assert!(TcpStream::connect(liveview_addr).is_err());
     assert!(TcpStream::connect(event_addr).is_err());
@@ -3788,6 +3924,22 @@ properties:
         "first frame matches the fixture JPEG"
     );
     assert_eq!(frame0.jpeg, frame1.jpeg, "single-frame loop repeats");
+
+    assert_eq!(decode_jpeg_dimensions(&frame0.jpeg), (720, 480));
+    let patch = http_patch(control_addr, "/state", r#"{"liveview_fixture":"16x9"}"#);
+    assert!(patch.starts_with("HTTP/1.1 200"), "{patch}");
+    // A pre-patch frame can already be queued on this same socket.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let frame = read_frame_lv(&mut lv);
+        if decode_jpeg_dimensions(&frame.jpeg) == (768, 432) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected the newly selected fixture"
+        );
+    }
 
     drop(lv);
     drop(event);

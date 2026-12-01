@@ -535,6 +535,9 @@ impl Engine {
         &mut self,
         overlay: &StateOverlay,
     ) -> Result<AppliedStateOverlay, String> {
+        if overlay.liveview_fixture.is_some() {
+            return Err("liveview_fixture requires a service fixture catalog".into());
+        }
         let applied = crate::state_overlay::apply_overlay(
             &self.manifest,
             &mut self.state,
