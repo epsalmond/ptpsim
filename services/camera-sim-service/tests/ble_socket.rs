@@ -1376,3 +1376,120 @@ async fn a_registered_name_survives_a_later_connection_that_does_not_rewrite_it(
     drop(second);
     running.stop().await;
 }
+
+#[tokio::test]
+async fn pairing_key_gate_enforces_per_connection_access_over_the_socket() {
+    const MODEL_NUMBER: &str = "00002A24-0000-1000-8000-00805F9B34FB";
+    const MANUFACTURER_NAME: &str = "00002A29-0000-1000-8000-00805F9B34FB";
+    let dir = tempfile::tempdir().unwrap();
+    let index = repo("packages/camera-config-data/fuji/index.yaml");
+    let path = dir.path().join("gated.yaml");
+    let base = std::fs::read_to_string(scenario_path()).unwrap();
+    let base = base.replace(
+        "../../camera-config-data/fuji/index.yaml",
+        index.to_str().unwrap(),
+    );
+    // Add canonical-UUID read for 0x2A29 (not in fuji/index.yaml), pairingKeyGate,
+    // and one scripted peerDisconnect to verify gate drops do not consume it.
+    let base = base.replace(
+        "reads:\n",
+        &format!("reads:\n  \"{MANUFACTURER_NAME}\": {{ utf8: \"FUJIFILM\" }}\n"),
+    );
+    let gate_yaml = format!(
+        "peerDisconnects:\n  - {{ awaitDisconnect: true }}\npairingKeyGate:\n  gatt: pairingKey\n  key: {{ hex: \"44732a80\" }}\n  ungated:\n    - protectedSerialString\n    - \"{MANUFACTURER_NAME}\"\n  lockedAttErrors:\n    \"{MODEL_NUMBER}\": 0x80\n"
+    );
+    std::fs::write(&path, format!("{base}\n{gate_yaml}")).unwrap();
+
+    let running = start_server_with_scenario(&path).await;
+    let view = gfx100ii();
+    let ble = view.ble.as_ref().unwrap();
+    let pairing_key = uuid(ble, "pairingKey");
+    let serial = uuid(ble, "protectedSerialString");
+    let ssid = uuid(ble, "cameraSSIDNameString");
+    let ap_state = uuid(ble, "apState");
+    let disconnected = json!({"event": "disconnected", "peripheral": PERIPHERAL});
+
+    let mut client = Client::connect(running.ble_addr).await;
+
+    // 1. Wrong key as first write drops the link and resets the responder.
+    scan_and_connect(&mut client).await;
+    client.ok("discover", json!({})).await;
+    let wrong = client
+        .call("write", json!({"uuid": pairing_key, "value": "ffffffff"}))
+        .await;
+    assert_eq!(wrong["error"]["code"], json!("peer_disconnected"));
+    assert_eq!(client.next_message().await, Some(disconnected.clone()));
+    let after_drop = client.call("read", json!({"uuid": serial})).await;
+    assert_eq!(after_drop["error"]["code"], json!("not_connected"));
+
+    // 2. Reconnect: ungated reads succeed, lockedAttErrors returns att_error
+    //    keeping the link open, and a locked gated read drops the link.
+    client
+        .ok("connect", json!({"peripheral": PERIPHERAL}))
+        .await;
+    client.ok("discover", json!({})).await;
+    let serial_read = client.ok("read", json!({"uuid": serial})).await;
+    assert!(!serial_read["value"].as_str().unwrap().is_empty());
+    let mfg_read = client.ok("read", json!({"uuid": MANUFACTURER_NAME})).await;
+    assert_eq!(unhex(mfg_read["value"].as_str().unwrap()), b"FUJIFILM");
+
+    let att_err = client.call("read", json!({"uuid": MODEL_NUMBER})).await;
+    assert_eq!(att_err["error"]["code"], json!("att_error"));
+    assert!(
+        att_err["error"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("0x80"),
+        "detail carries ATT code: {att_err}"
+    );
+    // Link stayed open after att_error: another ungated read works immediately.
+    client.ok("read", json!({"uuid": serial})).await;
+
+    let locked_ssid = client.call("read", json!({"uuid": ssid})).await;
+    assert_eq!(locked_ssid["error"]["code"], json!("peer_disconnected"));
+    assert_eq!(client.next_message().await, Some(disconnected.clone()));
+
+    // 3. Reconnect and unlock with the expected key; wrong key after unlock
+    //    still drops the link.
+    client
+        .ok("connect", json!({"peripheral": PERIPHERAL}))
+        .await;
+    client.ok("discover", json!({})).await;
+    client
+        .ok("write", json!({"uuid": pairing_key, "value": "44732a80"}))
+        .await;
+    let unlocked_ssid = client.ok("read", json!({"uuid": ssid})).await;
+    assert_eq!(
+        unhex(unlocked_ssid["value"].as_str().unwrap()),
+        b"ptpsim-ap"
+    );
+    client.ok("subscribe", json!({"uuid": ap_state})).await;
+
+    let wrong_after_unlock = client
+        .call("write", json!({"uuid": pairing_key, "value": "ffffffff"}))
+        .await;
+    assert_eq!(
+        wrong_after_unlock["error"]["code"],
+        json!("peer_disconnected")
+    );
+    assert_eq!(client.next_message().await, Some(disconnected.clone()));
+
+    // 4. Reconnect requires the key again; the scripted peerDisconnect was not
+    //    consumed by earlier gate drops.
+    client
+        .ok("connect", json!({"peripheral": PERIPHERAL}))
+        .await;
+    client.ok("discover", json!({})).await;
+    let relocked = client.call("read", json!({"uuid": ssid})).await;
+    assert_eq!(relocked["error"]["code"], json!("peer_disconnected"));
+    assert_eq!(client.next_message().await, Some(disconnected.clone()));
+
+    client
+        .ok("connect", json!({"peripheral": PERIPHERAL}))
+        .await;
+    client.ok("await_disconnect", json!({})).await;
+    assert_eq!(client.next_message().await, Some(disconnected));
+
+    drop(client);
+    running.stop().await;
+}

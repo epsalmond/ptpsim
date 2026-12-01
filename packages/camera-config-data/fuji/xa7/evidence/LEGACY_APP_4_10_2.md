@@ -86,11 +86,36 @@ Function launch is a `u16-le` write to `600655E6-3637-42F1-8FB2-44EFC5C63B13`:
 `01 00` photo receiver, `02 00` GPS assist, `03 00` photo viewer, `04 00`
 remote shooting, `05 00` firmware update.
 
-- The write is not gated on AP state, on a read, or on registration completion.
-- The app writes on the open registration link. Launch adds no subscribe and no
-  read; it relies on the AP-state CCCD enabled during registration.
+- On the app side, the launch write is not gated on AP state, on a read, or on
+  registration completion. On the camera side, GATT access to 128-bit
+  characteristics is gated per connection on writing the 4-byte pairing key to
+  `ABA356EB-9633-4E60-B73F-F52516DBD671` (#620).
+- The app writes on the open registration link, which already wrote the pairing
+  key. Launch adds no subscribe and no read; it relies on the AP-state CCCD
+  enabled during registration.
 - After a successful write, the app waits for an AP-state indication on
   `A68E3F66-0FCC-4395-8D4C-AA980B5877FA` with no timeout.
+
+Hardware runs on an X-A7 (2026-11-30, firmware revision unread) and firmware
+1.33 (model C8131) analysis established the camera's pairing-key gate:
+
+- Writing the wrong 4-byte key (`ff ff ff ff`) as the first write terminates
+  the BLE link (about 28 ms, HCI `0x13`) with no ATT Error Response.
+- Writing the advertised 4-byte key returns a Write Response; subsequent SSID
+  reads, phone-name writes, and protocol-version writes succeed.
+- Writing a wrong key after a valid key on the same connection terminates the
+  link.
+- Reading SSID (`BF6DC9CF-3606-4EC9-A4C8-D77576E93EA4`) before writing the key
+  terminates the link (about 27 ms) with no ATT PDU.
+- Reading serial (`0x2A25`) and manufacturer (`0x2A29`) before writing the key
+  succeeds.
+- Reading model number (`0x2A24`) before writing the key returns ATT Error
+  Response `0x80` and keeps the link open.
+- Not established on hardware: the response to a gated write other than the
+  pairing key, whether a wrong key cancels an existing registration, whether
+  `0x2A26`, `0x2A27`, or `0x2A28` are readable without the key, and the
+  behavior of an already-paired camera when the key write is skipped (firmware
+  1.33 analysis indicates the gate resets on each connection).
 
 The app reads AP state as a `u16-le`:
 
@@ -172,11 +197,14 @@ step in the app.
   and the last step, can still complete.
 - **Tolerance model.** A tolerant manifest step continues past any failure.
   The app's continuation depends on the kind of failure, as listed above.
-- **Launch-time reconnect and resubscribe.** `legacy-app-establish-wifi-ap`
-  connects, discovers services, and subscribes to AP state before the launch
-  write, so it can run on its own. The app launches on the open link and adds
-  no subscribe. On an open link the connect and discovery steps are
-  checkpoints; the subscribe rewrites the AP-state CCCD.
+- **Launch-time reconnect, key write, and resubscribe.**
+  `legacy-app-establish-wifi-ap` connects, discovers services, writes the
+  persisted 4-byte pairing key (`pairingKeyBytes`), and subscribes to AP state
+  before the launch write, so it can run on its own against the camera's
+  per-connection pairing-key gate (#620). The app launches on the open
+  registration link and adds no key write or subscribe. On an open link the
+  connect and discovery steps are checkpoints, rewriting the same key is
+  accepted, and the subscribe rewrites the AP-state CCCD.
 - **Peripheral name.** On hosts without GAP access, `blePeripheralName` stands
   in for the `2A00` GATT read (schema 11.4b). The manifest issues the second
   name write after that step and before `2A25`, one of the two orders the app

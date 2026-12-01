@@ -71,6 +71,13 @@ pub enum BleError {
     /// The ATT MTU request itself failed (a GATT error or timeout), as
     /// distinct from negotiating below a manifest floor.
     MtuRequestFailed,
+    /// The peripheral terminated the BLE link in response to an operation.
+    PeerDisconnected,
+    /// The peripheral replied with an ATT Error Response and kept the link open.
+    AttError {
+        uuid: String,
+        code: u8,
+    },
     /// An exact-write script was active and the next write did not match it.
     UnexpectedWrite {
         expected_uuid: String,
@@ -93,6 +100,10 @@ impl std::fmt::Display for BleError {
             BleError::NotExposed(uuid) => write!(f, "characteristic {uuid} not exposed"),
             BleError::NoPeripheralName => write!(f, "peripheral name not served"),
             BleError::MtuRequestFailed => write!(f, "MTU request failed"),
+            BleError::PeerDisconnected => write!(f, "peer disconnected"),
+            BleError::AttError { uuid, code } => {
+                write!(f, "ATT error 0x{code:02x} on characteristic {uuid}")
+            }
             BleError::UnexpectedWrite {
                 expected_uuid,
                 expected_value,
@@ -107,6 +118,14 @@ impl std::fmt::Display for BleError {
             }
         }
     }
+}
+
+/// Per-connection GATT access gate unlocked by writing `expected_key` to
+/// `key_uuid`.
+struct PairingKeyGate {
+    key_uuid: String,
+    expected_key: Vec<u8>,
+    unlocked: bool,
 }
 
 /// Deterministic in-memory GATT peripheral. Construct from the manifest's
@@ -150,6 +169,11 @@ pub struct BleResponder {
     /// A write to `name_uuid` (`deviceNameString`) registers the host's device
     /// name on the linked engine (#109) — the init handshake gates on it.
     name_uuid: Option<String>,
+    /// Optional per-connection pairing-key gate: while locked, non-exempt
+    /// GATT access drops the link or returns a configured ATT error.
+    pairing_key_gate: Option<PairingKeyGate>,
+    gate_ungated: BTreeSet<String>,
+    gate_locked_att_errors: BTreeMap<String, u8>,
 }
 
 impl BleResponder {
@@ -174,6 +198,9 @@ impl BleResponder {
             arm_uuid: None,
             launch_uuid: None,
             name_uuid: None,
+            pairing_key_gate: None,
+            gate_ungated: BTreeSet::new(),
+            gate_locked_att_errors: BTreeMap::new(),
         }
     }
 
@@ -307,6 +334,35 @@ impl BleResponder {
         self
     }
 
+    /// Gate GATT access per connection until `expected_key` is written to
+    /// `key_uuid` (also adds `key_uuid` to the catalog). A wrong key write
+    /// drops the link even after the gate is unlocked.
+    pub fn with_pairing_key_gate(mut self, key_uuid: &str, expected_key: &[u8]) -> Self {
+        self.catalog.insert(key_uuid.to_string());
+        self.pairing_key_gate = Some(PairingKeyGate {
+            key_uuid: key_uuid.to_string(),
+            expected_key: expected_key.to_vec(),
+            unlocked: false,
+        });
+        self
+    }
+
+    /// Exempt `uuid` from the pairing-key gate while locked. Does not add
+    /// `uuid` to the catalog, so omitted characteristics still fail as
+    /// unexposed.
+    pub fn with_ungated_characteristic(mut self, uuid: &str) -> Self {
+        self.gate_ungated.insert(uuid.to_string());
+        self
+    }
+
+    /// Return an ATT error (keeping the link open) when `uuid` is accessed
+    /// while the pairing-key gate is locked (also adds `uuid` to the catalog).
+    pub fn with_locked_att_error(mut self, uuid: &str, code: u8) -> Self {
+        self.catalog.insert(uuid.to_string());
+        self.gate_locked_att_errors.insert(uuid.to_string(), code);
+        self
+    }
+
     /// The platform peripheral-name lookup: host-side on stacks that hide the
     /// GAP service, never a GATT read. Unserved fails like an unserved read.
     pub fn peripheral_name(&mut self) -> Result<String, BleError> {
@@ -322,7 +378,19 @@ impl BleResponder {
     pub fn connect(&mut self) {
         self.connected = true;
         self.services_discovered = false;
+        if let Some(gate) = &mut self.pairing_key_gate {
+            gate.unlocked = false;
+        }
         self.log.push(BleEvent::Connect);
+    }
+
+    fn drop_link_by_peer(&mut self) {
+        self.connected = false;
+        self.services_discovered = false;
+        if let Some(gate) = &mut self.pairing_key_gate {
+            gate.unlocked = false;
+        }
+        self.log.push(BleEvent::PeerDisconnect);
     }
 
     /// Script the camera dropping the active link (remote-boot lifecycle).
@@ -339,9 +407,7 @@ impl BleResponder {
             return Err(BleError::PeerDisconnectNotObserved);
         }
         self.peer_disconnect_pending = false;
-        self.connected = false;
-        self.services_discovered = false;
-        self.log.push(BleEvent::PeerDisconnect);
+        self.drop_link_by_peer();
         Ok(())
     }
 
@@ -382,8 +448,52 @@ impl BleResponder {
         Ok(())
     }
 
+    fn enforce_locked_gate(&mut self, uuid: &str) -> Result<(), BleError> {
+        if let Some(&code) = self.gate_locked_att_errors.get(uuid) {
+            return Err(BleError::AttError {
+                uuid: uuid.to_string(),
+                code,
+            });
+        }
+        if self.gate_ungated.contains(uuid) {
+            return Ok(());
+        }
+        self.drop_link_by_peer();
+        Err(BleError::PeerDisconnected)
+    }
+
+    fn enforce_non_key_write_gate(&mut self, uuid: &str) -> Result<(), BleError> {
+        let locked = self
+            .pairing_key_gate
+            .as_ref()
+            .is_some_and(|gate| !gate.unlocked);
+        if locked {
+            self.enforce_locked_gate(uuid)?;
+        }
+        Ok(())
+    }
+
+    fn enforce_write_gate(&mut self, uuid: &str, value: &[u8]) -> Result<(), BleError> {
+        let Some(gate) = &mut self.pairing_key_gate else {
+            return Ok(());
+        };
+        if uuid == gate.key_uuid {
+            if value == gate.expected_key.as_slice() {
+                gate.unlocked = true;
+                return Ok(());
+            }
+            self.drop_link_by_peer();
+            return Err(BleError::PeerDisconnected);
+        }
+        if !gate.unlocked {
+            self.enforce_locked_gate(uuid)?;
+        }
+        Ok(())
+    }
+
     pub fn read(&mut self, uuid: &str) -> Result<Vec<u8>, BleError> {
         self.require_char(uuid)?;
+        self.enforce_non_key_write_gate(uuid)?;
         self.log.push(BleEvent::Read {
             uuid: uuid.to_string(),
         });
@@ -405,6 +515,12 @@ impl BleResponder {
 
     pub fn write(&mut self, uuid: &str, value: &[u8]) -> Result<(), BleError> {
         self.preflight_write(uuid, value)?;
+        self.enforce_write_gate(uuid, value)?;
+        self.commit_write(uuid, value);
+        Ok(())
+    }
+
+    fn commit_write(&mut self, uuid: &str, value: &[u8]) {
         if matches!(
             self.gatt_script.first(),
             Some(ScriptedGattAction::ExactWrite { .. })
@@ -430,7 +546,6 @@ impl BleResponder {
                 }
             }
         }
-        Ok(())
     }
 
     fn preflight_write(&self, uuid: &str, value: &[u8]) -> Result<(), BleError> {
@@ -467,10 +582,11 @@ impl BleResponder {
         value: &[u8],
         notification_uuid: &str,
     ) -> Result<(), BleError> {
-        // Validate both characteristics before mutating the queue or ordinal.
-        // `write` has no remaining fallible work after this preflight.
+        // Validate both characteristics and the pairing-key gate before
+        // mutating the queue or ordinal. `commit_write` is infallible.
         self.preflight_write(uuid, value)?;
         self.require_char(notification_uuid)?;
+        self.enforce_write_gate(uuid, value)?;
         let next_ordinal = self.fenced_write_counts.get(uuid).copied().unwrap_or(0) + 1;
         let fenced_write_counts = &self.fenced_write_counts;
         if let Some(queue) = self.notify_queues.get_mut(notification_uuid) {
@@ -490,12 +606,14 @@ impl BleResponder {
         });
         self.fenced_write_counts
             .insert(uuid.to_string(), next_ordinal);
-        self.write(uuid, value)
+        self.commit_write(uuid, value);
+        Ok(())
     }
 
     /// CCCD descriptor write — success IS the ack (§11.8 `bleSubscribe`).
     pub fn subscribe(&mut self, uuid: &str, mode: CccdMode) -> Result<(), BleError> {
         self.require_char(uuid)?;
+        self.enforce_non_key_write_gate(uuid)?;
         self.log.push(BleEvent::Subscribe {
             uuid: uuid.to_string(),
             mode,
@@ -1407,5 +1525,121 @@ mod tests {
         // An entry with no fenced-write cause is never discarded.
         responder.discard_released_notifications("M");
         assert_eq!(responder.take_notification("M"), Some(vec![0xaa]));
+    }
+
+    #[test]
+    fn pairing_key_gate_enforces_key_ungated_att_errors_and_reconnect_reset() {
+        let key = "KEY";
+        let secret = "SECRET";
+        let ungated = "UNGATED";
+        let att_err = "ATT_ERR";
+        let expected = [0x09, 0x5e, 0xe9, 0x04];
+
+        let mut responder = BleResponder::new([secret, ungated].map(String::from))
+            .serve_read(secret, b"ssid")
+            .serve_read(ungated, b"serial")
+            .serve_read(att_err, b"model")
+            .with_pairing_key_gate(key, &expected)
+            .with_ungated_characteristic(ungated)
+            .with_locked_att_error(att_err, 0x80);
+
+        // Wrong key as first write drops the link.
+        responder.connect();
+        responder.discover_services().unwrap();
+        assert_eq!(
+            responder.write(key, &[0xff, 0xff, 0xff, 0xff]),
+            Err(BleError::PeerDisconnected)
+        );
+        assert_eq!(responder.log().last(), Some(&BleEvent::PeerDisconnect));
+        assert_eq!(responder.read(ungated), Err(BleError::NotConnected));
+
+        // Reconnect: ungated read succeeds, locked ATT error keeps link open.
+        responder.connect();
+        responder.discover_services().unwrap();
+        assert_eq!(responder.read(ungated).unwrap(), b"serial");
+        assert_eq!(
+            responder.read(att_err),
+            Err(BleError::AttError {
+                uuid: att_err.to_string(),
+                code: 0x80,
+            })
+        );
+        // Link stayed open after ATT error.
+        assert_eq!(responder.read(ungated).unwrap(), b"serial");
+
+        // Locked read on a gated characteristic drops the link.
+        assert_eq!(responder.read(secret), Err(BleError::PeerDisconnected));
+        assert_eq!(responder.read(ungated), Err(BleError::NotConnected));
+
+        // Reconnect and unlock with the expected key.
+        responder.connect();
+        responder.discover_services().unwrap();
+        responder.write(key, &expected).unwrap();
+        assert_eq!(responder.read(secret).unwrap(), b"ssid");
+        assert_eq!(responder.read(att_err).unwrap(), b"model");
+        responder.subscribe(secret, CccdMode::Indicate).unwrap();
+
+        // Wrong key after unlock still drops the link and locks the gate.
+        assert_eq!(
+            responder.write(key, &[0xff, 0xff, 0xff, 0xff]),
+            Err(BleError::PeerDisconnected)
+        );
+        assert_eq!(responder.read(secret), Err(BleError::NotConnected));
+
+        // Fresh connect requires the key again.
+        responder.connect();
+        responder.discover_services().unwrap();
+        assert_eq!(responder.read(secret), Err(BleError::PeerDisconnected));
+    }
+
+    #[test]
+    fn pairing_key_gate_rejects_key_read_subscribe_and_fenced_write_while_locked() {
+        let key = "KEY";
+        let target = "TARGET";
+        let notify = "NOTIFY";
+        let expected = [0x01, 0x02, 0x03, 0x04];
+
+        let mut responder = BleResponder::new([target, notify].map(String::from))
+            .serve_read(key, &[0xaa])
+            .queue_notification(notify, &[0xee])
+            .queue_notification_after_fenced_write(notify, target, 1, &[0x01])
+            .with_pairing_key_gate(key, &expected);
+
+        // Read on key_uuid while locked is not exempted.
+        responder.connect();
+        responder.discover_services().unwrap();
+        assert_eq!(responder.read(key), Err(BleError::PeerDisconnected));
+
+        // Subscribe on key_uuid while locked is not exempted.
+        responder.connect();
+        responder.discover_services().unwrap();
+        assert_eq!(
+            responder.subscribe(key, CccdMode::Notify),
+            Err(BleError::PeerDisconnected)
+        );
+
+        // Fenced write while locked drops link without releasing or discarding notifications.
+        responder.connect();
+        responder.discover_services().unwrap();
+        assert_eq!(
+            responder.write_with_notification_fence(target, &[0x04, 0x00], notify),
+            Err(BleError::PeerDisconnected)
+        );
+        // The pre-existing uncaused notification is untouched, and ordinal 1 is still unreleased.
+        assert_eq!(responder.take_notification(notify), Some(vec![0xee]));
+        assert_eq!(responder.take_notification(notify), None);
+
+        // Preflight failure (exact-write mismatch) does not unlock the gate.
+        let mut scripted = BleResponder::new([target].map(String::from))
+            .serve_read(target, b"ok")
+            .expect_exact_write(target, &[0x00])
+            .with_pairing_key_gate(key, &expected);
+        scripted.connect();
+        scripted.discover_services().unwrap();
+        assert!(matches!(
+            scripted.write(key, &expected),
+            Err(BleError::UnexpectedWrite { .. })
+        ));
+        assert_eq!(scripted.read(target), Err(BleError::PeerDisconnected));
     }
 }

@@ -363,8 +363,11 @@ Events:
   `local_name` is a string when the scenario supplies it.
 - `notification`: `{"event":"notification","uuid":"...","value":"<hex>"}`.
 - `disconnected`: `{"event":"disconnected","peripheral":"<uuid>"}`. The
-  event immediately follows the successful response to the request that
-  triggered the scripted peer disconnect.
+  event immediately follows the response to the request that triggered a
+  scripted peer disconnect (after an `ok: true` response) or a pairing-key gate
+  link drop (after a `peer_disconnected` error response). A gate link drop
+  resets the responder for a fresh GATT link without consuming a scripted
+  `peerDisconnects` step.
 - `error`: only `busy`, as the first and only line of a refused connection.
 
 Responder errors map to wire codes:
@@ -374,6 +377,8 @@ Responder errors map to wire codes:
 | `NotConnected` | `not_connected` | |
 | `ServicesNotDiscovered` | `services_not_discovered` | |
 | `NotExposed(uuid)` | `not_exposed` | the UUID |
+| `PeerDisconnected` | `peer_disconnected` | |
+| `AttError { uuid, code }` | `att_error` | the error text |
 | `UnexpectedWrite`, `ScriptOutOfOrder` | `script_violation` | the error text |
 
 `await_disconnect` answers `not_connected` without an active GATT link, and
@@ -420,20 +425,40 @@ peripherals:
     advertAfterPeerDisconnects:
       1: { serviceUuids: ["<startup service uuid>"], manufacturerData: "<hex>" }
 reads:
-  <gattName>: { hex: "<hex>" }     # or { utf8: "<text>" }
+  <gattName-or-uuid>: { hex: "<hex>" }   # or { utf8: "<text>" }
 notifications:
   - { gatt: <gattName>, afterFencedWrite: { gatt: <gattName>, ordinal: 1 }, hex: "<hex>" }
   - { gatt: <gattName>, utf8: "<text>" }   # no afterFencedWrite: delivered on subscribe (simulator convention)
 peerDisconnects:
   - { afterRead: <gattName> }
   - { awaitDisconnect: true }
+pairingKeyGate:                  # optional, per-connection GATT access gate
+  gatt: <gattName-or-uuid>
+  key: { hex: "<hex>" }          # or { utf8: "<text>" }
+  ungated: [<gattName-or-uuid>]  # optional, accessible while locked
+  lockedAttErrors:               # optional, ATT error code while locked (link stays open)
+    <gattName-or-uuid>: 0x80
 cameraInitiatedTransfer: true    # optional, serves the loaded manifest's trigger state
 ```
 
 The catalog served is the model's whole GATT map, with every UUID in
-uppercase canonical form; a malformed UUID fails startup. `arming` wires the
-responder's prep, launch and device-name writes to the engine's `CameraLink`,
-so the PTP/IP init gates apply to a handoff that arrives over the socket.
+uppercase canonical form; a malformed UUID fails startup. Entries in `reads`
+and `pairingKeyGate` accept either a symbolic GATT name from the model's
+index or a canonical UUID string (so standard characteristics such as
+`0x2A24` or `0x2A29` work without adding them to the manufacturer index).
+`arming` wires the responder's prep, launch and device-name writes to the
+engine's `CameraLink`, so the PTP/IP init gates apply to a handoff that
+arrives over the socket.
+
+`pairingKeyGate` is optional. When present, every new GATT connection starts
+locked. Writing the configured `key` bytes to `gatt` unlocks the gate for the
+rest of that connection. Writing any other bytes to `gatt` drops the GATT link
+(even after unlock), returns `peer_disconnected`, emits `disconnected`, and
+resets the responder. While locked, any read, write, fenced write, or subscribe
+on another catalog characteristic returns `att_error` (keeping the link open)
+if listed in `lockedAttErrors`, proceeds if listed in `ungated`, and otherwise
+drops the link with `peer_disconnected` and `disconnected`. Reconnecting starts
+locked again.
 
 `peerDisconnects` is optional. Its steps are consumed in order once per TCP
 connection. Each step declares either a successful read of the named GATT
