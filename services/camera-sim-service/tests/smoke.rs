@@ -4526,6 +4526,316 @@ fn replay_accepted_state_overlays_in_application_order() {
     });
 }
 
+fn write_single_frame_fixture(bytes: &[u8]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("frame_01.jpg"), bytes).unwrap();
+    dir
+}
+
+fn read_liveview_jpeg(liveview_addr: std::net::SocketAddr) -> Vec<u8> {
+    let mut stream = TcpStream::connect(liveview_addr).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    read_frame_lv(&mut stream).jpeg
+}
+
+fn vendor_begin_in_open_session(command: std::net::SocketAddr, name: &str) -> u16 {
+    let mut stream = connect_ptpip(command, name);
+    write_frame(&mut stream, &op(0x9001, 2, vec![]));
+    read_response_code(&mut stream)
+}
+
+fn start_states_liveview_server(
+    runtime: &tokio::runtime::Runtime,
+    root: &std::path::Path,
+    fixtures: Vec<(String, PathBuf)>,
+) -> (
+    std::net::SocketAddr,
+    std::net::SocketAddr,
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    runtime.block_on(async {
+        let server = Server::bind_with_liveview_fixtures(states_server_config(root), fixtures)
+            .await
+            .unwrap();
+        let command = server.command_addr();
+        let liveview = server
+            .liveview_addr_opt()
+            .expect("app connection exposes a live-view stream socket");
+        let control = server.control_addr();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(server.run(rx));
+        (command, liveview, control, tx, handle)
+    })
+}
+
+#[test]
+fn replay_conditional_state_overlay_fields_in_application_order() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let jpeg_4x3 = std::fs::read(liveview_fixture_dir("640x480").join("frame_01.jpg")).unwrap();
+    let jpeg_16x9 = std::fs::read(liveview_fixture_dir("768x432").join("frame_01.jpg")).unwrap();
+    assert_ne!(jpeg_4x3, jpeg_16x9);
+    let fixture_4x3 = write_single_frame_fixture(&jpeg_4x3);
+    let fixture_16x9 = write_single_frame_fixture(&jpeg_16x9);
+    let fixtures = || {
+        vec![
+            ("4x3".into(), fixture_4x3.path().to_path_buf()),
+            ("16x9".into(), fixture_16x9.path().to_path_buf()),
+        ]
+    };
+
+    let source_card = tmp_card();
+    let target_card = tmp_card();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (_, _, source_control, stop_source, source_task) =
+        start_states_liveview_server(&runtime, source_card.path(), fixtures());
+    let (target_command, target_liveview, target_control, stop_target, target_task) =
+        start_states_liveview_server(&runtime, target_card.path(), fixtures());
+
+    let read = |addr, path| {
+        let response = http_get(addr, path);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        serde_json::from_str::<serde_json::Value>(http_body(&response)).unwrap()
+    };
+    let patch_json = |addr, body: &str| {
+        let response = http_patch(addr, "/state", body);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        serde_json::from_str::<serde_json::Value>(http_body(&response)).unwrap()
+    };
+
+    assert_eq!(active_states(target_control), serde_json::json!([]));
+    assert_eq!(vendor_begin_response(target_command, "baseline"), 0x2001);
+
+    let step1_body = r#"{
+        "schema": "ptpsim-state-overlay/v1",
+        "profile": "test/state",
+        "connection": "app",
+        "phase": "streaming",
+        "sessionOpen": true,
+        "cameraInitiatedTransferActive": true,
+        "props": { "0x5007": 11 },
+        "states": { "slotEmpty": true },
+        "liveview_fixture": "4x3",
+        "ap_act_short_latch": true,
+        "aux_descriptor_budget": 2
+    }"#;
+    let step2_body = r#"{
+        "schema": "ptpsim-startup-state/v1",
+        "profile": "test/state",
+        "connection": "app",
+        "states": { "slotEmpty": false },
+        "liveview_fixture": "16x9",
+        "ap_held_term": true,
+        "aux_reset": true
+    }"#;
+    let step3_body = r#"{
+        "camera_initiated_transfer_active": false,
+        "states": { "slotEmpty": true },
+        "liveview_fixture": "4x3",
+        "ap_act_short_latch": false,
+        "ap_held_term": false,
+        "aux_descriptor_budget": 1,
+        "aux_reset": false
+    }"#;
+
+    for (body, status) in [
+        (step1_body, "200"),
+        (r#"{"liveview_fixture":"missing"}"#, "400"),
+        (r#"{"states":{"notDeclared":true}}"#, "400"),
+        (step2_body, "200"),
+        (step3_body, "200"),
+    ] {
+        let response = http_patch(source_control, "/state", body);
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+    }
+
+    let export = read(source_control, "/state-overlays?after=0");
+    assert_eq!(export["profile"], "test/state");
+    assert_eq!(export["connection"], "app");
+    assert_eq!(export["cursor"], 3);
+    let entries = export["entries"].as_array().unwrap();
+    assert_eq!(
+        export["entries"],
+        serde_json::json!([
+            {
+                "cursor": 1,
+                "overlay": {
+                    "schema": "ptpsim-state-overlay/v1",
+                    "profile": "test/state",
+                    "connection": "app",
+                    "phase": "streaming",
+                    "session_open": true,
+                    "camera_initiated_transfer_active": true,
+                    "props": { "0x5007": 11 },
+                    "states": { "slotEmpty": true },
+                    "liveview_fixture": "4x3",
+                    "ap_act_short_latch": true,
+                    "aux_descriptor_budget": 2
+                }
+            },
+            {
+                "cursor": 2,
+                "overlay": {
+                    "schema": "ptpsim-startup-state/v1",
+                    "profile": "test/state",
+                    "connection": "app",
+                    "states": { "slotEmpty": false },
+                    "liveview_fixture": "16x9",
+                    "ap_held_term": true,
+                    "aux_reset": true
+                }
+            },
+            {
+                "cursor": 3,
+                "overlay": {
+                    "camera_initiated_transfer_active": false,
+                    "states": { "slotEmpty": true },
+                    "liveview_fixture": "4x3",
+                    "ap_act_short_latch": false,
+                    "ap_held_term": false,
+                    "aux_descriptor_budget": 1,
+                    "aux_reset": false
+                }
+            }
+        ])
+    );
+
+    // Construct every StateOverlay field explicitly so adding a field fails compilation until covered.
+    let all_fields_overlay = camera_sim::StateOverlay {
+        schema: Some("ptpsim-state-overlay/v1".into()),
+        profile: Some("test/state".into()),
+        connection: Some("app".into()),
+        phase: Some("streaming".into()),
+        session_open: Some(true),
+        camera_initiated_transfer_active: Some(true),
+        props: BTreeMap::from([("0x5007".into(), serde_json::json!(11))]),
+        ap_act_short_latch: Some(true),
+        ap_held_term: Some(true),
+        aux_descriptor_budget: Some(2),
+        aux_reset: Some(true),
+        states: BTreeMap::from([("slotEmpty".into(), true)]),
+        liveview_fixture: Some("4x3".into()),
+    };
+    let expected_keys: BTreeSet<String> = serde_json::to_value(&all_fields_overlay)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    let exported_keys: BTreeSet<String> = entries
+        .iter()
+        .flat_map(|entry| {
+            entry["overlay"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(exported_keys, expected_keys);
+
+    // Step 1 replay on the fresh server.
+    let step1_reply = patch_json(target_control, &entries[0]["overlay"].to_string());
+    assert_eq!(
+        step1_reply["applied"],
+        serde_json::json!({
+            "props": 1,
+            "phase": true,
+            "session_open": true,
+            "camera_initiated_transfer_active": true,
+            "ap_act_short_latch": true,
+            "ap_held_term": false,
+            "aux_descriptor_budget": true,
+            "aux_reset": false,
+            "states": 1,
+            "liveview_fixture": true
+        })
+    );
+    let step1_state = read(target_control, "/state");
+    assert_eq!(step1_state["phase"], "streaming");
+    assert_eq!(step1_state["session_open"], true);
+    assert_eq!(step1_state["camera_initiated_transfer_active"], true);
+    assert_eq!(step1_state["props"]["0x5007"], 11);
+    assert_eq!(step1_state["states"], serde_json::json!(["slotEmpty"]));
+    assert_eq!(
+        vendor_begin_in_open_session(target_command, "step-1"),
+        0x2019
+    );
+    assert_eq!(read_liveview_jpeg(target_liveview), jpeg_4x3);
+
+    // Step 2 replay on the fresh server.
+    let step2_reply = patch_json(target_control, &entries[1]["overlay"].to_string());
+    assert_eq!(
+        step2_reply["applied"],
+        serde_json::json!({
+            "props": 0,
+            "phase": false,
+            "session_open": false,
+            "camera_initiated_transfer_active": false,
+            "ap_act_short_latch": false,
+            "ap_held_term": true,
+            "aux_descriptor_budget": false,
+            "aux_reset": true,
+            "states": 1,
+            "liveview_fixture": true
+        })
+    );
+    let step2_state = read(target_control, "/state");
+    assert_eq!(step2_state["phase"], "streaming");
+    assert_eq!(step2_state["session_open"], true);
+    assert_eq!(step2_state["props"]["0x5007"], 11);
+    assert_eq!(step2_state["states"], serde_json::json!([]));
+    assert_eq!(
+        vendor_begin_in_open_session(target_command, "step-2"),
+        0x2001
+    );
+    assert_eq!(read_liveview_jpeg(target_liveview), jpeg_16x9);
+
+    // Step 3 replay on the fresh server.
+    let step3_reply = patch_json(target_control, &entries[2]["overlay"].to_string());
+    assert_eq!(
+        step3_reply["applied"],
+        serde_json::json!({
+            "props": 0,
+            "phase": false,
+            "session_open": false,
+            "camera_initiated_transfer_active": true,
+            "ap_act_short_latch": true,
+            "ap_held_term": true,
+            "aux_descriptor_budget": true,
+            "aux_reset": true,
+            "states": 1,
+            "liveview_fixture": true
+        })
+    );
+    let step3_state = read(target_control, "/state");
+    assert_eq!(step3_state["session_open"], true);
+    assert_eq!(step3_state["camera_initiated_transfer_active"], false);
+    assert_eq!(step3_state["states"], serde_json::json!(["slotEmpty"]));
+    assert_eq!(step3_state, read(source_control, "/state"));
+    assert_eq!(
+        vendor_begin_in_open_session(target_command, "step-3"),
+        0x2019
+    );
+    assert_eq!(read_liveview_jpeg(target_liveview), jpeg_4x3);
+
+    stop_source.send(()).unwrap();
+    stop_target.send(()).unwrap();
+    runtime.block_on(async {
+        source_task.await.unwrap();
+        target_task.await.unwrap();
+    });
+}
+
 #[test]
 fn control_patch_state_updates_shared_snapshot() {
     let _tmp_card = tmp_card();
