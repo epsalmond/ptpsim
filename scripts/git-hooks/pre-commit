@@ -8,7 +8,7 @@ branch=$(git symbolic-ref --short -q HEAD)
 
 if [ "$branch" = "main" ]; then
     echo "pre-commit: blocked — main only advances through merged PRs." >&2
-    echo "  git worktree add ~/git/ptpsim-<slug> -b <branch>" >&2
+    echo "  create a worktree with the shared worktree helper (see AGENTS.md, SDLC)" >&2
     exit 1
 fi
 
@@ -19,7 +19,7 @@ case "$(git rev-parse --absolute-git-dir)" in
 *)
     if [ -z "$PTPSIM_ALLOW_PRIMARY_COMMIT" ]; then
         echo "pre-commit: blocked — this is the primary checkout; work happens in worktrees." >&2
-        echo "  git worktree add ~/git/ptpsim-<slug> -b <branch>" >&2
+        echo "  create a worktree with the shared worktree helper (see AGENTS.md, SDLC)" >&2
         echo "  (humans: PTPSIM_ALLOW_PRIMARY_COMMIT=1 git commit ... to override)" >&2
         exit 1
     fi

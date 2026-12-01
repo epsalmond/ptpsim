@@ -87,9 +87,12 @@ both labels.
 ### SDLC: worktree → branch → PR, review, merge
 
 1. **One agent session per worktree**, so sessions don't collide:
-   `git worktree add ~/git/ptpsim-<slug> -b <branch>` off `main`. It's
+   create it off `main` with the workstation's shared worktree helper (named
+   in your global agent instructions), which puts it at
+   `~/worktrees/<yyyy-mm-dd>/ptpsim/<slug>`; never run `git worktree add`
+   directly. It's
    yours alone. Multiple branches/PRs in it are fine, never a shared
-   checkout. `git worktree remove` when done. Do this **before your first
+   checkout. `worktree-cleanup` removes it once its work has merged. Do this **before your first
    edit**, not at commit time. Never work in `~/git/ptpsim` itself.
    Enforced by `scripts/git-hooks/pre-commit` (blocks commits on `main`
    and in the primary checkout) and `scripts/git-hooks/commit-msg` (checks the
@@ -256,7 +259,7 @@ When sources disagree about a protocol fact:
 ## Bootstrap on a clean start
 
 1. **Create a worktree before touching anything:**
-   `git worktree add ~/git/ptpsim-<slug> -b <branch>` (SDLC above). The
+   use the shared worktree helper (SDLC above). The
    primary checkout is read-only for agents; the pre-commit hook rejects
    commits made there.
 2. **Evaluate the host you're on; don't assume it from a doc.**
