@@ -411,20 +411,33 @@ async fn apply_state_patch(context: &Context, body: &[u8]) -> Result<String, Res
         let aux_readiness = context
             .declared_aux
             .iter()
-            .map(|(role, listener)| (Arc::clone(listener), engine.channel_ready(*role)))
+            .map(|(role, listener)| (*role, Arc::clone(listener), engine.channel_ready(*role)))
             .collect::<Vec<_>>();
         (applied, aux_readiness)
     };
     context.state_notify.notify_one();
     context.metrics.touch();
-    for (listener, ready) in aux_readiness {
-        listener.set_ready(ready).await.map_err(|error| {
-            Response::server_error(format!(
-                "state overlay applied, auxiliary listener update failed: {error}"
-            ))
-        })?;
+    let mut aux_errors = Vec::new();
+    for (role, listener, ready) in aux_readiness {
+        if let Err(error) = listener.set_ready(ready).await {
+            aux_errors.push(format!("{}: {error}", socket_role_name(role)));
+        }
+    }
+    if !aux_errors.is_empty() {
+        return Err(Response::server_error(format!(
+            "state overlay applied, auxiliary listener update failed: {}",
+            aux_errors.join("; ")
+        )));
     }
     Ok(serde_json::json!({ "ok": true, "applied": applied }).to_string())
+}
+
+fn socket_role_name(role: SocketRole) -> &'static str {
+    match role {
+        SocketRole::Command => "command",
+        SocketRole::Event => "event",
+        SocketRole::LiveView => "liveView",
+    }
 }
 
 async fn subscribe_callback(callbacks: &Registry, body: &[u8]) -> Result<String, String> {

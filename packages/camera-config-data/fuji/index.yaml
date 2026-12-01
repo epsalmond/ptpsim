@@ -587,7 +587,7 @@ families:
               displayRole: confirmingPairing
               defaultExpectedDurationMs: 12000
               interactionRequired: true
-              executorSpan: { sequence: steps, startStep: 0, endStepExclusive: 30 }
+              executorSpan: { sequence: steps, startStep: 0, endStepExclusive: 29 }
           steps: &legacyAppRegistrationSteps
             - bleConnect: {}
             - bleDelay: { durationMs: 600 }
@@ -626,7 +626,8 @@ families:
             - bleRead: { gatt: cardState, encoding: bytes, captureAs: cardState, tolerant: true }
             - bleRead: { gatt: movieButton, encoding: bytes, captureAs: movieButton, tolerant: true }
             - bleRead: { gatt: cameraBleProtocolVersion, encoding: u16-le, captureAs: cameraBleProtocolVersion, tolerant: true }
-            - bleSubscribe: { gatt: cameraSSIDNameString, timeoutMs: 3000, mode: indicate, tolerant: true }
+            # On X-A7 hardware cameraSSIDNameString is read-only with no 0x2902
+            # CCCD descriptor, so this plan omits subscribing to SSID (#622).
             # Strict, unlike a single CCCD in the app: the app never marks the
             # link ready when the remaining CCCD writes fail without a
             # callback, as on a dropped link. A tolerant step cannot express
@@ -658,7 +659,7 @@ families:
               displayRole: preparingConnection
               defaultExpectedDurationMs: 12000
               interactionRequired: false
-              executorSpan: { sequence: steps, startStep: 0, endStepExclusive: 30 }
+              executorSpan: { sequence: steps, startStep: 0, endStepExclusive: 29 }
           steps: *legacyAppRegistrationSteps
 
         legacy-app-establish-wifi-ap:

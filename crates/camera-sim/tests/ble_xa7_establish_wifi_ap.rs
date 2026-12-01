@@ -320,8 +320,7 @@ fn registration_fails_without_the_serial_or_ssid() {
 /// drops after the SSID read must fail the walk rather than let every later
 /// step fail tolerantly. The responder has no link-drop switch, so the drop is
 /// modelled by exposing only the characteristics steps 0 to 10 use: every
-/// later read and every later subscribe except the SSID one then fails, as on
-/// a dropped link.
+/// later read and every later subscribe then fails, as on a dropped link.
 #[test]
 fn registration_fails_when_the_link_drops_after_the_ssid_read() {
     let view = xa7();
@@ -342,13 +341,13 @@ fn registration_fails_when_the_link_drops_after_the_ssid_read() {
     let Err(error) = walk_registration(&registration_steps(ble), &mut responder) else {
         panic!("a dropped link must not complete registration");
     };
-    assert_eq!(error.step, "steps[23].bleSubscribe");
+    assert_eq!(error.step, "steps[22].bleSubscribe");
 }
 
 /// The app marks the link ready without waiting for the tail reads, so after
 /// the strict AP-state subscribe the manifest needs one more strict step to
-/// catch a drop. A drop just after `steps[23]` is modelled by exposing every
-/// characteristic steps 0 to 23 use, with AP state subscribable but no longer
+/// catch a drop. A drop just after `steps[22]` is modelled by exposing every
+/// characteristic steps 0 to 22 use, with AP state subscribable but no longer
 /// readable, and nothing the later steps need. The walk must fail at the tail
 /// AP-state read instead of completing.
 #[test]
@@ -369,7 +368,7 @@ fn registration_fails_when_the_link_drops_after_the_ap_state_subscribe() {
     let Err(error) = walk_registration(&registration_steps(ble), &mut responder) else {
         panic!("a dropped link must not complete registration");
     };
-    assert_eq!(error.step, "steps[28].bleRead");
+    assert_eq!(error.step, "steps[27].bleRead");
 }
 
 /// The legacy vendor mobile app sends its second name write when the GAP name
@@ -407,6 +406,36 @@ fn registration_sends_the_second_name_write_between_the_name_and_serial() {
         responder.written(&name),
         [b"host\0".as_slice(), b"host\0".as_slice()],
         "the two name writes are byte-identical"
+    );
+}
+
+#[test]
+fn registration_subscribes_only_to_cccd_characteristics_and_skips_ssid() {
+    let view = xa7();
+    let ble = view.ble.as_ref().unwrap();
+    let mut responder = registration_responder(ble, &[]);
+    walk_registration(&registration_steps(ble), &mut responder).expect("registration completes");
+    let subscribed: Vec<&str> = responder
+        .log()
+        .iter()
+        .filter_map(|event| match event {
+            BleEvent::Subscribe { uuid, .. } => Some(uuid.as_str()),
+            _ => None,
+        })
+        .collect();
+    let expected = [
+        uuid(ble, "apState"),
+        uuid(ble, "transferState"),
+        uuid(ble, "dateSyncState"),
+        uuid(ble, "locationSyncState"),
+        uuid(ble, "firmwareUpdateState"),
+    ];
+    let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+    assert_eq!(subscribed, expected_refs);
+    let ssid = uuid(ble, "cameraSSIDNameString");
+    assert!(
+        !subscribed.contains(&ssid.as_str()),
+        "SSID has no 0x2902 descriptor and must not be subscribed (#622)"
     );
 }
 
