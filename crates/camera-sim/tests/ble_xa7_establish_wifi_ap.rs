@@ -6,8 +6,13 @@ use camera_config::index::{
 };
 use camera_config::CameraManifest;
 use camera_media_store::MediaStore;
-use camera_sim::{walk_establishment, BleEvent, BleResponder, Engine, Reply, WalkError};
+use camera_sim::{walk_establishment, BleError, BleEvent, BleResponder, Engine, Reply, WalkError};
 use ptp_core::{DeviceInfo, OperationRequest};
+
+const PAIRING_KEY_HEX: &str = "095ee904";
+const PAIRING_KEY_BYTES: &[u8] = &[0x09, 0x5e, 0xe9, 0x04];
+const MODEL_NUMBER: &str = "00002A24-0000-1000-8000-00805F9B34FB";
+const MANUFACTURER_NAME: &str = "00002A29-0000-1000-8000-00805F9B34FB";
 fn data(rel: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/camera-config-data")
@@ -66,26 +71,28 @@ fn uuid(ble: &FamilyBleBlock, name: &str) -> String {
 }
 
 fn responder(ble: &FamilyBleBlock, ap_states: Vec<Vec<u8>>) -> BleResponder {
+    let pairing_key = uuid(ble, "pairingKey");
     let launch = uuid(ble, "functionLaunchRequest");
     let ap_state = uuid(ble, "apState");
     let ssid = uuid(ble, "cameraSSIDNameString");
-    BleResponder::new(vec![launch, ap_state.clone(), ssid.clone()])
-        .serve_read_sequence(&ap_state, ap_states)
-        .serve_read(&ssid, b"FUJIFILM-X-A7-1361\0")
+    BleResponder::new(vec![
+        pairing_key.clone(),
+        launch,
+        ap_state.clone(),
+        ssid.clone(),
+    ])
+    .with_pairing_key_gate(&pairing_key, PAIRING_KEY_BYTES)
+    .serve_read_sequence(&ap_state, ap_states)
+    .serve_read(&ssid, b"FUJIFILM-X-A7-1361\0")
 }
 
 fn walk(
     steps: &[camera_config::index::Step],
     responder: &mut BleResponder,
 ) -> Result<camera_sim::WalkOutcome, WalkError> {
+    let scope = BTreeMap::from([("pairingKeyBytes".to_string(), PAIRING_KEY_HEX.to_string())]);
     let params = BTreeMap::from([("launchMode".to_string(), "1".to_string())]);
-    walk_establishment(
-        responder,
-        steps,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &params,
-    )
+    walk_establishment(responder, steps, &scope, &BTreeMap::new(), &params)
 }
 
 #[test]
@@ -177,7 +184,7 @@ fn ap_state_three_ends_the_launch_as_not_connectable() {
         panic!("state three must end the launch");
     };
     assert_eq!(error.kind, RetryFailureKind::ConditionRejected);
-    assert_eq!(error.step, "steps[4].bleAwaitUntil");
+    assert_eq!(error.step, "steps[5].bleAwaitUntil");
 }
 
 /// Characteristics the X-A7 registration plan touches, by GATT key, with the
@@ -237,7 +244,10 @@ fn registration_responder_with(
             served.push((uuid(ble, key), *bytes));
         }
     }
-    let mut responder = BleResponder::new(catalog).with_peripheral_name("1361X-A7-1361");
+    let mut responder = BleResponder::new(catalog)
+        .with_peripheral_name("1361X-A7-1361")
+        .with_pairing_key_gate(&uuid(ble, "pairingKey"), PAIRING_KEY_BYTES)
+        .with_ungated_characteristic(&uuid(ble, "protectedSerialString"));
     for (uuid, bytes) in served {
         responder = responder.serve_read(&uuid, bytes);
     }
@@ -248,7 +258,7 @@ fn walk_registration(
     steps: &[camera_config::index::Step],
     responder: &mut BleResponder,
 ) -> Result<camera_sim::WalkOutcome, WalkError> {
-    let scope = BTreeMap::from([("pairingKeyBytes".to_string(), "095ee904".to_string())]);
+    let scope = BTreeMap::from([("pairingKeyBytes".to_string(), PAIRING_KEY_HEX.to_string())]);
     let params = BTreeMap::from([("terminalName".to_string(), "host".to_string())]);
     walk_establishment(responder, steps, &scope, &BTreeMap::new(), &params)
 }
@@ -510,4 +520,120 @@ fn no_client_traffic_changes_simulated_registration_state() {
             "{key} sends nothing after the reconnect walk"
         );
     }
+}
+
+fn xa7_gated_responder(ble: &FamilyBleBlock) -> BleResponder {
+    registration_responder(ble, &[])
+        .serve_read(MANUFACTURER_NAME, b"FUJIFILM")
+        .with_ungated_characteristic(MANUFACTURER_NAME)
+        .with_locked_att_error(MODEL_NUMBER, 0x80)
+}
+
+#[test]
+fn xa7_pairing_key_gate_drops_link_on_wrong_key_first_write_and_after_unlock() {
+    let view = xa7();
+    let ble = view.ble.as_ref().unwrap();
+    let pairing_key = uuid(ble, "pairingKey");
+    let ssid = uuid(ble, "cameraSSIDNameString");
+    let device_name = uuid(ble, "deviceNameString");
+    let proto_version = uuid(ble, "connectedDeviceBleProtocolVersion");
+    let mut responder = xa7_gated_responder(ble);
+
+    // Wrong key as first write drops the link.
+    responder.connect();
+    responder.discover_services().unwrap();
+    assert_eq!(
+        responder.write(&pairing_key, &[0xff, 0xff, 0xff, 0xff]),
+        Err(BleError::PeerDisconnected)
+    );
+    assert_eq!(responder.log().last(), Some(&BleEvent::PeerDisconnect));
+    assert_eq!(responder.read(&ssid), Err(BleError::NotConnected));
+
+    // Reconnect and write the advertised key: subsequent 128-bit reads and writes succeed.
+    responder.connect();
+    responder.discover_services().unwrap();
+    responder.write(&pairing_key, PAIRING_KEY_BYTES).unwrap();
+    assert_eq!(responder.read(&ssid).unwrap(), b"FUJIFILM-X-A7-1361\0");
+    responder.write(&device_name, b"host\0").unwrap();
+    responder.write(&proto_version, &[0x02, 0x00]).unwrap();
+
+    // Wrong key after a right key on the same connection still drops the link.
+    assert_eq!(
+        responder.write(&pairing_key, &[0xff, 0xff, 0xff, 0xff]),
+        Err(BleError::PeerDisconnected)
+    );
+    assert_eq!(responder.read(&ssid), Err(BleError::NotConnected));
+}
+
+#[test]
+fn xa7_pairing_key_gate_blocks_128_bit_reads_allows_serial_and_manufacturer_and_att_errors_model() {
+    let view = xa7();
+    let ble = view.ble.as_ref().unwrap();
+    let serial = uuid(ble, "protectedSerialString");
+    let ssid = uuid(ble, "cameraSSIDNameString");
+    let mut responder = xa7_gated_responder(ble);
+
+    responder.connect();
+    responder.discover_services().unwrap();
+
+    // 0x2A25 (serial) and 0x2A29 (manufacturer) are readable with no key.
+    assert_eq!(responder.read(&serial).unwrap(), b"9AB12345\0");
+    assert_eq!(responder.read(MANUFACTURER_NAME).unwrap(), b"FUJIFILM");
+
+    // 0x2A24 (model number) returns ATT error 0x80 and keeps the link open.
+    assert_eq!(
+        responder.read(MODEL_NUMBER),
+        Err(BleError::AttError {
+            uuid: MODEL_NUMBER.to_string(),
+            code: 0x80,
+        })
+    );
+    assert_eq!(responder.read(&serial).unwrap(), b"9AB12345\0");
+
+    // Reading a 128-bit characteristic (SSID) with no key drops the link.
+    assert_eq!(responder.read(&ssid), Err(BleError::PeerDisconnected));
+    assert_eq!(responder.read(&serial), Err(BleError::NotConnected));
+}
+
+#[test]
+fn xa7_pairing_key_gate_resets_per_connection_on_reconnect() {
+    let view = xa7();
+    let ble = view.ble.as_ref().unwrap();
+    let pairing_key = uuid(ble, "pairingKey");
+    let ssid = uuid(ble, "cameraSSIDNameString");
+    let mut responder = xa7_gated_responder(ble);
+
+    responder.connect();
+    responder.discover_services().unwrap();
+    responder.write(&pairing_key, PAIRING_KEY_BYTES).unwrap();
+    assert_eq!(responder.read(&ssid).unwrap(), b"FUJIFILM-X-A7-1361\0");
+
+    // A new connection resets the gate to locked.
+    responder.connect();
+    responder.discover_services().unwrap();
+    assert_eq!(responder.read(&ssid), Err(BleError::PeerDisconnected));
+}
+
+#[test]
+fn xa7_ap_launch_fails_when_pairing_key_is_wrong() {
+    let view = xa7();
+    let ble = view.ble.as_ref().unwrap();
+    let steps = &ble
+        .establishment("legacy-app-establish-wifi-ap")
+        .unwrap()
+        .steps;
+    let mut responder = responder(ble, vec![vec![1, 0]]);
+    let wrong_scope = BTreeMap::from([("pairingKeyBytes".to_string(), "ffffffff".to_string())]);
+    let params = BTreeMap::from([("launchMode".to_string(), "1".to_string())]);
+    let Err(error) = walk_establishment(
+        &mut responder,
+        steps,
+        &wrong_scope,
+        &BTreeMap::new(),
+        &params,
+    ) else {
+        panic!("wrong pairing key must fail AP launch");
+    };
+    assert_eq!(error.step, "steps[2].bleWrite");
+    assert_eq!(responder.log().last(), Some(&BleEvent::PeerDisconnect));
 }

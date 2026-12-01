@@ -104,7 +104,20 @@ struct ScenarioFile {
     #[serde(default)]
     peer_disconnects: Vec<PeerDisconnectFile>,
     #[serde(default)]
+    pairing_key_gate: Option<PairingKeyGateFile>,
+    #[serde(default)]
     camera_initiated_transfer: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PairingKeyGateFile {
+    gatt: String,
+    key: ValueFile,
+    #[serde(default)]
+    ungated: Vec<String>,
+    #[serde(default)]
+    locked_att_errors: BTreeMap<String, u8>,
 }
 
 #[derive(Deserialize)]
@@ -224,6 +237,13 @@ struct ScriptedNotification {
     payload: Vec<u8>,
 }
 
+struct ScriptedPairingKeyGate {
+    key_uuid: String,
+    expected_key: Vec<u8>,
+    ungated: Vec<String>,
+    locked_att_errors: BTreeMap<String, u8>,
+}
+
 impl BleScenario {
     /// A scenario from already-resolved values. `factory` runs once per
     /// accepted connection.
@@ -322,6 +342,10 @@ impl BleScenario {
                 ))
             })
         };
+        let resolve_or_uuid = |name: &str| match canonical_uuid(name) {
+            Some(uuid) => Ok(uuid),
+            None => resolve(name),
+        };
 
         let mut transfer_values = BTreeMap::new();
         if file.camera_initiated_transfer {
@@ -343,10 +367,7 @@ impl BleScenario {
                 ));
             }
             for state in &transfer.trigger.states {
-                let uuid = match canonical_uuid(&state.gatt) {
-                    Some(uuid) => uuid,
-                    None => resolve(&state.gatt)?,
-                };
+                let uuid = resolve_or_uuid(&state.gatt)?;
                 let first_value = |values: &[String], kind: &str| {
                     values
                         .first()
@@ -378,9 +399,43 @@ impl BleScenario {
             .iter()
             .map(|(name, value)| {
                 let what = format!("read '{name}'");
-                Ok((resolve(name)?, value_bytes(&value.hex, &value.utf8, &what)?))
+                Ok((
+                    resolve_or_uuid(name)?,
+                    value_bytes(&value.hex, &value.utf8, &what)?,
+                ))
             })
             .collect::<Result<Vec<_>, ScenarioError>>()?;
+        let pairing_key_gate = match &file.pairing_key_gate {
+            None => None,
+            Some(gate) => {
+                let key_uuid = resolve_or_uuid(&gate.gatt)?;
+                let expected_key =
+                    value_bytes(&gate.key.hex, &gate.key.utf8, "pairingKeyGate.key")?;
+                if expected_key.is_empty() {
+                    return Err(scenario_error("pairingKeyGate.key must not be empty"));
+                }
+                let ungated = gate
+                    .ungated
+                    .iter()
+                    .map(|name| resolve_or_uuid(name))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut locked_att_errors = BTreeMap::new();
+                for (name, &code) in &gate.locked_att_errors {
+                    let uuid = resolve_or_uuid(name)?;
+                    if locked_att_errors.insert(uuid.clone(), code).is_some() {
+                        return Err(scenario_error(format!(
+                            "pairingKeyGate.lockedAttErrors declares '{uuid}' more than once"
+                        )));
+                    }
+                }
+                Some(ScriptedPairingKeyGate {
+                    key_uuid,
+                    expected_key,
+                    ungated,
+                    locked_att_errors,
+                })
+            }
+        };
         let notifications = file
             .notifications
             .iter()
@@ -480,6 +535,15 @@ impl BleScenario {
             }
             if let Some(name_uuid) = &device_name {
                 responder = responder.link_device_name(link.clone(), name_uuid);
+            }
+            if let Some(gate) = &pairing_key_gate {
+                responder = responder.with_pairing_key_gate(&gate.key_uuid, &gate.expected_key);
+                for uuid in &gate.ungated {
+                    responder = responder.with_ungated_characteristic(uuid);
+                }
+                for (uuid, &code) in &gate.locked_att_errors {
+                    responder = responder.with_locked_att_error(uuid, code);
+                }
             }
             responder
         };
@@ -616,6 +680,8 @@ impl From<BleError> for WireError {
             BleError::NotConnected => wire_error("not_connected", ""),
             BleError::ServicesNotDiscovered => wire_error("services_not_discovered", ""),
             BleError::NotExposed(uuid) => wire_error("not_exposed", uuid.clone()),
+            BleError::PeerDisconnected => wire_error("peer_disconnected", ""),
+            BleError::AttError { .. } => wire_error("att_error", error.to_string()),
             BleError::UnexpectedWrite { .. } | BleError::ScriptOutOfOrder { .. } => {
                 wire_error("script_violation", error.to_string())
             }
@@ -806,6 +872,13 @@ impl BleSocket {
             }
             Err(error) => {
                 tracing::info!(target: "ble", id, op, request = %request, code = error.code, detail = %error.detail, "error");
+                if error.code == "peer_disconnected" {
+                    if let Some(peripheral) = connection.peripheral.take() {
+                        events.push(json!({"event": "disconnected", "peripheral": peripheral}));
+                        connection.subscribed.clear();
+                        self.reset_responder(connection.next_peer_disconnect);
+                    }
+                }
                 failure(id.into(), &error)
             }
         };

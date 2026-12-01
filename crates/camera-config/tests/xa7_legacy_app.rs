@@ -215,3 +215,33 @@ fn xa7_registration_tolerates_what_the_legacy_app_tolerates() {
         "reconnect replays the registration steps"
     );
 }
+
+#[test]
+fn xa7_ap_launch_plan_writes_persisted_pairing_key_before_subscribe() {
+    let ble = xa7_ble();
+    let plan = ble
+        .establishment("legacy-app-establish-wifi-ap")
+        .expect("X-A7 AP launch plan");
+    assert_eq!(plan.params, ["launchMode"]);
+    assert_eq!(plan.steps.len(), 7);
+    assert_eq!(plan.activities.len(), 1);
+    let camera_config::ConnectionActivityBinding::ExecutorSpan(binding) =
+        &plan.activities[0].binding
+    else {
+        panic!("AP launch activity must bind an executorSpan");
+    };
+    assert_eq!(binding.executor_span.start_step, 0);
+    assert_eq!(binding.executor_span.end_step_exclusive, 7);
+    let Step::BleWrite(key_write) = &plan.steps[2] else {
+        panic!("steps[2] must write the pairing key");
+    };
+    assert_eq!(key_write.gatt, ble.gatt["pairingKey"]);
+    assert!(matches!(
+        &key_write.value,
+        camera_config::index::StepValue::Captured { captured, .. } if captured == "pairingKeyBytes"
+    ));
+    assert!(
+        matches!(&plan.steps[3], Step::BleSubscribe(sub) if sub.gatt == ble.gatt["apState"]),
+        "AP-state subscribe follows the pairing-key write"
+    );
+}
