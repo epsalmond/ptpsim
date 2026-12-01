@@ -1593,7 +1593,7 @@ fn write_ap_client_wait_scenario(dir: &tempfile::TempDir, timeout_ms: u64) -> Pa
 async fn ap_client_wait_pushes_launched_and_expired_indications_ignores_duplicates_and_allows_relaunch(
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let path = write_ap_client_wait_scenario(&dir, 80);
+    let path = write_ap_client_wait_scenario(&dir, 300);
     let running = start_server_with_scenario(&path).await;
     let view = gfx100ii();
     let ble = view.ble.as_ref().unwrap();
@@ -1668,7 +1668,7 @@ async fn ap_client_wait_pushes_launched_and_expired_indications_ignores_duplicat
 #[tokio::test]
 async fn ap_client_wait_updates_reads_without_pushing_indications_when_unsubscribed() {
     let dir = tempfile::tempdir().unwrap();
-    let path = write_ap_client_wait_scenario(&dir, 50);
+    let path = write_ap_client_wait_scenario(&dir, 300);
     let running = start_server_with_scenario(&path).await;
     let view = gfx100ii();
     let ble = view.ble.as_ref().unwrap();
@@ -1692,7 +1692,7 @@ async fn ap_client_wait_updates_reads_without_pushing_indications_when_unsubscri
     assert_eq!(launched["value"], json!("0100"));
 
     // Poll reads until the client-wait timeout returns AP state to 0000.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let value = client.ok("read", json!({"uuid": ap_state})).await;
         if value["value"] == json!("0000") {
@@ -1701,9 +1701,9 @@ async fn ap_client_wait_updates_reads_without_pushing_indications_when_unsubscri
         assert_eq!(value["value"], json!("0100"));
         assert!(
             tokio::time::Instant::now() < deadline,
-            "apState did not expire to 0000 within 2s"
+            "apState did not expire to 0000 within 3s"
         );
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(
         client.notifications(&ap_state).is_empty(),

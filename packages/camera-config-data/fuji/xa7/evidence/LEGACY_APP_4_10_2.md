@@ -208,10 +208,13 @@ step in the app.
   1.1 s. The manifest keeps read polling so an immediate `00 00` indication on
   subscribe or a pre-launch `00 00` read does not end the launch. States 0 and
   2 keep the poll waiting because one read cannot tell "not launched yet" from
-  "launch failed". State 3 ends the walk. Earlier hardware runs where
-  indication waits or read polling saw no AP-state change (#355, #412) matched
-  the behavior seen when launching before pairing finishes on the camera (for
-  example while the post-pairing date prompt is still shown).
+  "launch failed". State 3 ends the walk. An earlier hardware run whose read
+  poll timed out with no AP-state change (#355) launched while the camera
+  stayed on its pairing screen, matching the behavior seen when launching
+  before pairing finishes. A separate hardware run with persisted camera-side
+  registration ("iphone") brought the access point up under fixed delays and
+  reads, while two earlier indication waits in that run recorded no observed
+  indication without reading AP state (#412).
 - **Strict serial and SSID reads.** The app continues past any read failure.
   The manifest fails the walk if the `2A25` or SSID read fails: on iOS the
   `2A25` read starts bonding, both values are persisted, and the SSID drives

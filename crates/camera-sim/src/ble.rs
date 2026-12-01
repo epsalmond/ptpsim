@@ -47,6 +47,9 @@ struct ScriptedNotification {
     /// `None` means already buffered before the next fenced write. A tagged
     /// payload becomes eligible after the named write reaches that ordinal.
     after_fenced_write: Option<(String, u32)>,
+    /// Dynamic connection-scoped notifications (such as AP-wait transitions)
+    /// are cleared on connect and link drop; pre-scripted entries survive.
+    clear_on_disconnect: bool,
 }
 
 /// One transport-neutral action in an exact GATT exchange script.
@@ -284,6 +287,7 @@ impl BleResponder {
             .push(ScriptedNotification {
                 payload: payload.to_vec(),
                 after_fenced_write: None,
+                clear_on_disconnect: false,
             });
         self
     }
@@ -306,6 +310,7 @@ impl BleResponder {
             .push(ScriptedNotification {
                 payload: payload.to_vec(),
                 after_fenced_write: Some((write_uuid.to_string(), ordinal)),
+                clear_on_disconnect: false,
             });
         self
     }
@@ -426,10 +431,17 @@ impl BleResponder {
             .ok_or(BleError::NoPeripheralName)
     }
 
+    fn clear_connection_notifications(&mut self) {
+        for queue in self.notify_queues.values_mut() {
+            queue.retain(|entry| !entry.clear_on_disconnect);
+        }
+    }
+
     pub fn connect(&mut self) {
         self.connected = true;
         self.services_discovered = false;
         self.subscriptions.clear();
+        self.clear_connection_notifications();
         if let Some(gate) = &mut self.pairing_key_gate {
             gate.unlocked = false;
         }
@@ -440,6 +452,7 @@ impl BleResponder {
         self.connected = false;
         self.services_discovered = false;
         self.subscriptions.clear();
+        self.clear_connection_notifications();
         if let Some(gate) = &mut self.pairing_key_gate {
             gate.unlocked = false;
         }
@@ -629,6 +642,7 @@ impl BleResponder {
                     .push(ScriptedNotification {
                         payload: launched_value,
                         after_fenced_write: None,
+                        clear_on_disconnect: true,
                     });
             }
         }
@@ -749,6 +763,7 @@ impl BleResponder {
                 .push(ScriptedNotification {
                     payload: expired_value,
                     after_fenced_write: None,
+                    clear_on_disconnect: true,
                 });
         }
         true
@@ -2012,5 +2027,56 @@ mod tests {
         .expect("walk re-subscribes after disconnect and reconnect");
         assert_eq!(outcome.scope.get("last").map(String::as_str), Some("0200"));
         assert_eq!(responder.subscribed(), vec![notify, notify]);
+    }
+
+    #[test]
+    fn ap_client_wait_indications_clear_on_reconnect_and_gate_drop_while_scripted_entries_survive()
+    {
+        let key = "KEY";
+        let expected_key = [0x09, 0x5e, 0xe9, 0x04];
+        let launch = "LAUNCH";
+        let ap_state = "AP_STATE";
+        let scripted = "SCRIPTED";
+
+        let mut responder = BleResponder::new([launch, ap_state, scripted].map(String::from))
+            .with_pairing_key_gate(key, &expected_key)
+            .queue_notification(scripted, &[0xaa])
+            .with_ap_client_wait(
+                launch,
+                Some(&[0x04, 0x00]),
+                ap_state,
+                &[0x01, 0x00],
+                &[0x00, 0x00],
+            );
+
+        // Subscribed link launches and read-polls without calling take_notification.
+        responder.connect();
+        responder.discover_services().unwrap();
+        responder.write(key, &expected_key).unwrap();
+        responder.subscribe(ap_state, CccdMode::Indicate).unwrap();
+        responder.write(launch, &[0x04, 0x00]).unwrap();
+        assert_eq!(responder.read(ap_state).unwrap(), vec![0x01, 0x00]);
+
+        // Reconnecting clears the unconsumed AP-wait launch indication, while
+        // pre-scripted notifications remain intact.
+        responder.connect();
+        responder.discover_services().unwrap();
+        responder.write(key, &expected_key).unwrap();
+        responder.subscribe(ap_state, CccdMode::Indicate).unwrap();
+        responder.subscribe(scripted, CccdMode::Notify).unwrap();
+        assert_eq!(responder.take_notification(ap_state), None);
+        assert_eq!(responder.take_notification(scripted), Some(vec![0xaa]));
+
+        // Expiry queues a dynamic indication; a pairing-key gate drop clears it.
+        assert!(responder.expire_ap_wait());
+        assert_eq!(
+            responder.write(key, &[0xff, 0xff, 0xff, 0xff]),
+            Err(BleError::PeerDisconnected)
+        );
+        responder.connect();
+        responder.discover_services().unwrap();
+        responder.write(key, &expected_key).unwrap();
+        responder.subscribe(ap_state, CccdMode::Indicate).unwrap();
+        assert_eq!(responder.take_notification(ap_state), None);
     }
 }
