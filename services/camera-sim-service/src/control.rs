@@ -218,12 +218,8 @@ pub async fn handle(mut stream: TcpStream, context: Context) {
             }
         }
         ("PATCH", "/state") => match apply_state_patch(&context, &req.body).await {
-            Ok(body) => {
-                context.state_notify.notify_one();
-                context.metrics.touch();
-                Response::ok(body)
-            }
-            Err(e) => Response::bad_request(e),
+            Ok(body) => Response::ok(body),
+            Err(response) => response,
         },
         ("POST", "/callbacks") => match subscribe_callback(&context.callbacks, &req.body).await {
             Ok(body) => {
@@ -392,19 +388,26 @@ async fn advance_property(context: &Context, body: &[u8]) -> Result<String, Stri
     .to_string())
 }
 
-async fn apply_state_patch(context: &Context, body: &[u8]) -> Result<String, String> {
-    let overlay: StateOverlay =
-        serde_json::from_slice(body).map_err(|e| format!("invalid JSON state overlay: {e}"))?;
-    overlay.validate_context(&context.health.profile, &context.health.connection)?;
+async fn apply_state_patch(context: &Context, body: &[u8]) -> Result<String, Response> {
+    let overlay: StateOverlay = serde_json::from_slice(body)
+        .map_err(|e| Response::bad_request(format!("invalid JSON state overlay: {e}")))?;
+    overlay
+        .validate_context(&context.health.profile, &context.health.connection)
+        .map_err(Response::bad_request)?;
     let _declared_aux_sync = context.declared_aux_sync.lock().await;
     let (applied, aux_readiness) = {
         let selection = context
             .frames
             .prepare_selection(overlay.liveview_fixture.as_deref())
-            .await?;
+            .await
+            .map_err(Response::bad_request)?;
         let mut engine = context.engine.lock().await;
+        // A bookmark and a state read must agree on when the patch took effect.
+        let mut history = context.overlays.lock().await;
         let applied =
-            crate::apply_state_overlay(&mut engine, &overlay, context.ble.as_ref(), selection)?;
+            crate::apply_state_overlay(&mut engine, &overlay, context.ble.as_ref(), selection)
+                .map_err(Response::bad_request)?;
+        history.record(overlay);
         let aux_readiness = context
             .declared_aux
             .iter()
@@ -412,14 +415,15 @@ async fn apply_state_patch(context: &Context, body: &[u8]) -> Result<String, Str
             .collect::<Vec<_>>();
         (applied, aux_readiness)
     };
+    context.state_notify.notify_one();
+    context.metrics.touch();
     for (listener, ready) in aux_readiness {
-        listener
-            .set_ready(ready)
-            .await
-            .map_err(|error| error.to_string())?;
+        listener.set_ready(ready).await.map_err(|error| {
+            Response::server_error(format!(
+                "state overlay applied, auxiliary listener update failed: {error}"
+            ))
+        })?;
     }
-    // The patch lock still orders this append with every other control client's mutation.
-    context.overlays.lock().await.record(overlay);
     Ok(serde_json::json!({ "ok": true, "applied": applied }).to_string())
 }
 

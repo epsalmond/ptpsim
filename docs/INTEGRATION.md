@@ -446,11 +446,14 @@ empty `entries` array. Save bookmarks before and after the interval to capture.
 
 `GET /state-overlays?after=N` returns the same fields with all retained entries
 after N in application order. Each entry contains its `cursor` and a validated
-`overlay` suitable for `PATCH /state`. The service retains the latest 64
-successful runtime patches from all control clients. An expired or future
-cursor returns HTTP 400. Check that both bookmarks and the export have the same
-generation, then take entries through the ending bookmark. Replay them on a
-fresh service with the same profile, connection, starting state and fixture sets.
+`overlay` suitable for `PATCH /state`. The service retains the latest 64 applied
+runtime patches across all control clients. A patch that fails validation
+returns HTTP 400 and leaves the cursor unchanged. If an auxiliary listener
+fails to synchronize after application, the patch returns HTTP 500 and its
+overlay is already in the history. An expired or future cursor returns HTTP 400.
+Check that both bookmarks and the export have the same generation, then take
+entries through the ending bookmark. Replay them on a fresh service with the
+same profile, connection, starting state and fixture sets.
 Startup overlays, other control verbs, and wire traffic have separate semantics
 and do not advance this cursor. The export contains no HTTP request metadata.
 

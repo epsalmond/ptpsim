@@ -4472,7 +4472,10 @@ fn replay_accepted_state_overlays_in_application_order() {
         read(target, "/state-overlays")["generation"]
     );
     for (body, status) in [
-        (r#"{"props":{"0x5007":11}}"#, "200"),
+        (
+            r#"{"props":{"0x5007":11},"sessionOpen":true,"cameraInitiatedTransferActive":true,"phase":"liveView"}"#,
+            "200",
+        ),
         (r#"{"props":{"0xffff":35}}"#, "400"),
         (r#"{"props":{"0x5007":22}}"#, "200"),
     ] {
@@ -4489,6 +4492,10 @@ fn replay_accepted_state_overlays_in_application_order() {
     assert_eq!(export["cursor"], 2);
     let entries = export["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2);
+    let first = &entries[0]["overlay"];
+    assert_eq!(first["session_open"], true);
+    assert_eq!(first["camera_initiated_transfer_active"], true);
+    assert_eq!(first["phase"], "liveView");
     for (index, expected) in [11, 22].into_iter().enumerate() {
         let entry = &entries[index];
         assert_eq!(entry["cursor"], index + 1);
@@ -4497,6 +4504,11 @@ fn replay_accepted_state_overlays_in_application_order() {
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert_eq!(read(target, "/state")["props"]["0x5007"], expected);
     }
+    let state = read(source, "/state");
+    assert_eq!(state["session_open"], true);
+    assert_eq!(state["camera_initiated_transfer_active"], true);
+    assert_eq!(state["phase"], "liveView");
+    assert_eq!(read(target, "/state"), state);
     assert_eq!(
         read(source, "/state-overlays?after=1")["entries"],
         serde_json::json!([entries[1]])
