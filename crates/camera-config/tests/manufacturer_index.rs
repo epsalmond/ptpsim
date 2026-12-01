@@ -123,7 +123,7 @@ fn xa7_loads_before_the_unchanged_family_fallback() {
             .expect("legacy app registration")
             .steps
             .len(),
-        30
+        29
     );
     assert!(
         idx.models
