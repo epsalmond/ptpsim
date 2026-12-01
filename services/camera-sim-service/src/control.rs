@@ -24,6 +24,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{broadcast, Mutex, Notify};
 use tokio::time::{timeout_at, Instant};
 
+use crate::overlay_history::OverlayHistory;
 use crate::state_callback::Registry;
 use crate::state_json::snapshot_json;
 use crate::trace::TraceLog;
@@ -80,6 +81,7 @@ pub struct Context {
     pub(crate) state_notify: Arc<Notify>,
     pub(crate) callbacks: Registry,
     pub(crate) trace: TraceLog,
+    pub(crate) overlays: Arc<Mutex<OverlayHistory>>,
     pub(crate) observations: ObservationRecorder,
     pub(crate) metrics: Metrics,
     pub(crate) shutdown: broadcast::Sender<()>,
@@ -113,6 +115,24 @@ pub async fn handle(mut stream: TcpStream, context: Context) {
                 snapshot_json(&engine)
             };
             Response::ok(body)
+        }
+        ("GET", path) if path == "/state-overlays" || path.starts_with("/state-overlays?") => {
+            let after = path
+                .split_once('?')
+                .map(|(_, query)| {
+                    query
+                        .strip_prefix("after=")
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .ok_or_else(|| "expected state-overlays?after=<unsigned cursor>".to_owned())
+                })
+                .transpose();
+            let history = context.overlays.lock().await;
+            match after.and_then(|after| {
+                history.export(&context.health.profile, &context.health.connection, after)
+            }) {
+                Ok(body) => Response::ok(body),
+                Err(error) => Response::bad_request(error),
+            }
         }
         ("GET", "/connection-lifecycles") => match context.lifecycles.json() {
             Ok(body) => Response::ok(body),
@@ -198,12 +218,8 @@ pub async fn handle(mut stream: TcpStream, context: Context) {
             }
         }
         ("PATCH", "/state") => match apply_state_patch(&context, &req.body).await {
-            Ok(body) => {
-                context.state_notify.notify_one();
-                context.metrics.touch();
-                Response::ok(body)
-            }
-            Err(e) => Response::bad_request(e),
+            Ok(body) => Response::ok(body),
+            Err(response) => response,
         },
         ("POST", "/callbacks") => match subscribe_callback(&context.callbacks, &req.body).await {
             Ok(body) => {
@@ -372,19 +388,26 @@ async fn advance_property(context: &Context, body: &[u8]) -> Result<String, Stri
     .to_string())
 }
 
-async fn apply_state_patch(context: &Context, body: &[u8]) -> Result<String, String> {
-    let overlay: StateOverlay =
-        serde_json::from_slice(body).map_err(|e| format!("invalid JSON state overlay: {e}"))?;
-    overlay.validate_context(&context.health.profile, &context.health.connection)?;
+async fn apply_state_patch(context: &Context, body: &[u8]) -> Result<String, Response> {
+    let overlay: StateOverlay = serde_json::from_slice(body)
+        .map_err(|e| Response::bad_request(format!("invalid JSON state overlay: {e}")))?;
+    overlay
+        .validate_context(&context.health.profile, &context.health.connection)
+        .map_err(Response::bad_request)?;
     let _declared_aux_sync = context.declared_aux_sync.lock().await;
     let (applied, aux_readiness) = {
         let selection = context
             .frames
             .prepare_selection(overlay.liveview_fixture.as_deref())
-            .await?;
+            .await
+            .map_err(Response::bad_request)?;
         let mut engine = context.engine.lock().await;
+        // A bookmark and a state read must agree on when the patch took effect.
+        let mut history = context.overlays.lock().await;
         let applied =
-            crate::apply_state_overlay(&mut engine, &overlay, context.ble.as_ref(), selection)?;
+            crate::apply_state_overlay(&mut engine, &overlay, context.ble.as_ref(), selection)
+                .map_err(Response::bad_request)?;
+        history.record(overlay);
         let aux_readiness = context
             .declared_aux
             .iter()
@@ -392,11 +415,14 @@ async fn apply_state_patch(context: &Context, body: &[u8]) -> Result<String, Str
             .collect::<Vec<_>>();
         (applied, aux_readiness)
     };
+    context.state_notify.notify_one();
+    context.metrics.touch();
     for (listener, ready) in aux_readiness {
-        listener
-            .set_ready(ready)
-            .await
-            .map_err(|error| error.to_string())?;
+        listener.set_ready(ready).await.map_err(|error| {
+            Response::server_error(format!(
+                "state overlay applied, auxiliary listener update failed: {error}"
+            ))
+        })?;
     }
     Ok(serde_json::json!({ "ok": true, "applied": applied }).to_string())
 }

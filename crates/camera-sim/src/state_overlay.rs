@@ -12,35 +12,43 @@ const STATE_OVERLAY_SCHEMA: &str = "ptpsim-state-overlay/v1";
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateOverlay {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
-    #[serde(default, alias = "sessionOpen")]
+    #[serde(
+        default,
+        alias = "sessionOpen",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub session_open: Option<bool>,
-    #[serde(default, alias = "cameraInitiatedTransferActive")]
+    #[serde(
+        default,
+        alias = "cameraInitiatedTransferActive",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub camera_initiated_transfer_active: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub props: BTreeMap<String, serde_json::Value>,
     /// Generic AP-launch refusal state (#357): one-shot latch for ACT_SHORT.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ap_act_short_latch: Option<bool>,
     /// Held action term that keeps AP launch refused until cleared (#357).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ap_held_term: Option<bool>,
     /// Bounded auxiliary descriptor budget for #375 (small test budget).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aux_descriptor_budget: Option<u32>,
     /// Reset auxiliary descriptor exhaustion state (#375).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aux_reset: Option<bool>,
     /// Enter (`true`) or leave (`false`) manifest-declared simulator states by
     /// name. An undeclared name rejects the whole overlay.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub states: BTreeMap<String, bool>,
     /// Select a configured frame set on the service. The engine has no fixture catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]

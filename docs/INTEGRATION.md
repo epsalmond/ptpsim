@@ -439,6 +439,24 @@ overlay changes only the listed properties. It preserves the current phase, sess
 state, active mode, and gate progress. The same overlay shape is available at runtime
 through `PATCH /state`.
 
+`GET /state-overlays` returns a bookmark for the current service run. The
+response contains a `generation` unique to that run, the configured `profile`
+and `connection`, the latest accepted overlay `cursor` (initially zero), and an
+empty `entries` array. Save bookmarks before and after the interval to capture.
+
+`GET /state-overlays?after=N` returns the same fields with all retained entries
+after N in application order. Each entry contains its `cursor` and a validated
+`overlay` suitable for `PATCH /state`. The service retains the latest 64 applied
+runtime patches across all control clients. A patch that fails validation
+returns HTTP 400 and leaves the cursor unchanged. If an auxiliary listener
+fails to synchronize after application, the patch returns HTTP 500 and its
+overlay is already in the history. An expired or future cursor returns HTTP 400.
+Check that both bookmarks and the export have the same generation, then take
+entries through the ending bookmark. Replay them on a fresh service with the
+same profile, connection, starting state and fixture sets.
+Startup overlays, other control verbs, and wire traffic have separate semantics
+and do not advance this cursor. The export contains no HTTP request metadata.
+
 The overlay's `states` field enters or leaves a manifest-declared simulator state
 (`MANIFEST_SCHEMA.md` §11.32), such as the GFX100 II's empty memory card slot 1. A
 state changes only the simulator's responses to the operations the manifest lists for

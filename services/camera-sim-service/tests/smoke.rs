@@ -4454,6 +4454,79 @@ fn runtime_callback_subscribe_posts_initial_and_later_state() {
 }
 
 #[test]
+fn replay_accepted_state_overlays_in_application_order() {
+    let card = tmp_card();
+    let replay_card = tmp_card();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (_, source, stop_source, source_task) = start_fault_server(&runtime, card.path());
+    let (_, target, stop_target, target_task) = start_fault_server(&runtime, replay_card.path());
+    let read = |addr, path| {
+        let response = http_get(addr, path);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        serde_json::from_str::<serde_json::Value>(http_body(&response)).unwrap()
+    };
+    let bookmark = read(source, "/state-overlays");
+    assert_eq!(bookmark["cursor"], 0);
+    assert_ne!(
+        bookmark["generation"],
+        read(target, "/state-overlays")["generation"]
+    );
+    for (body, status) in [
+        (
+            r#"{"props":{"0x5007":11},"sessionOpen":true,"cameraInitiatedTransferActive":true,"phase":"liveView"}"#,
+            "200",
+        ),
+        (r#"{"props":{"0xffff":35}}"#, "400"),
+        (r#"{"props":{"0x5007":22}}"#, "200"),
+    ] {
+        let response = http_patch(source, "/state", body);
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+    }
+    let export = read(source, "/state-overlays?after=0");
+    assert_eq!(export["generation"], bookmark["generation"]);
+    assert_eq!(export["profile"], "test/fault");
+    assert_eq!(export["connection"], "app");
+    assert_eq!(export["cursor"], 2);
+    let entries = export["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    let first = &entries[0]["overlay"];
+    assert_eq!(first["session_open"], true);
+    assert_eq!(first["camera_initiated_transfer_active"], true);
+    assert_eq!(first["phase"], "liveView");
+    for (index, expected) in [11, 22].into_iter().enumerate() {
+        let entry = &entries[index];
+        assert_eq!(entry["cursor"], index + 1);
+        assert_eq!(entry["overlay"]["props"]["0x5007"], expected);
+        let response = http_patch(target, "/state", &entry["overlay"].to_string());
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(read(target, "/state")["props"]["0x5007"], expected);
+    }
+    let state = read(source, "/state");
+    assert_eq!(state["session_open"], true);
+    assert_eq!(state["camera_initiated_transfer_active"], true);
+    assert_eq!(state["phase"], "liveView");
+    assert_eq!(read(target, "/state"), state);
+    assert_eq!(
+        read(source, "/state-overlays?after=1")["entries"],
+        serde_json::json!([entries[1]])
+    );
+    assert_eq!(
+        read(source, "/state-overlays?after=2")["entries"],
+        serde_json::json!([])
+    );
+    assert!(http_get(source, "/state-overlays?after=3").starts_with("HTTP/1.1 400"));
+    stop_source.send(()).unwrap();
+    stop_target.send(()).unwrap();
+    runtime.block_on(async {
+        source_task.await.unwrap();
+        target_task.await.unwrap();
+    });
+}
+
+#[test]
 fn control_patch_state_updates_shared_snapshot() {
     let _tmp_card = tmp_card();
     let root = _tmp_card.path().to_path_buf();

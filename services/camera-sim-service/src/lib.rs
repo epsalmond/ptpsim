@@ -381,6 +381,7 @@ pub mod control;
 #[doc(hidden)]
 pub mod inbound;
 mod metrics;
+mod overlay_history;
 mod state_callback;
 mod state_json;
 mod trace;
@@ -1643,6 +1644,7 @@ impl Server {
                 lifecycles: lifecycles.clone(),
                 state_notify: state_dirty.clone(),
                 callbacks: state_callbacks.clone(),
+                overlays: Arc::new(Mutex::new(overlay_history::OverlayHistory::default())),
                 trace: trace.clone(),
                 observations: observations.clone(),
                 metrics: metrics.clone(),
@@ -4986,6 +4988,100 @@ properties:
             guard.mark_peer_closed();
         }
         assert_eq!(terminal_trace_outcome(&trace), "transportAbort");
+    }
+
+    #[tokio::test]
+    async fn applied_overlay_is_bookmarked_while_aux_listener_is_blocked() {
+        let root = tempfile::tempdir().unwrap();
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let server = Server::bind(Config {
+            instance_id: "overlay-test".into(),
+            profile: "test".into(),
+            connection: "app".into(),
+            manifest_yaml: r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: Overlay, firmware: "1" }
+connections:
+  app:
+    kind: ptpip-app
+    initShape: app82
+    commandFraming: compressed
+    eventFraming: usb
+    bindings:
+      command: 15740
+      event: { port: 15741, availableAfter: { operation: "0x1002" } }
+operations:
+  "0x1002": { name: OpenSession, connections: [app] }
+properties: {}
+"#
+            .into(),
+            media_root: root.path().into(),
+            command_bind: Some(addr),
+            event_bind: Some(addr),
+            liveview_bind: None,
+            knock_bind: None,
+            pcss_init_fails: 0,
+            pcss_shutter_enqueue_count: 0,
+            control_bind: addr,
+            liveview_dir: None,
+            state_callback: None,
+        })
+        .await
+        .unwrap();
+        let control = server.control_addr();
+        let event = server.event.as_ref().unwrap().declared().unwrap();
+        let transition = event.transition.lock().await;
+        // Reserve the port through the next rebind to force a listener error.
+        let socket = std::mem::replace(
+            &mut *event.state.lock().unwrap(),
+            DeclaredAuxListenerState::Rebinding,
+        );
+        let DeclaredAuxListenerState::Bound(socket) = socket else {
+            panic!("event listener should start bound");
+        };
+        let _occupied = socket.listen(1).unwrap();
+        let (shutdown, receiver) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server.run(receiver));
+
+        let mut patch = TcpStream::connect(control).await.unwrap();
+        let body = r#"{"phase":"liveView"}"#;
+        patch
+            .write_all(
+                format!(
+                    "PATCH /state HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while control_json(control, "/state").await["phase"] != "liveView" {}
+        })
+        .await
+        .expect("engine state should be visible during the listener transition");
+        let bookmark = tokio::time::timeout(
+            Duration::from_secs(5),
+            control_json(control, "/state-overlays"),
+        )
+        .await
+        .expect("the bookmark should be available during the listener transition");
+        drop(transition);
+        let mut response = String::new();
+        patch.read_to_string(&mut response).await.unwrap();
+        let export = control_json(control, "/state-overlays?after=0").await;
+        assert_eq!(bookmark["cursor"], 1, "{response} {export}");
+        assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+        assert!(response.contains("state overlay applied"), "{response}");
+        assert_eq!(
+            export["entries"],
+            serde_json::json!([{
+                "cursor": 1, "overlay": {"phase": "liveView"}
+            }])
+        );
+        shutdown.send(()).unwrap();
+        task.await.unwrap();
     }
 
     #[test]
