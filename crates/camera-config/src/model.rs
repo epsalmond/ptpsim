@@ -451,6 +451,10 @@ pub struct PropertyDisposition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<Predicate>,
     pub disposition: PropertyDispositionKind,
+    /// Non-OK PTP response code returned by direct reads when `disposition` is
+    /// `DirectReadRefused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_code: Option<HexCode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,6 +471,14 @@ pub enum PropertyDispositionKind {
     /// way as valueless so ring-position gating can be modeled via predicate.
     #[serde(rename = "silentRefusal")]
     SilentRefusal,
+    /// GetDevicePropDesc returns DevicePropNotSupported in this scope. Direct
+    /// reads, writes, DeviceInfo, and record streams remain unaffected.
+    #[serde(rename = "descriptorUnsupported")]
+    DescriptorUnsupported,
+    /// Direct GetDevicePropValue returns the declared non-OK `responseCode` in
+    /// this scope. Writes, DeviceInfo, and record streams remain unaffected.
+    #[serde(rename = "directReadRefused")]
+    DirectReadRefused,
 }
 
 /// An operation-level disposition controlling silent-refusal behavior (#465).
@@ -2580,6 +2592,9 @@ pub struct Capture {
     pub bind: String,
     #[serde(rename = "as")]
     pub source: CaptureSource,
+    /// Target record-stream member property code for `recordMember` captures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<HexCode>,
     /// Bind this literal only when a `getProp` receives an explicitly selected
     /// non-OK response. An OK response always binds the decoded property value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2599,6 +2614,8 @@ pub enum CaptureSource {
     ObjectInfoCompressedSize,
     #[serde(rename = "propValue")]
     PropValue,
+    #[serde(rename = "recordMember")]
+    RecordMember,
     #[serde(rename = "u32Le")]
     U32Le,
     #[serde(rename = "u64Le")]

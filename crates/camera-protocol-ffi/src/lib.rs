@@ -1773,6 +1773,7 @@ pub struct CaptureResponseFallbackInfo {
 pub enum CaptureSourceInfo {
     ObjectInfoCompressedSize,
     PropValue,
+    RecordMember { member: u16 },
     U32Le,
     U64Le,
     PtpU32Array,
@@ -1898,6 +1899,8 @@ pub fn await_until_satisfied(until: FfiPredicate, observed: Vec<PropObservation>
 pub enum PropertyDispositionKind {
     Valueless,
     SilentRefusal,
+    DescriptorUnsupported,
+    DirectReadRefused,
 }
 
 impl From<cc::PropertyDispositionKind> for PropertyDispositionKind {
@@ -1905,6 +1908,8 @@ impl From<cc::PropertyDispositionKind> for PropertyDispositionKind {
         match kind {
             cc::PropertyDispositionKind::Valueless => Self::Valueless,
             cc::PropertyDispositionKind::SilentRefusal => Self::SilentRefusal,
+            cc::PropertyDispositionKind::DescriptorUnsupported => Self::DescriptorUnsupported,
+            cc::PropertyDispositionKind::DirectReadRefused => Self::DirectReadRefused,
         }
     }
 }
@@ -1916,14 +1921,29 @@ pub struct PropertyDispositionInfo {
     pub modes: Vec<String>,
     pub when: Option<FfiPredicate>,
     pub disposition: PropertyDispositionKind,
+    pub response_code: Option<u16>,
 }
 
 impl PropertyDispositionInfo {
-    /// `None` when a present `when` predicate fails to convert. Dropping the
-    /// whole disposition is the only safe answer: `when: None` on the wire means
-    /// *unconditional*, so surfacing a failed predicate as `None` would widen a
-    /// narrow scope into an always-on one.
+    /// `None` when a present `when` predicate or `response_code` fails to
+    /// convert. Dropping the whole disposition is the only safe answer:
+    /// `when: None` on the wire means *unconditional*, so surfacing a failed
+    /// predicate as `None` would widen a narrow scope into an always-on one.
     fn try_map(value: &cc::PropertyDisposition) -> Option<Self> {
+        let response_code = match (value.disposition, value.response_code.as_deref()) {
+            (cc::PropertyDispositionKind::DirectReadRefused, Some(raw)) => {
+                let code = parse_hex_code(raw)?;
+                if !ptp_core::codes::resp::is_response_code(code)
+                    || code == ptp_core::codes::resp::OK
+                {
+                    return None;
+                }
+                Some(code)
+            }
+            (cc::PropertyDispositionKind::DirectReadRefused, None) => return None,
+            (_, None) => None,
+            (_, Some(_)) => return None,
+        };
         Some(Self {
             evidence: value.evidence.clone(),
             connections: value.connections.clone(),
@@ -1933,6 +1953,7 @@ impl PropertyDispositionInfo {
                 None => None,
             },
             disposition: value.disposition.into(),
+            response_code,
         })
     }
 }
@@ -4808,6 +4829,13 @@ fn map_capture(c: &cc::model::Capture) -> CaptureInfo {
                 CaptureSourceInfo::ObjectInfoCompressedSize
             }
             cc::model::CaptureSource::PropValue => CaptureSourceInfo::PropValue,
+            cc::model::CaptureSource::RecordMember => CaptureSourceInfo::RecordMember {
+                member: c
+                    .member
+                    .as_deref()
+                    .and_then(cc::parse_hex_code)
+                    .expect("recordMember capture member is validated at load"),
+            },
             cc::model::CaptureSource::U32Le => CaptureSourceInfo::U32Le,
             cc::model::CaptureSource::U64Le => CaptureSourceInfo::U64Le,
             cc::model::CaptureSource::PtpU32Array => CaptureSourceInfo::PtpU32Array,
@@ -5493,11 +5521,13 @@ mod tests {
                 cc::model::Capture {
                     bind: "objectReportedSize".into(),
                     source: cc::model::CaptureSource::ObjectInfoCompressedSize,
+                    member: None,
                     fallback: None,
                 },
                 cc::model::Capture {
                     bind: "objectTransferSize".into(),
                     source: cc::model::CaptureSource::ObjectInfoCompressedSize,
+                    member: None,
                     fallback: None,
                 },
             ],
@@ -5512,6 +5542,7 @@ mod tests {
                     captures: vec![cc::model::Capture {
                         bind: "objectTransferSize".into(),
                         source: cc::model::CaptureSource::U64Le,
+                        member: None,
                         fallback: None,
                     }],
                     ..Default::default()
@@ -5525,6 +5556,7 @@ mod tests {
             captures: vec![cc::model::Capture {
                 bind: "chunkSize".into(),
                 source: cc::model::CaptureSource::PropValue,
+                member: None,
                 fallback: None,
             }],
             ..Default::default()
@@ -5549,6 +5581,7 @@ mod tests {
                         captures: vec![cc::model::Capture {
                             bind: "objectHandles".into(),
                             source: cc::model::CaptureSource::PtpU32Array,
+                            member: None,
                             fallback: None,
                         }],
                         ..Default::default()

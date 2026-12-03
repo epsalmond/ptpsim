@@ -276,6 +276,22 @@ impl Ctx<'_> {
             self.set_prop(code, value, step.tolerant).map_err(err)
         } else if let Some(p) = &step.get_prop {
             let code = parse_hex_code(p).ok_or_else(|| err(format!("bad prop code {p:?}")))?;
+            let is_record_stream = self
+                .engine
+                .manifest()
+                .property(code)
+                .and_then(|property| property.payload.as_ref())
+                .is_some();
+            if is_record_stream
+                && step
+                    .captures
+                    .iter()
+                    .any(|capture| capture.source != CaptureSource::RecordMember)
+            {
+                return Err(err(
+                    "record-stream getProp captures only support recordMember".into(),
+                ));
+            }
             if step
                 .captures
                 .iter()
@@ -292,7 +308,7 @@ impl Ctx<'_> {
                     .captures
                     .iter()
                     .any(|capture| capture.fallback.is_some());
-                let Some(v) = self
+                let Some(polled) = self
                     .poll_prop(code, step.tolerant || has_fallback)
                     .map_err(err)?
                 else {
@@ -310,15 +326,28 @@ impl Ctx<'_> {
                         response_code.unwrap_or_default()
                     )));
                 };
-                self.observed.set(code, v);
-                self.capture_prop_value(&step.captures, v).map_err(err)?;
+                self.record_polled_prop(code, &polled);
+                match polled {
+                    PolledProp::Scalar(v) => {
+                        self.capture_prop_value(&step.captures, v).map_err(err)?;
+                    }
+                    PolledProp::RecordStream(records) => {
+                        self.capture_record_members(code, &step.captures, &records)
+                            .map_err(err)?;
+                    }
+                }
             }
             Ok(())
         } else if let Some(p) = &step.read_echo {
             // Read, then write the same value back (the live-view 0xdf2a echo).
             let code = parse_hex_code(p).ok_or_else(|| err(format!("bad prop code {p:?}")))?;
-            let Some(v) = self.poll_prop(code, step.tolerant).map_err(err)? else {
+            let Some(polled) = self.poll_prop(code, step.tolerant).map_err(err)? else {
                 return Ok(());
+            };
+            let PolledProp::Scalar(v) = polled else {
+                return Err(err(format!(
+                    "readEcho {code:#06x} is not supported on a record-stream property"
+                )));
             };
             self.observed.set(code, v);
             self.capture_prop_value(&step.captures, v).map_err(err)?;
@@ -613,11 +642,11 @@ impl Ctx<'_> {
                 let code =
                     parse_hex_code(prop).ok_or_else(|| err(format!("bad source prop {prop:?}")))?;
                 for iter in 1..=MAX_AWAIT_ITERS {
-                    let v = self
+                    let polled = self
                         .poll_prop(code, false)
                         .map_err(err)?
                         .expect("strict poll returns Err, never a skip");
-                    self.observed.set(code, v);
+                    self.record_polled_prop(code, &polled);
                     if aw.until.eval(&self.observed) {
                         self.await_iterations.push(iter);
                         return Ok(());
@@ -657,11 +686,11 @@ impl Ctx<'_> {
                     let pc = parse_hex_code(tp)
                         .ok_or_else(|| err(format!("bad thenPoll prop {tp:?}")))?;
                     for iter in 1..=MAX_AWAIT_ITERS {
-                        let v = self
+                        let polled = self
                             .poll_prop(pc, false)
                             .map_err(err)?
                             .expect("strict poll returns Err, never a skip");
-                        self.observed.set(pc, v);
+                        self.record_polled_prop(pc, &polled);
                         if aw.until.eval(&self.observed) {
                             self.await_iterations.push(iter);
                             return Ok(());
@@ -755,10 +784,10 @@ impl Ctx<'_> {
         check_ok(&reply, op::SET_DEVICE_PROP_VALUE, tolerant)
     }
 
-    /// GetDevicePropValue → decode at the property's datatype width → i64.
+    /// GetDevicePropValue → decode a record stream or a scalar property value.
     /// A non-OK response with `tolerant` returns `Ok(None)` (skipped advisory
     /// read); transport and decode failures stay fatal (#407).
-    fn poll_prop(&mut self, code: u16, tolerant: bool) -> Result<Option<i64>, String> {
+    fn poll_prop(&mut self, code: u16, tolerant: bool) -> Result<Option<PolledProp>, String> {
         let dt = self.datatype(code);
         let tid = self.next_tid();
         let req = OperationRequest {
@@ -803,7 +832,7 @@ impl Ctx<'_> {
                             .map_err(|error| format!("decode prop {code:#06x}: {error:?}"))
                             .and_then(|decoded| {
                                 if decoded.diagnostics.is_empty() {
-                                    return Ok(());
+                                    return Ok(decoded.records);
                                 }
                                 let diagnostics = decoded
                                     .diagnostics
@@ -821,10 +850,10 @@ impl Ctx<'_> {
                                 Err(format!("decode prop {code:#06x}: {diagnostics}"))
                             })
                     });
-                    if let Err(message) = decoded {
+                    if decoded.is_err() {
                         self.last_failure_class = Some(RetryFailureClass::Decode);
-                        return Err(message);
                     }
+                    return decoded.map(|records| Some(PolledProp::RecordStream(records)));
                 }
                 let mut r = Reader::new(&data);
                 let decoded = PropValue::decode(&mut r, dt)
@@ -836,7 +865,7 @@ impl Ctx<'_> {
                 if decoded.is_err() {
                     self.last_failure_class = Some(RetryFailureClass::Decode);
                 }
-                decoded.map(Some)
+                decoded.map(|value| Some(PolledProp::Scalar(value)))
             }
             // A coded non-OK response is the advisory skip; `Close` and
             // `NoResponse` have no response code and stay fatal even when
@@ -846,6 +875,19 @@ impl Ctx<'_> {
                 "GetDevicePropValue({code:#06x}) -> {}",
                 describe_reply(&other)
             )),
+        }
+    }
+
+    fn record_polled_prop(&mut self, code: u16, polled: &PolledProp) {
+        match polled {
+            PolledProp::Scalar(value) => self.observed.set(code, *value),
+            PolledProp::RecordStream(records) => {
+                for (member, value) in records {
+                    if let Some(numeric) = prop_value_to_i64(value) {
+                        self.observed.set(*member, numeric);
+                    }
+                }
+            }
         }
     }
 
@@ -888,6 +930,9 @@ impl Ctx<'_> {
                     self.decode_object_info_size(reply)?
                 }
                 CaptureSource::PropValue => return Err("propValue capture requires getProp".into()),
+                CaptureSource::RecordMember => {
+                    return Err("recordMember capture requires getProp".into())
+                }
                 CaptureSource::PtpU32Array => {
                     let collection = decode_collection_capture(reply)?;
                     self.collections.insert(capture.bind.clone(), collection);
@@ -939,6 +984,45 @@ impl Ctx<'_> {
                 return Err("getProp captures only support propValue".into());
             }
             self.bindings.insert(capture.bind.clone(), value as u64);
+        }
+        Ok(())
+    }
+
+    fn capture_record_members(
+        &mut self,
+        prop: u16,
+        captures: &[Capture],
+        records: &[(u16, PropValue)],
+    ) -> Result<(), String> {
+        let mut bound = Vec::with_capacity(captures.len());
+        for capture in captures {
+            if capture.source != CaptureSource::RecordMember {
+                return Err("record-stream getProp captures only support recordMember".into());
+            }
+            let member = capture
+                .member
+                .as_deref()
+                .and_then(parse_hex_code)
+                .ok_or_else(|| {
+                    "recordMember capture requires a valid hex member code".to_string()
+                })?;
+            let (_, value) = records
+                .iter()
+                .find(|(code, _)| *code == member)
+                .ok_or_else(|| {
+                    self.last_failure_class = Some(RetryFailureClass::Decode);
+                    format!("decode prop {prop:#06x}: record stream omitted member {member:#06x}")
+                })?;
+            let numeric = prop_value_to_u64(value).ok_or_else(|| {
+                self.last_failure_class = Some(RetryFailureClass::Decode);
+                format!(
+                    "decode prop {prop:#06x}: record stream member {member:#06x} is non-numeric or negative"
+                )
+            })?;
+            bound.push((capture.bind.clone(), numeric));
+        }
+        for (bind, value) in bound {
+            self.bindings.insert(bind, value);
         }
         Ok(())
     }
@@ -1235,6 +1319,11 @@ fn consume_stream(source: &ByteSource) -> Result<(), String> {
     Ok(())
 }
 
+enum PolledProp {
+    Scalar(i64),
+    RecordStream(Vec<(u16, PropValue)>),
+}
+
 fn prop_value_to_i64(v: &PropValue) -> Option<i64> {
     Some(match v {
         PropValue::I8(x) => *x as i64,
@@ -1247,6 +1336,20 @@ fn prop_value_to_i64(v: &PropValue) -> Option<i64> {
         PropValue::U64(x) => *x as i64,
         PropValue::Str(_) => return None,
     })
+}
+
+fn prop_value_to_u64(v: &PropValue) -> Option<u64> {
+    match *v {
+        PropValue::I8(x) => u64::try_from(x).ok(),
+        PropValue::U8(x) => Some(x as u64),
+        PropValue::I16(x) => u64::try_from(x).ok(),
+        PropValue::U16(x) => Some(x as u64),
+        PropValue::I32(x) => u64::try_from(x).ok(),
+        PropValue::U32(x) => Some(x as u64),
+        PropValue::I64(x) => u64::try_from(x).ok(),
+        PropValue::U64(x) => Some(x),
+        PropValue::Str(_) => None,
+    }
 }
 
 fn parse_signed_decimal(value: &str) -> Option<i64> {
@@ -1406,6 +1509,7 @@ media:
                 captures: vec![Capture {
                     bind: "items".into(),
                     source: CaptureSource::PtpU32Array,
+                    member: None,
                     fallback: None,
                 }],
                 ..Default::default()
@@ -1528,6 +1632,7 @@ properties: {}
                     captures: vec![Capture {
                         bind: "objectHandles".into(),
                         source: CaptureSource::PtpU32Array,
+                        member: None,
                         fallback: None,
                     }],
                     ..Default::default()
@@ -1620,6 +1725,7 @@ properties: {}
                 captures: vec![Capture {
                     bind: "tooWide".into(),
                     source: CaptureSource::U64Le,
+                    member: None,
                     fallback: None,
                 }],
                 tolerant: true,
@@ -1656,6 +1762,7 @@ properties: {}
             captures: vec![Capture {
                 bind: "tooWide".into(),
                 source: CaptureSource::U64Le,
+                member: None,
                 fallback: None,
             }],
             ..Default::default()
@@ -1686,11 +1793,13 @@ properties: {}
                     Capture {
                         bind: "firstCapture".into(),
                         source: CaptureSource::U32Le,
+                        member: None,
                         fallback: None,
                     },
                     Capture {
                         bind: "secondCapture".into(),
                         source: CaptureSource::U64Le,
+                        member: None,
                         fallback: None,
                     },
                 ],
@@ -1737,6 +1846,7 @@ properties: {}
                 captures: vec![Capture {
                     bind: "missingObjectHead".into(),
                     source: CaptureSource::U32Le,
+                    member: None,
                     fallback: None,
                 }],
                 tolerant: true,
@@ -1814,6 +1924,7 @@ properties: {}
         let capture = Capture {
             bind: "chunkSize".into(),
             source: CaptureSource::PropValue,
+            member: None,
             fallback: Some(fallback),
         };
 
@@ -1953,6 +2064,7 @@ properties: {}
                 captures: vec![Capture {
                     bind: "streamHead".into(),
                     source: CaptureSource::U64Le,
+                    member: None,
                     fallback: None,
                 }],
                 ..Default::default()
@@ -2224,5 +2336,114 @@ properties:
         let out = walk_ptpip(&mut e, &steps, &BTreeMap::new()).expect("event arrival satisfies");
         assert_eq!(out.await_iterations, vec![1]);
         assert_eq!(out.observed.get(0xd400), Some(7));
+    }
+
+    #[test]
+    fn record_member_capture_rejects_omitted_member_even_after_prior_poll() {
+        let mut engine = engine(
+            r#"
+schema: camera-config/v1
+camera: { manufacturer: TEST, model: Record Stream, firmware: "1" }
+properties:
+  "0xdf00": { name: cameraFunctionMode, type: u16, access: readWrite, initialValue: 6 }
+  "0xd220": { name: receiverAvailability, type: u32, access: readOnly, initialValue: 68 }
+  "0xd212":
+    name: liveStatus
+    type: u8a
+    access: readOnly
+    payload:
+      form: recordStream
+      countWidth: 2
+      record: { codeWidth: 2, valueWidth: 4 }
+      members:
+        - { code: "0xdf00", encoding: { kind: fixed, width: 4 } }
+        - "0xd220"
+"#,
+        );
+        engine
+            .install_fault(FaultSpec {
+                selector: FaultSelector {
+                    operation: op::GET_DEVICE_PROP_VALUE,
+                    params: Some(vec![0xd212]),
+                    skip: 1,
+                    count: Some(1),
+                },
+                mutation: FaultMutation::ReplaceData {
+                    bytes: vec![
+                        0x01, 0x00, // count = 1
+                        0x20, 0xd2, 0x44, 0x00, 0x00, 0x00, // only 0xd220
+                    ],
+                },
+            })
+            .unwrap();
+
+        let error = walk_ptpip(
+            &mut engine,
+            &[
+                Step {
+                    get_prop: Some("0xd212".into()),
+                    ..Default::default()
+                },
+                Step {
+                    get_prop: Some("0xd212".into()),
+                    captures: vec![Capture {
+                        bind: "cameraFunctionMode".into(),
+                        source: CaptureSource::RecordMember,
+                        member: Some("0xdf00".into()),
+                        fallback: None,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            &BTreeMap::new(),
+        )
+        .expect_err("second poll omits 0xdf00 and must fail instead of reusing observed state");
+
+        assert!(
+            error.message.contains("decode prop 0xd212")
+                && error.message.contains("omitted member 0xdf00"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn await_until_poll_on_record_stream_updates_observed_members() {
+        let mut engine = engine(
+            r#"
+schema: camera-config/v1
+camera: { manufacturer: TEST, model: Record Stream, firmware: "1" }
+properties:
+  "0xdf00": { name: cameraFunctionMode, type: u16, access: readWrite, initialValue: 6 }
+  "0xd212":
+    name: liveStatus
+    type: u8a
+    access: readOnly
+    payload:
+      form: recordStream
+      countWidth: 2
+      record: { codeWidth: 2, valueWidth: 4 }
+      members:
+        - { code: "0xdf00", encoding: { kind: fixed, width: 4 } }
+"#,
+        );
+        let out = walk_ptpip(
+            &mut engine,
+            &[Step {
+                await_until: Some(AwaitUntil {
+                    source: AwaitSource::Poll {
+                        prop: "0xd212".into(),
+                    },
+                    until: leaf_eq("0xdf00", 6),
+                    on_each: vec![],
+                    timeout_ms: 5000,
+                    interval_ms: 0,
+                }),
+                ..Default::default()
+            }],
+            &BTreeMap::new(),
+        )
+        .expect("recordStream poll satisfies predicate over member");
+        assert_eq!(out.await_iterations, vec![1]);
+        assert_eq!(out.observed.get(0xdf00), Some(6));
     }
 }

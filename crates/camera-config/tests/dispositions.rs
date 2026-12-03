@@ -173,3 +173,249 @@ fn disposition_evidence_round_trips_through_manifest_yaml() {
     assert_eq!(original_property[1].evidence, ["fixture", "second"]);
     assert_eq!(original_operation[1].evidence, ["fixture", "second"]);
 }
+
+#[test]
+fn descriptor_unsupported_and_direct_read_refused_validate_and_query() {
+    let manifest = CameraManifest::from_yaml(
+        r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: Dispositions, firmware: "1" }
+connections:
+  legacy-app: {}
+  usb: {}
+properties:
+  "0xdf00":
+    name: cameraFunctionMode
+    type: u16
+    dispositions:
+      - disposition: directReadRefused
+        responseCode: "0x2007"
+        connections: [legacy-app]
+      - disposition: descriptorUnsupported
+        connections: [legacy-app]
+"#,
+    )
+    .expect("valid directReadRefused and descriptorUnsupported dispositions load");
+
+    let prop = &manifest.properties["0xdf00"];
+    let empty = PropView::new();
+    assert!(prop.is_descriptor_unsupported("legacy-app", None, &empty));
+    assert!(!prop.is_descriptor_unsupported("usb", None, &empty));
+    assert_eq!(
+        prop.direct_read_refusal_code("legacy-app", None, &empty),
+        Some(0x2007)
+    );
+    assert_eq!(prop.direct_read_refusal_code("usb", None, &empty), None);
+
+    let reloaded = CameraManifest::from_yaml(&manifest.to_yaml().unwrap()).unwrap();
+    assert_eq!(
+        reloaded.properties["0xdf00"].dispositions,
+        prop.dispositions
+    );
+}
+
+#[test]
+fn property_disposition_response_code_contract_is_enforced_at_load() {
+    let cases = [
+        (
+            "disposition: directReadRefused",
+            "directReadRefused requires responseCode",
+        ),
+        (
+            "disposition: directReadRefused\n        responseCode: \"0xzzzz\"",
+            "not a hex response code",
+        ),
+        (
+            "disposition: directReadRefused\n        responseCode: \"0x1015\"",
+            "not a PTP response code",
+        ),
+        (
+            "disposition: directReadRefused\n        responseCode: \"0x2001\"",
+            "must not be 0x2001",
+        ),
+        (
+            "disposition: valueless\n        responseCode: \"0x2007\"",
+            "valid only for directReadRefused",
+        ),
+        (
+            "disposition: silentRefusal\n        responseCode: \"0x2007\"",
+            "valid only for directReadRefused",
+        ),
+        (
+            "disposition: descriptorUnsupported\n        responseCode: \"0x2007\"",
+            "valid only for directReadRefused",
+        ),
+    ];
+
+    for (entry, expected) in cases {
+        let yaml = format!(
+            r#"
+schema: camera-config/v1
+camera: {{ manufacturer: Test, model: Dispositions, firmware: "1" }}
+properties:
+  "0xdf00":
+    name: cameraFunctionMode
+    type: u16
+    dispositions:
+      - {entry}
+"#
+        );
+        let error = CameraManifest::from_yaml(&yaml)
+            .expect_err(&format!("expected contract error for {entry}"))
+            .to_string();
+        assert!(
+            error.contains(expected),
+            "case {entry:?}: expected {expected:?} in {error:?}"
+        );
+    }
+}
+
+#[test]
+fn record_member_capture_contract_accepts_numeric_members_and_rejects_invalid_shapes() {
+    let valid = r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: RecordMember, firmware: "1" }
+properties:
+  "0xdf00": { name: cameraFunctionMode, type: u16 }
+  "0x5010": { name: exposureBias, type: i16 }
+  "0xd22f": { name: cardLabel, type: str }
+  "0xd212":
+    name: liveStatus
+    type: u8a
+    payload:
+      form: recordStream
+      members:
+        - { code: "0xdf00", encoding: { kind: fixed, width: 4 } }
+        - { code: "0x5010", encoding: { kind: signed, width: 4 } }
+        - { code: "0xd22f", encoding: { kind: ptpString }, simulatorValue: "A" }
+connections:
+  legacy-app:
+    modes: [viewer]
+    entries:
+      - to: viewer
+        steps:
+          - getProp: "0xd212"
+            captures:
+              - { bind: mode, as: recordMember, member: "0XDF00" }
+              - { bind: bias, as: recordMember, member: "0x5010" }
+modes:
+  viewer: {}
+"#;
+    CameraManifest::from_yaml(valid).expect("valid numeric recordMember captures load");
+
+    let wrap = |step_yaml: &str| {
+        format!(
+            r#"
+schema: camera-config/v1
+camera: {{ manufacturer: Test, model: RecordMember, firmware: "1" }}
+properties:
+  "0xdf00": {{ name: cameraFunctionMode, type: u16 }}
+  "0xd22f": {{ name: cardLabel, type: str }}
+  "0xd212":
+    name: liveStatus
+    type: u8a
+    payload:
+      form: recordStream
+      members:
+        - {{ code: "0xdf00", encoding: {{ kind: fixed, width: 4 }} }}
+        - {{ code: "0xd22f", encoding: {{ kind: ptpString }}, simulatorValue: "A" }}
+connections:
+  legacy-app:
+    modes: [viewer]
+    entries:
+      - to: viewer
+        steps:
+{step_yaml}
+modes:
+  viewer: {{}}
+"#
+        )
+    };
+
+    let invalid_cases = [
+        (
+            r#"          - sendOp: "0x1015"
+            captures: [{ bind: mode, as: recordMember, member: "0xdf00" }]"#,
+            "recordMember capture requires getProp",
+        ),
+        (
+            r#"          - readEcho: "0xd212"
+            captures: [{ bind: mode, as: recordMember, member: "0xdf00" }]"#,
+            "recordMember capture requires getProp",
+        ),
+        (
+            r#"          - setProp: "0xdf00"
+            value: 1
+            captures: [{ bind: mode, as: recordMember, member: "0xdf00" }]"#,
+            "recordMember capture requires getProp",
+        ),
+        (
+            r#"          - awaitUntil:
+              source: { poll: "0xd212" }
+              until: { prop: "0xdf00", eq: 4 }
+              timeoutMs: 100
+            captures: [{ bind: mode, as: recordMember, member: "0xdf00" }]"#,
+            "awaitUntil support only propValue",
+        ),
+        (
+            r#"          - getProp: "0xd212"
+            captures: [{ bind: "   ", as: recordMember, member: "0xdf00" }]"#,
+            "bind must not be empty",
+        ),
+        (
+            r#"          - getProp: "0xd212"
+            captures: [{ bind: mode, as: recordMember }]"#,
+            "requires member",
+        ),
+        (
+            r#"          - getProp: "0xd212"
+            captures: [{ bind: mode, as: recordMember, member: "0xzzzz" }]"#,
+            "invalid member code",
+        ),
+        (
+            r#"          - getProp: "0xdf00"
+            captures: [{ bind: mode, as: recordMember, member: "0xdf00" }]"#,
+            "declare a recordStream payload",
+        ),
+        (
+            r#"          - getProp: "0xd999"
+            captures: [{ bind: mode, as: recordMember, member: "0xdf00" }]"#,
+            "unknown property",
+        ),
+        (
+            r#"          - getProp: "0xd212"
+            captures: [{ bind: mode, as: recordMember, member: "0xdf01" }]"#,
+            "absent from property",
+        ),
+        (
+            r#"          - getProp: "0xd212"
+            captures: [{ bind: label, as: recordMember, member: "0xd22f" }]"#,
+            "non-numeric ptpString",
+        ),
+        (
+            r#"          - getProp: "0xdf00"
+            captures: [{ bind: mode, as: propValue, member: "0xdf00" }]"#,
+            "member is valid only for recordMember",
+        ),
+        (
+            r#"          - getProp: "0xd212"
+            captures: [{ bind: raw, as: propValue }]"#,
+            "recordStream getProp support only recordMember",
+        ),
+        (
+            r#"          - getProp: "0xd212"
+            captures: [{ bind: raw, as: ptpU32Array }]"#,
+            "recordStream getProp support only recordMember",
+        ),
+    ];
+
+    for (step_yaml, expected) in invalid_cases {
+        let error = CameraManifest::from_yaml(&wrap(step_yaml))
+            .expect_err(&format!("expected failure for:\n{step_yaml}"))
+            .to_string();
+        assert!(
+            error.contains(expected),
+            "step:\n{step_yaml}\nexpected {expected:?} in {error:?}"
+        );
+    }
+}

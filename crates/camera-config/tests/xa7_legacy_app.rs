@@ -2,7 +2,10 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use camera_config::index::{FamilyBleBlock, ResolvedManufacturerIndex, Step};
-use camera_config::{CameraManifest, ModeEntryExecution, SocketRole, WireFraming};
+use camera_config::{
+    CameraManifest, CaptureSource, ModeEntryExecution, PayloadForm, PropertyDispositionKind,
+    SocketRole, WireFraming,
+};
 
 fn body_text() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -87,14 +90,40 @@ fn xa7_legacy_app_manifest_maps_the_feature_modes() {
 #[test]
 fn xa7_viewer_and_remote_paths_keep_the_declared_operations() {
     let manifest = CameraManifest::from_yaml(&body_text()).expect("X-A7 manifest loads");
+    assert!(
+        manifest.validate().is_empty(),
+        "unexpected lints: {:?}",
+        manifest.validate()
+    );
     let connection = &manifest.connections["legacy-app"];
+    for target in ["photo-receiver", "photo-viewer", "gps-assist"] {
+        let entry = connection
+            .entries
+            .iter()
+            .find(|entry| entry.to == target)
+            .unwrap_or_else(|| panic!("missing {target} entry"));
+        let steps = entry.ptp_steps().unwrap();
+        assert_eq!(steps[0].get_prop.as_deref(), Some("0xd212"), "{target}");
+        assert_eq!(steps[0].captures.len(), 1, "{target}");
+        assert_eq!(steps[0].captures[0].bind, "cameraFunctionMode", "{target}");
+        assert_eq!(
+            steps[0].captures[0].source,
+            CaptureSource::RecordMember,
+            "{target}"
+        );
+        assert_eq!(
+            steps[0].captures[0].member.as_deref(),
+            Some("0xdf00"),
+            "{target}"
+        );
+    }
+
     let viewer = connection
         .entries
         .iter()
         .find(|entry| entry.to == "photo-viewer")
         .unwrap();
     let steps = viewer.ptp_steps().unwrap();
-    assert_eq!(steps[0].get_prop.as_deref(), Some("0xdf00"));
     let neutral_four = steps[1].if_step.as_ref().expect("DF00=4 branch");
     assert_eq!(neutral_four.equals, 4);
     assert_eq!(neutral_four.then_steps[0].value, Some(9.into()));
@@ -109,9 +138,42 @@ fn xa7_viewer_and_remote_paths_keep_the_declared_operations() {
     assert_eq!(steps[3].value, Some(5.into()));
 
     for code in [
-        "0x1007", "0x1008", "0x1009", "0x100a", "0x1014", "0x1015", "0x1016", "0x1018", "0x101c",
+        "0x1001", "0x1007", "0x1008", "0x1009", "0x100a", "0x1014", "0x1015", "0x1016", "0x1018",
+        "0x101c",
     ] {
         assert!(manifest.operations.contains_key(code), "missing {code}");
+    }
+
+    let live_status = manifest
+        .properties
+        .get("0xd212")
+        .expect("0xd212 liveStatus property");
+    let payload = live_status.payload.as_ref().expect("0xd212 payload");
+    assert_eq!(payload.form, PayloadForm::RecordStream);
+    let member_codes: Vec<&str> = payload.members.iter().map(|m| m.code().as_str()).collect();
+    assert_eq!(
+        member_codes,
+        ["0xdf00", "0xd220", "0xd222", "0xd52f", "0xd400", "0xd401"]
+    );
+    assert!(
+        !manifest.properties.contains_key("0xd401"),
+        "0xd401 must not be fabricated as a top-level property"
+    );
+
+    let df00 = &manifest.properties["0xdf00"];
+    assert!(df00.dispositions.iter().any(|d| {
+        d.disposition == PropertyDispositionKind::DirectReadRefused
+            && d.response_code.as_deref() == Some("0x2007")
+            && d.connections == ["legacy-app"]
+    }));
+    for code in ["0xdf00", "0xdf01", "0xdf22", "0xdf24"] {
+        assert!(
+            manifest.properties[code].dispositions.iter().any(|d| {
+                d.disposition == PropertyDispositionKind::DescriptorUnsupported
+                    && d.connections == ["legacy-app"]
+            }),
+            "missing descriptorUnsupported on {code}"
+        );
     }
 }
 

@@ -773,6 +773,7 @@ record PropertyDispositionInfo
   field modes: Vec<String>
   field when: Option<FfiPredicate>
   field disposition: PropertyDispositionKind
+  field response_code: Option<u16>
 
 record PropertyInfo
   field code: u16
@@ -1121,6 +1122,7 @@ enum CameraInitiatedTriggerMatch
 enum CaptureSourceInfo
   case ObjectInfoCompressedSize
   case PropValue
+  case RecordMember(member: u16)
   case U32Le
   case U64Le
   case PtpU32Array
@@ -1614,6 +1616,8 @@ enum PropertyAccess
 enum PropertyDispositionKind
   case Valueless
   case SilentRefusal
+  case DescriptorUnsupported
+  case DirectReadRefused
 
 enum PropertyKind
   case Setting

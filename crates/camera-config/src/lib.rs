@@ -535,6 +535,7 @@ impl CameraManifest {
                 match &entry.execution {
                     ModeEntryExecution::Ptp { steps } => {
                         require_valid_ptp_steps(
+                            self,
                             steps,
                             &path,
                             connection.session.map(|session| session.ownership),
@@ -554,6 +555,7 @@ impl CameraManifest {
                     }
                     ModeEntryExecution::ReestablishConnection(reestablish) => {
                         require_valid_ptp_steps(
+                            self,
                             &reestablish.exit_steps,
                             &format!("{path}.reestablishConnection.exitSteps"),
                             connection.session.map(|session| session.ownership),
@@ -619,6 +621,7 @@ impl CameraManifest {
                 require_valid_action_roles(self, action, &path)?;
                 if let Some(initiator) = &action.initiator {
                     require_valid_ptp_steps(
+                        self,
                         &initiator.steps,
                         &path,
                         connection.session.map(|session| session.ownership),
@@ -1044,7 +1047,51 @@ fn require_valid_property(
 ) -> Result<(), ManifestError> {
     require_valid_descriptor(property, code)?;
     require_valid_structured_text(property, code)?;
+    require_valid_property_dispositions(property, code)?;
     require_valid_payload(manifest, property, code)
+}
+
+fn require_valid_property_dispositions(
+    property: &Property,
+    code: &str,
+) -> Result<(), ManifestError> {
+    for (index, disposition) in property.dispositions.iter().enumerate() {
+        let path = format!("properties.{code}.dispositions[{index}]");
+        match disposition.disposition {
+            PropertyDispositionKind::DirectReadRefused => {
+                let Some(raw_code) = disposition.response_code.as_deref() else {
+                    return Err(ManifestError::Contract(format!(
+                        "{path} directReadRefused requires responseCode"
+                    )));
+                };
+                let Some(parsed) = parse_hex_code(raw_code) else {
+                    return Err(ManifestError::Contract(format!(
+                        "{path} responseCode '{raw_code}' is not a hex response code"
+                    )));
+                };
+                if !ptp_core::codes::resp::is_response_code(parsed) {
+                    return Err(ManifestError::Contract(format!(
+                        "{path} responseCode '{raw_code}' is not a PTP response code"
+                    )));
+                }
+                if parsed == ptp_core::codes::resp::OK {
+                    return Err(ManifestError::Contract(format!(
+                        "{path} responseCode must not be 0x2001 (OK)"
+                    )));
+                }
+            }
+            PropertyDispositionKind::Valueless
+            | PropertyDispositionKind::SilentRefusal
+            | PropertyDispositionKind::DescriptorUnsupported => {
+                if disposition.response_code.is_some() {
+                    return Err(ManifestError::Contract(format!(
+                        "{path} responseCode is valid only for directReadRefused"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn require_valid_descriptor(property: &Property, code: &str) -> Result<(), ManifestError> {
@@ -2571,15 +2618,17 @@ fn require_valid_host_activities(
 }
 
 fn require_valid_ptp_steps(
+    manifest: &CameraManifest,
     steps: &[Step],
     path: &str,
     ownership: Option<SessionOwnership>,
 ) -> Result<(), ManifestError> {
     let mut collections = std::collections::BTreeSet::new();
-    require_valid_ptp_steps_with_collections(steps, path, ownership, &mut collections)
+    require_valid_ptp_steps_with_collections(manifest, steps, path, ownership, &mut collections)
 }
 
 fn require_valid_ptp_steps_with_collections(
+    manifest: &CameraManifest,
     steps: &[Step],
     path: &str,
     ownership: Option<SessionOwnership>,
@@ -2618,8 +2667,84 @@ fn require_valid_ptp_steps_with_collections(
                 }
             }
         }
+        let record_stream_payload = step
+            .get_prop
+            .as_deref()
+            .and_then(parse_hex_code)
+            .and_then(|code| manifest.property(code))
+            .and_then(|property| property.payload.as_ref())
+            .filter(|payload| payload.form == PayloadForm::RecordStream);
         let mut array_binds = std::collections::BTreeSet::new();
         for capture in &step.captures {
+            if capture.source != CaptureSource::RecordMember && capture.member.is_some() {
+                return Err(ManifestError::Contract(format!(
+                    "{step_path}.captures member is valid only for recordMember"
+                )));
+            }
+            if record_stream_payload.is_some() && capture.source != CaptureSource::RecordMember {
+                return Err(ManifestError::Contract(format!(
+                    "{step_path}.captures on recordStream getProp support only recordMember"
+                )));
+            }
+            if capture.source == CaptureSource::RecordMember {
+                let Some(get_prop_raw) = step.get_prop.as_deref() else {
+                    return Err(ManifestError::Contract(format!(
+                        "{step_path} recordMember capture requires getProp"
+                    )));
+                };
+                if capture.bind.trim().is_empty() {
+                    return Err(ManifestError::Contract(format!(
+                        "{step_path} recordMember capture bind must not be empty"
+                    )));
+                }
+                let Some(member_raw) = capture.member.as_deref() else {
+                    return Err(ManifestError::Contract(format!(
+                        "{step_path} recordMember capture requires member"
+                    )));
+                };
+                let Some(member_code) = parse_hex_code(member_raw) else {
+                    return Err(ManifestError::Contract(format!(
+                        "{step_path} recordMember capture has invalid member code '{member_raw}'"
+                    )));
+                };
+                let Some(prop_code) = parse_hex_code(get_prop_raw) else {
+                    return Err(ManifestError::Contract(format!(
+                        "{step_path} recordMember capture getProp '{get_prop_raw}' is not a hex property code"
+                    )));
+                };
+                let Some(property) = manifest.property(prop_code) else {
+                    return Err(ManifestError::Contract(format!(
+                        "{step_path} recordMember capture references unknown property '{get_prop_raw}'"
+                    )));
+                };
+                let Some(payload) = property
+                    .payload
+                    .as_ref()
+                    .filter(|payload| payload.form == PayloadForm::RecordStream)
+                else {
+                    return Err(ManifestError::Contract(format!(
+                        "{step_path} recordMember capture requires property '{get_prop_raw}' to declare a recordStream payload"
+                    )));
+                };
+                let (_, _, default_value_width) = payload.record_widths();
+                let Some(member) = payload
+                    .members
+                    .iter()
+                    .find(|candidate| parse_hex_code(candidate.code()) == Some(member_code))
+                else {
+                    return Err(ManifestError::Contract(format!(
+                        "{step_path} recordMember capture member '{member_raw}' is absent from property '{get_prop_raw}' recordStream"
+                    )));
+                };
+                if matches!(
+                    member.encoding(default_value_width),
+                    RecordValueEncoding::PtpString
+                ) {
+                    return Err(ManifestError::Contract(format!(
+                        "{step_path} recordMember capture member '{member_raw}' uses non-numeric ptpString encoding"
+                    )));
+                }
+            }
             if let Some(fallback) = &capture.fallback {
                 if step.get_prop.is_none() || capture.source != CaptureSource::PropValue {
                     return Err(ManifestError::Contract(format!(
@@ -2754,6 +2879,7 @@ fn require_valid_ptp_steps_with_collections(
             let before_retry = collections.clone();
             let mut after_retry = collections.clone();
             require_valid_ptp_steps_with_collections(
+                manifest,
                 &retry.steps,
                 &format!("{step_path}.retry"),
                 ownership,
@@ -2762,6 +2888,7 @@ fn require_valid_ptp_steps_with_collections(
             if let Some(fallback) = &retry.fallback {
                 let mut after_fallback = before_retry.clone();
                 require_valid_ptp_steps_with_collections(
+                    manifest,
                     fallback,
                     &format!("{step_path}.retry.fallback"),
                     ownership,
@@ -2779,6 +2906,7 @@ fn require_valid_ptp_steps_with_collections(
         if let Some(await_until) = &step.await_until {
             let mut nested = collections.clone();
             require_valid_ptp_steps_with_collections(
+                manifest,
                 &await_until.on_each,
                 &format!("{step_path}.awaitUntil"),
                 ownership,
@@ -2801,6 +2929,7 @@ fn require_valid_ptp_steps_with_collections(
             };
             let mut nested = collections.clone();
             require_valid_ptp_steps_with_collections(
+                manifest,
                 body,
                 &format!("{step_path}.loop"),
                 ownership,
@@ -2811,6 +2940,7 @@ fn require_valid_ptp_steps_with_collections(
             let before = collections.clone();
             let mut then_collections = before.clone();
             require_valid_ptp_steps_with_collections(
+                manifest,
                 &condition.then_steps,
                 &format!("{step_path}.if.then"),
                 ownership,
@@ -2818,6 +2948,7 @@ fn require_valid_ptp_steps_with_collections(
             )?;
             let mut else_collections = before;
             require_valid_ptp_steps_with_collections(
+                manifest,
                 &condition.else_steps,
                 &format!("{step_path}.if.else"),
                 ownership,

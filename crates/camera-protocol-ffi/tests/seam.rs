@@ -4079,3 +4079,55 @@ fn malformed_failure_condition_is_a_load_error_at_the_ffi_boundary() {
         "{error}"
     );
 }
+
+#[test]
+fn xa7_record_member_captures_and_dispositions_cross_the_ffi_boundary() {
+    let store = ConfigStore::from_bundle(data("fuji/xa7/xa7.yaml"), Some(data("fuji/fuji.yaml")))
+        .expect("X-A7 bundle loads");
+
+    for mode in ["photo-receiver", "photo-viewer", "gps-assist"] {
+        let entry = store
+            .mode_entry("legacy-app".into(), None, mode.into())
+            .unwrap_or_else(|| panic!("missing X-A7 entry for {mode}"));
+        let steps = ptp_steps(&entry);
+        let EntryStep::GetProp {
+            prop, ref captures, ..
+        } = steps[0]
+        else {
+            panic!("expected GetProp step 0 for {mode}");
+        };
+        assert_eq!(prop, 0xd212, "{mode}");
+        assert_eq!(captures.len(), 1, "{mode}");
+        assert_eq!(captures[0].bind, "cameraFunctionMode", "{mode}");
+        assert!(
+            matches!(
+                captures[0].source,
+                CaptureSourceInfo::RecordMember { member: 0xdf00 }
+            ),
+            "unexpected capture source for {mode}: {:?}",
+            captures[0].source
+        );
+    }
+
+    let props = store.properties();
+    let df00 = props.iter().find(|p| p.code == 0xdf00).expect("0xdf00");
+    assert!(df00.dispositions.iter().any(|d| {
+        d.disposition == PropertyDispositionKind::DirectReadRefused
+            && d.response_code == Some(0x2007)
+            && d.connections == ["legacy-app"]
+    }));
+    for code in [0xdf00, 0xdf01, 0xdf22, 0xdf24] {
+        let prop = props
+            .iter()
+            .find(|p| p.code == code)
+            .unwrap_or_else(|| panic!("missing 0x{code:04x}"));
+        assert!(
+            prop.dispositions.iter().any(|d| {
+                d.disposition == PropertyDispositionKind::DescriptorUnsupported
+                    && d.response_code.is_none()
+                    && d.connections == ["legacy-app"]
+            }),
+            "missing DescriptorUnsupported on 0x{code:04x}"
+        );
+    }
+}

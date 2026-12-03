@@ -1368,6 +1368,11 @@ impl PtpCtx {
                     Ok(Some(reply.meta))
                 }
                 EntryStep::ReadEcho { prop, captures, .. } => {
+                    if captures.iter().any(|capture| {
+                        matches!(capture.source, CaptureSourceInfo::RecordMember { .. })
+                    }) {
+                        return Err(self.other(here, "recordMember requires getProp".into()));
+                    }
                     let read = self
                         .issue(
                             here,
@@ -2192,6 +2197,49 @@ impl PtpCtx {
         captures: &[CaptureInfo],
         payload: &[u8],
     ) -> Result<(), StepError> {
+        if let Some(info) = self.store.property_payload(prop) {
+            if captures
+                .iter()
+                .any(|capture| !matches!(capture.source, CaptureSourceInfo::RecordMember { .. }))
+            {
+                return Err(self.other(
+                    here,
+                    "record-stream property captures must use recordMember".into(),
+                ));
+            }
+            let status = self.observe_record_stream(here, prop, info, payload)?;
+            let mut bound = Vec::with_capacity(captures.len());
+            for capture in captures {
+                let CaptureSourceInfo::RecordMember { member } = capture.source else {
+                    unreachable!("non-recordMember captures were rejected above");
+                };
+                let record = status
+                    .records
+                    .iter()
+                    .find(|record| record.code == member)
+                    .ok_or_else(|| {
+                        self.decode_failure(
+                            here,
+                            format!(
+                                "property {prop:#06x} record stream omitted member {member:#06x}"
+                            ),
+                        )
+                    })?;
+                let value = ptp_value_u64(&record.value).ok_or_else(|| {
+                    self.decode_failure(
+                        here,
+                        format!(
+                            "property {prop:#06x} record stream member {member:#06x} is non-numeric or negative"
+                        ),
+                    )
+                })?;
+                bound.push((capture.bind.clone(), value));
+            }
+            for (bind, value) in bound {
+                self.bindings.insert(bind, ActionValue::U64 { value });
+            }
+            return Ok(());
+        }
         if captures
             .iter()
             .any(|capture| matches!(capture.source, CaptureSourceInfo::PtpU32Array))
@@ -2207,15 +2255,6 @@ impl PtpCtx {
                     .insert(capture.bind.clone(), values.clone());
             }
             return Ok(());
-        }
-        if self.store.property_payload(prop).is_some() {
-            if !captures.is_empty() {
-                return Err(self.other(
-                    here,
-                    "record-stream property cannot bind a scalar capture".into(),
-                ));
-            }
-            return self.observe_property(here, prop, payload);
         }
         let is_string = self
             .store
@@ -2272,31 +2311,42 @@ impl PtpCtx {
         true
     }
 
+    fn observe_record_stream(
+        &mut self,
+        here: &str,
+        prop: u16,
+        info: crate::PayloadInfo,
+        payload: &[u8],
+    ) -> Result<crate::RecordStreamResult, StepError> {
+        let status = crate::parse_record_stream(payload.to_vec(), info)
+            .map_err(|error| self.decode_failure(here, error.to_string()))?;
+        for observation in &status.records {
+            if let Some(value) = ptp_value_i64(observation.value.clone()) {
+                self.observed.set(observation.code, value);
+            }
+        }
+        if !status.diagnostics.is_empty() {
+            let diagnostics = status
+                .diagnostics
+                .iter()
+                .map(|diagnostic| match diagnostic {
+                    crate::RecordStreamDiagnostic::SkippedUndeclaredMember { code, value } => {
+                        format!("skipped undeclared member {code:#06x} value {value:#010x}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.deferred_tolerance = Some(self.other(
+                here,
+                format!("property {prop:#06x} record stream: {diagnostics}"),
+            ));
+        }
+        Ok(status)
+    }
+
     fn observe_property(&mut self, here: &str, prop: u16, payload: &[u8]) -> Result<(), StepError> {
         if let Some(info) = self.store.property_payload(prop) {
-            let status = crate::parse_record_stream(payload.to_vec(), info)
-                .map_err(|error| self.decode_failure(here, error.to_string()))?;
-            for observation in status.records {
-                if let Some(value) = ptp_value_i64(observation.value) {
-                    self.observed.set(observation.code, value);
-                }
-            }
-            if !status.diagnostics.is_empty() {
-                let diagnostics = status
-                    .diagnostics
-                    .into_iter()
-                    .map(|diagnostic| match diagnostic {
-                        crate::RecordStreamDiagnostic::SkippedUndeclaredMember { code, value } => {
-                            format!("skipped undeclared member {code:#06x} value {value:#010x}")
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                self.deferred_tolerance = Some(self.other(
-                    here,
-                    format!("property {prop:#06x} record stream: {diagnostics}"),
-                ));
-            }
+            self.observe_record_stream(here, prop, info, payload)?;
             Ok(())
         } else {
             let value = self.decode_property(here, prop, payload)?;
@@ -2346,6 +2396,9 @@ impl PtpCtx {
                 }
                 CaptureSourceInfo::PropValue => {
                     return Err(self.other(here, "propValue requires getProp".into()))
+                }
+                CaptureSourceInfo::RecordMember { .. } => {
+                    return Err(self.other(here, "recordMember requires getProp".into()))
                 }
                 CaptureSourceInfo::PtpU32Array => {
                     let collection = decode_u32_array(payload)
@@ -2500,6 +2553,20 @@ fn ptp_value_i64(value: crate::PtpValue) -> Option<i64> {
         crate::PtpValue::U64 { value } => i64::try_from(value).ok()?,
         crate::PtpValue::Str { .. } => return None,
     })
+}
+
+fn ptp_value_u64(value: &crate::PtpValue) -> Option<u64> {
+    match *value {
+        crate::PtpValue::I8 { value } => u64::try_from(value).ok(),
+        crate::PtpValue::U8 { value } => Some(u64::from(value)),
+        crate::PtpValue::I16 { value } => u64::try_from(value).ok(),
+        crate::PtpValue::U16 { value } => Some(u64::from(value)),
+        crate::PtpValue::I32 { value } => u64::try_from(value).ok(),
+        crate::PtpValue::U32 { value } => Some(u64::from(value)),
+        crate::PtpValue::I64 { value } => u64::try_from(value).ok(),
+        crate::PtpValue::U64 { value } => Some(value),
+        crate::PtpValue::Str { .. } => None,
+    }
 }
 
 fn numeric_runtime_params(values: Vec<PtpRuntimeValue>) -> Vec<PtpScopeValue> {

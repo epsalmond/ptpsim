@@ -2014,6 +2014,28 @@ An `awaitUntil` step may carry the enclosing `captures` field described in
 that satisfied a `poll` or an event source's `thenPoll`; it never causes an
 additional `GetDevicePropValue`.
 
+A `getProp` step targeting a `recordStream` property may capture one or more
+numeric members from that reply:
+
+```yaml
+- getProp: "0xd212"
+  captures:
+    - bind: cameraFunctionMode
+      as: recordMember
+      member: "0xdf00"
+```
+
+`recordMember` is valid only on a `getProp` step whose target property declares
+a `recordStream` payload. `bind` must be non-empty, `member` must be a valid
+16-bit hex code declared in that payload's `members`, and the member's encoding
+must be numeric (`fixed` or `signed`, never `ptpString`). `member` is forbidden
+on all other capture sources, and non-`recordMember` captures are forbidden on
+`recordStream` `getProp` steps. At runtime, executors decode the record stream
+from that single reply, update observed member values, and look up `member`
+directly in that reply's decoded records (never from previously observed state).
+An absent, non-numeric, or negative member value is a decode failure. The FFI
+mirrors this source as `CaptureSourceInfo::RecordMember { member: u16 }`.
+
 A `getProp` `propValue` capture may declare a response-selected literal
 fallback:
 
@@ -2383,11 +2405,29 @@ suppresses its declared `effects`, `emits`, and handler side effects
 (property-step), for standard and vendor operations alike. The decision is taken
 once per request, before any effect runs, so an operation whose effect writes the
 property its own `when` predicate reads is either wholly applied or wholly
-suppressed, never half. Both are exposed through `PropertyInfo.dispositions` and
-`OperationInfo.dispositions` respectively; the kinds are closed sets and an
-unknown value is a load error. A disposition whose `when` predicate fails to
-cross the FFI is dropped whole rather than surfaced with `when: null`, which
-would read as unconditional.
+suppressed, never half.
+
+`descriptorUnsupported` on a property means `GetDevicePropDesc` (`0x1014`)
+returns `DevicePropNotSupported` (`0x200a`) in that scope. Direct
+`GetDevicePropValue`, `SetDevicePropValue`, `GetDeviceInfo`, and record-stream
+membership remain unaffected.
+
+`directReadRefused` on a property requires a `responseCode` field carrying a
+valid non-OK PTP response code (standard `0x2000..=0x2FFF` or vendor
+`0xA000..=0xAFFF`, excluding `0x2001`). In that scope, direct
+`GetDevicePropValue` (`0x1015`) returns that response code, while
+`SetDevicePropValue`, `GetDeviceInfo`, and record-stream membership remain
+unaffected. `responseCode` is forbidden on all other property disposition kinds.
+Unsatisfied `requiresGate`, active queue-scoped computed values, and `valueless`
+dispositions take precedence over `directReadRefused` and
+`descriptorUnsupported`.
+
+Property and operation dispositions are exposed through
+`PropertyInfo.dispositions` (with `response_code: Option<u16>`) and
+`OperationInfo.dispositions` respectively. The kinds are closed sets and an
+unknown value is a load error. A disposition whose `when` predicate or
+`responseCode` fails to cross the FFI is dropped whole rather than surfaced with
+`when: null`, which would read as unconditional.
 
 ### 11.30 Media reported-size sentinel (#356)
 
