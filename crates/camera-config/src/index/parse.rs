@@ -1216,12 +1216,17 @@ fn validate_step_with_context(
                     message: "bleAwaitUntil rejectionReason requires failWhen".to_string(),
                 });
             }
-            if reason.split('_').any(|part| {
+            let starts_with_letter = reason
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_lowercase);
+            let invalid_segment = reason.split('_').any(|part| {
                 part.is_empty()
                     || !part
                         .bytes()
                         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-            }) {
+            });
+            if !starts_with_letter || invalid_segment {
                 return Err(ConfigError::Validation {
                     path,
                     message: "must be a lowercase snake-case identifier".to_string(),

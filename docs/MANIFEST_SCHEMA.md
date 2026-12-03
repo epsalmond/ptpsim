@@ -637,10 +637,12 @@ that read response from a racing notification, so compound evidence must come
 from a separate characteristic.
 
 An optional `rejectionReason` names the confirmed rejection with a
-lowercase snake-case identifier. It requires `failWhen`. A terminal
-`ConditionRejected` exposes that literal under `rejectionReason` in its
-failure context. The reason is absent if `until` wins, if the await times out,
-or if an operation fails. It adds no captures to the exported context.
+lowercase snake-case identifier starting with a letter. Use ASCII lowercase
+letters, digits, and single underscores between segments. It requires
+`failWhen`. A terminal `ConditionRejected` exposes that literal under
+`rejectionReason` in its failure context. The reason is absent if `until`
+wins, if the await times out, or if an operation fails. It adds no captures to
+the exported context.
 `retry.failureContext` reserves the `rejectionReason` key for this declaration.
 
 A notify source cannot combine `seedRead: true` with `failWhen`. Callback APIs

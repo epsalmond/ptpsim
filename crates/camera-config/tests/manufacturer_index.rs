@@ -2062,6 +2062,39 @@ fn rejection_reason_requires_a_terminal_condition() {
 }
 
 #[test]
+fn rejection_reason_is_a_lowercase_identifier() {
+    for (reason, valid) in [
+        ("reserve2_active", true),
+        ("3_state", false),
+        ("404", false),
+        ("Reserved", false),
+        ("a__b", false),
+        ("_a", false),
+    ] {
+        let yaml = await_fixture(&format!(
+            r#"                source: {{ read: statusChar }}
+                capture: {{ at: 0, length: 1, encoding: u8, name: status }}
+                until: {{ status: {{ eq: 1 }} }}
+                failWhen: {{ status: {{ eq: 3 }} }}
+                rejectionReason: "{reason}"
+                timeoutMs: 5000"#,
+        ));
+        let index = ResolvedManufacturerIndex::from_yaml(&yaml);
+        if valid {
+            index.unwrap();
+        } else {
+            let error = index.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("must be a lowercase snake-case identifier"),
+                "got: {error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn rejection_reason_cannot_be_exported_from_runtime_scope() {
     let yaml = data("fuji/index.yaml").replacen(
         "failureContext: [apState, stateErrorDetails]",
