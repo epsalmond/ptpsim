@@ -2922,12 +2922,13 @@ models:
 #[test]
 fn establishment_carries_wifi_handoff_policy_through_ffi() {
     let s = store();
-    let expected = WifiHandoffPolicy {
+    let mut expected = WifiHandoffPolicy {
         max_attempts: 2,
         retry_delay_ms: 2000,
         join: WifiJoinPolicy {
             settle_ms: 4000,
             association_timeout_ms: 20000,
+            expiry: None,
         },
         session_open: SessionOpenPolicy {
             settle_ms: 3000,
@@ -2961,6 +2962,11 @@ fn establishment_carries_wifi_handoff_policy_through_ffi() {
             policy.session_open.retry_delay_ms, 2000,
             "{model}:{connection}"
         );
+        expected.join.expiry = (model == "xa7").then(|| WifiJoinExpiryPolicy {
+            gatt: "A68E3F66-0FCC-4395-8D4C-AA980B5877FA".into(),
+            value: "0000".into(),
+            interval_ms: 1000,
+        });
         assert_eq!(policy, expected, "{model}:{connection}");
     }
 }
@@ -3012,6 +3018,7 @@ models:
             join: WifiJoinPolicy {
                 settle_ms: 13,
                 association_timeout_ms: 17,
+                expiry: None,
             },
             session_open: SessionOpenPolicy {
                 settle_ms: 19,
