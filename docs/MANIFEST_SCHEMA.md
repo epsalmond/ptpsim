@@ -2430,9 +2430,10 @@ establishment plan (§11.29) cannot carry the block; that is a load error.
 `EstablishmentBlock` itself rejects unknown keys, so a misspelled
 `wifiHandoff` fails at load instead of being ignored.
 
-`join.expiry` is optional. A plan with this block must prove the camera's
-access point is up before its walk completes. The block declares a GATT
-characteristic to read on the same BLE link during the Wi-Fi join window.
+`join.expiry` is optional. Author the plan's steps so the walk completes only
+after the camera reports that its access point is up. Load-time validation
+checks only the observation fields. The block declares a GATT characteristic
+to read on the same BLE link during the Wi-Fi join window.
 The first read occurs when the consumer starts observing. Subsequent reads
 wait `intervalMs` after each read, and the exact `value` payload signals that
 the camera has stopped waiting for a Wi-Fi client.
