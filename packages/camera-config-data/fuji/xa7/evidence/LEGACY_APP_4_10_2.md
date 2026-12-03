@@ -331,8 +331,9 @@ step in the app.
   receipt, and firmware update.
 
 Live runs on an X-A7 (`DeviceInfo` version `1.32`) over `legacy-app`
-(`192.168.0.1:55740`) after BLE launch `03 00` and Wi-Fi join established the
-following PTP/IP behavior (#645):
+(`192.168.0.1:55740`) after BLE launches `03 00` (`photo-viewer`) and `04 00`
+(`remote-shooting`) and Wi-Fi join established the following PTP/IP behavior
+(#645, #646):
 
 - `legacyApp82` initialization (82 bytes) succeeded with the expected 68-byte
   acknowledgement (responder GUID `0870b0610a8b4593b2e79357dd36e050`, model
@@ -343,11 +344,32 @@ following PTP/IP behavior (#645):
 - `GetDevicePropValue(0xd212)` (`0x1015 0xd212`) returned `0x2001` with a
   38-byte record stream: a `u16-le` count (`6`) followed by
   `(propId: u16-le, value: u32-le)` entries for `0xdf00`, `0xd220`, `0xd222`,
-  `0xd52f`, `0xd400`, and `0xd401`.
+  `0xd52f`, `0xd400`, and `0xd401`. The stream is differential: a repeat
+  `0x1015 0xd212` read with no state change returns `0` records (`00 00`).
 - Direct `GetDevicePropValue(0xdf00)` (`0x1015 0xdf00`) returned `0x2007`
   (`InvalidCodeFormat`), both immediately after `OpenSession` and after
   `0x1001` plus `0x1015 0xd212`.
 - `GetDevicePropDesc` (`0x1014`) returned `0x200a` (`DevicePropNotSupported`)
   for `0xdf00`, `0xdf01`, `0xdf22`, and `0xdf24`.
-- Direct `GetDevicePropValue` (`0x1015`) succeeded for `0xdf01` (2 bytes,
-  `u16`), `0xdf22` (4 bytes, `u32`), and `0xdf24` (4 bytes, `u32`).
+- Direct `GetDevicePropValue` (`0x1015`) returned `5` (`u32`) for `0xdf22` and
+  `0x00020009` (`u32`) for `0xdf24`. `0xdf01` is write-only on hardware:
+  `0x1015 0xdf01` returns 2 uninitialized bytes.
+- On the first Wi-Fi connection from an unconfirmed peer when `0xdf00 == 6`,
+  `SetDevicePropValue(0xdf01)` for active modes (`5`, `9`) defers `0x2001` on
+  TCP `55740` and transitions the camera display from `"Waiting to connect"` to
+  the on-camera `"Transmit?"` (`OK` / `Cancel`) confirmation prompt. Pressing
+  `MENU/OK` returns `0x2001` and persists the Wi-Fi peer (`MAC` and
+  `terminalName`). Legacy app 4.10.2 uses a 30 s timeout on `0xdf01`.
+- Confirmed peer reconnects auto-confirm without prompting. Both
+  `photo-viewer` (`0xdf01 = 9` in 22 ms, `0xdf22 = 5`, `0x1007`, `0x1003`) and
+  `remote-shooting` (`0xdf01 = 5` in 320 ms, `0xdf24` read `0x00020009` and
+  write `0x0002000c`, `0x101c`, TCP `55741` event and `55742` liveView
+  channels, `0x1003`) succeeded end-to-end on hardware.
+- Non-deferred writes (`0xdf22 = 5`, `0xdf00 = 6`, `0xdf01 = 7`) return
+  `0x2001` in 2 to 3 ms even before peer confirmation. Writing `0xdf01 = 6`
+  when `0xdf00 == 6` defers the reply without advancing past
+  `"Waiting to connect"`.
+- `0xdf24` accepts `u32 >= 0x00020009` when `0xdf00 == 5`, and legacy app
+  4.10.2 writes `0x0002000c` verbatim.
+- After a completed Wi-Fi session closes cleanly, the camera returns to
+  shooting mode and stops BLE advertising until re-woken.

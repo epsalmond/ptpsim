@@ -198,15 +198,16 @@ pub async fn run_streaming_action(
             detail: format!("connection '{connection}' does not declare that action"),
         }
     })?;
-    let (operation, params) = streaming_request(action, runtime_params)?;
+    let (operation, params, io_timeout_ms) = streaming_request(action, runtime_params)?;
 
-    run_streaming_operation(
+    run_streaming_operation_with_timeout(
         framing,
         operation,
         params,
         transport,
         sink,
         expected_payload_bytes,
+        io_timeout_ms,
     )
     .await
 }
@@ -223,6 +224,27 @@ pub async fn run_streaming_operation(
     sink: Arc<dyn PtpStreamingSink>,
     expected_payload_bytes: Option<u64>,
 ) -> Result<PtpStreamingOutcome, PtpStreamingError> {
+    run_streaming_operation_with_timeout(
+        framing,
+        operation,
+        params,
+        transport,
+        sink,
+        expected_payload_bytes,
+        IO_TIMEOUT_MS,
+    )
+    .await
+}
+
+async fn run_streaming_operation_with_timeout(
+    framing: PtpFraming,
+    operation: u16,
+    params: Vec<u32>,
+    transport: Arc<dyn PtpStreamingTransport>,
+    sink: Arc<dyn PtpStreamingSink>,
+    expected_payload_bytes: Option<u64>,
+    io_timeout_ms: u32,
+) -> Result<PtpStreamingOutcome, PtpStreamingError> {
     if !matches!(framing, PtpFraming::Compressed | PtpFraming::Usb) {
         return Err(PtpStreamingError::UnsupportedPlan {
             detail: "whole-object streaming requires compressed or USB framing".into(),
@@ -232,6 +254,7 @@ pub async fn run_streaming_operation(
     let transaction_id = with_deadline(
         Arc::clone(&transport),
         transport.reserve_transaction_id(),
+        io_timeout_ms,
         "transaction reservation",
     )
     .await?;
@@ -250,11 +273,12 @@ pub async fn run_streaming_operation(
     with_deadline(
         Arc::clone(&transport),
         transport.send_command_frame(frame),
+        io_timeout_ms,
         "command write",
     )
     .await?;
 
-    let header = read_exact(&transport, HEADER_BYTES, "data header").await?;
+    let header = read_exact(&transport, HEADER_BYTES, io_timeout_ms, "data header").await?;
     let declared_length = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
     let packet_type = u16::from_le_bytes(header[4..6].try_into().unwrap());
     let echoed_operation = u16::from_le_bytes(header[6..8].try_into().unwrap());
@@ -275,6 +299,7 @@ pub async fn run_streaming_operation(
             &read_exact(
                 &transport,
                 declared_length - HEADER_BYTES,
+                io_timeout_ms,
                 "early response body",
             )
             .await?,
@@ -318,7 +343,7 @@ pub async fn run_streaming_operation(
     let mut remaining = total_bytes;
     while remaining > 0 {
         let requested = remaining.min(MAX_STREAM_CHUNK as u64) as usize;
-        let chunk = read_exact(&transport, requested, "data body").await?;
+        let chunk = read_exact(&transport, requested, io_timeout_ms, "data body").await?;
         sink.write(chunk)
             .await
             .map_err(|error| PtpStreamingError::Sink {
@@ -327,7 +352,7 @@ pub async fn run_streaming_operation(
         remaining -= requested as u64;
     }
 
-    let response_length_bytes = read_exact(&transport, 4, "response header").await?;
+    let response_length_bytes = read_exact(&transport, 4, io_timeout_ms, "response header").await?;
     let response_length =
         u32::from_le_bytes(response_length_bytes[0..4].try_into().unwrap()) as usize;
     if !valid_response_length(response_length) {
@@ -336,8 +361,15 @@ pub async fn run_streaming_operation(
         });
     }
     let mut response_frame = response_length_bytes;
-    response_frame
-        .extend_from_slice(&read_exact(&transport, response_length - 4, "response body").await?);
+    response_frame.extend_from_slice(
+        &read_exact(
+            &transport,
+            response_length - 4,
+            io_timeout_ms,
+            "response body",
+        )
+        .await?,
+    );
     let response = decode_response(framing, &response_frame, transaction_id)?;
     guard.disarm();
     if response.code != resp::OK {
@@ -392,7 +424,7 @@ fn valid_response_length(length: usize) -> bool {
 fn streaming_request(
     action: &camera_config::Action,
     runtime_params: Vec<PtpRuntimeValue>,
-) -> Result<(u16, Vec<u32>), PtpStreamingError> {
+) -> Result<(u16, Vec<u32>, u32), PtpStreamingError> {
     let initiator = action
         .initiator()
         .ok_or_else(|| PtpStreamingError::UnsupportedPlan {
@@ -438,12 +470,13 @@ fn streaming_request(
             })?,
         );
     }
-    Ok((operation, params))
+    Ok((operation, params, step.timeout_ms.unwrap_or(IO_TIMEOUT_MS)))
 }
 
 async fn read_exact(
     transport: &Arc<dyn PtpStreamingTransport>,
     length: usize,
+    io_timeout_ms: u32,
     stage: &str,
 ) -> Result<Vec<u8>, PtpStreamingError> {
     let mut bytes = Vec::with_capacity(length);
@@ -452,6 +485,7 @@ async fn read_exact(
         let chunk = with_deadline(
             Arc::clone(transport),
             transport.receive_command_bytes(remaining as u32),
+            io_timeout_ms,
             stage,
         )
         .await?;
@@ -476,12 +510,13 @@ async fn read_exact(
 async fn with_deadline<T, F>(
     transport: Arc<dyn PtpStreamingTransport>,
     future: F,
+    io_timeout_ms: u32,
     stage: &str,
 ) -> Result<T, PtpStreamingError>
 where
     F: Future<Output = Result<T, PtpTransportError>> + Send,
 {
-    match select(Box::pin(future), Box::pin(transport.sleep(IO_TIMEOUT_MS))).await {
+    match select(Box::pin(future), Box::pin(transport.sleep(io_timeout_ms))).await {
         Either::Left((result, pending_clock)) => {
             drop(pending_clock);
             result.map_err(|error| PtpStreamingError::Transport {
@@ -524,7 +559,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let (_, params) = streaming_request(
+        let (_, params, timeout_ms) = streaming_request(
             &action,
             vec![PtpRuntimeValue {
                 key: "handle".into(),
@@ -533,5 +568,6 @@ mod tests {
         )
         .expect("overshift follows the executor's zero-fill semantics");
         assert_eq!(params, vec![0]);
+        assert_eq!(timeout_ms, IO_TIMEOUT_MS);
     }
 }

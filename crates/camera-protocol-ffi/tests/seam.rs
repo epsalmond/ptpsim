@@ -791,22 +791,26 @@ fn assert_no_gate_metadata_surfaces(steps: &[EntryStep]) {
                 prop: _,
                 value: _,
                 tolerant: _,
+                timeout_ms: _,
             }
             | EntryStep::SetPropRuntime {
                 prop: _,
                 slot: _,
                 if_missing: _,
                 tolerant: _,
+                timeout_ms: _,
             }
             | EntryStep::GetProp {
                 prop: _,
                 captures: _,
                 tolerant: _,
+                timeout_ms: _,
             }
             | EntryStep::ReadEcho {
                 prop: _,
                 captures: _,
                 tolerant: _,
+                timeout_ms: _,
             }
             | EntryStep::SendOp {
                 op: _,
@@ -814,6 +818,7 @@ fn assert_no_gate_metadata_surfaces(steps: &[EntryStep]) {
                 captures: _,
                 repeat: _,
                 tolerant: _,
+                timeout_ms: _,
             }
             | EntryStep::OpenChannel {
                 role: _,
@@ -1028,6 +1033,7 @@ fn mode_entry_returns_the_ground_truth_wire_steps() {
             prop: 0xdf00,
             value: 6,
             tolerant: true,
+            timeout_ms: None,
         }
     ));
     assert!(matches!(
@@ -1927,6 +1933,7 @@ fn get_to_take_entry_switches_in_session_then_starts_live_view() {
             prop: 0xdf00,
             value: 6,
             tolerant: true,
+            timeout_ms: None,
         }
     ));
     assert!(matches!(
@@ -1993,6 +2000,7 @@ fn d246_stills_video_edges_surface_through_ffi() {
             prop: 0xd246,
             value: 1,
             tolerant: false,
+            timeout_ms: None,
         }
     ));
 
@@ -2011,6 +2019,7 @@ fn d246_stills_video_edges_surface_through_ffi() {
             prop: 0xd246,
             value: 0,
             tolerant: false,
+            timeout_ms: None,
         }
     ));
 }
@@ -2093,6 +2102,7 @@ fn pcss_live_view_verbs_are_exact_and_preserve_connection_specific_shapes() {
                 prop: 0xd1bc,
                 value: 2,
                 tolerant: false,
+                timeout_ms: None,
             },
             EntryStep::SendOp {
                 op: 0x101c,
@@ -2100,6 +2110,7 @@ fn pcss_live_view_verbs_are_exact_and_preserve_connection_specific_shapes() {
                 captures,
                 repeat: 1,
                 tolerant: false,
+                timeout_ms: None,
             }
         ] if terminate_response_codes.as_slice() == [0x2019]
             && terminate_failure_classes.is_empty()
@@ -2112,6 +2123,7 @@ fn pcss_live_view_verbs_are_exact_and_preserve_connection_specific_shapes() {
                     captures: terminate_captures,
                     repeat: 1,
                     tolerant: false,
+                    timeout_ms: None,
                 }] if matches!(
                     terminate_params.as_slice(),
                     [EntryParam::Literal { value: 1 }]
@@ -2152,6 +2164,7 @@ fn pcss_live_view_verbs_are_exact_and_preserve_connection_specific_shapes() {
                     captures,
                     repeat: 1,
                     tolerant: false,
+                    timeout_ms: None,
                 }] if params.is_empty() && captures.is_empty()
             )
     ));
@@ -2169,6 +2182,7 @@ fn pcss_live_view_verbs_are_exact_and_preserve_connection_specific_shapes() {
             captures,
             repeat: 1,
             tolerant: false,
+            timeout_ms: None,
         }] if matches!(
             params.as_slice(),
             [EntryParam::Literal { value: 1 }]
@@ -2187,6 +2201,7 @@ fn pcss_live_view_verbs_are_exact_and_preserve_connection_specific_shapes() {
             captures,
             repeat: 1,
             tolerant: false,
+            timeout_ms: None,
         }] if matches!(
             params.as_slice(),
             [
@@ -4130,4 +4145,99 @@ fn xa7_record_member_captures_and_dispositions_cross_the_ffi_boundary() {
             "missing DescriptorUnsupported on 0x{code:04x}"
         );
     }
+}
+
+#[test]
+fn step_timeout_ms_crosses_ffi_on_wire_op_variants_and_xa7_manifest() {
+    let yaml = r#"schema: camera-config/v1
+camera: { manufacturer: Test, model: TimeoutSeam }
+properties:
+  "0xdf01": { name: functionMode, type: u16, access: readWrite, initialValue: 0 }
+operations:
+  "0x1001": { name: GetDeviceInfo, owner: standard-ptp }
+modes:
+  active: { capabilities: [] }
+connections:
+  app:
+    kind: ptpip
+    commandFraming: standard
+    modes: [active]
+    entries:
+      - to: active
+        steps:
+          - { setProp: "0xdf01", value: 9, timeoutMs: 30000 }
+          - { getProp: "0xdf01", timeoutMs: 15000 }
+          - { sendOp: "0x1001", timeoutMs: 45000 }
+          - { setProp: "0xdf01", value: 7 }
+"#;
+    let store = ConfigStore::from_bundle(yaml.into(), None).expect("manifest loads");
+    let entry = store
+        .mode_entry("app".into(), None, "active".into())
+        .expect("active mode entry");
+    let steps = ptp_steps(&entry);
+    assert_eq!(steps.len(), 4);
+    assert!(matches!(
+        &steps[0],
+        EntryStep::SetProp {
+            prop: 0xdf01,
+            value: 9,
+            tolerant: false,
+            timeout_ms: Some(30_000),
+        }
+    ));
+    assert!(matches!(
+        &steps[1],
+        EntryStep::GetProp {
+            prop: 0xdf01,
+            tolerant: false,
+            timeout_ms: Some(15_000),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &steps[2],
+        EntryStep::SendOp {
+            op: 0x1001,
+            repeat: 1,
+            tolerant: false,
+            timeout_ms: Some(45_000),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &steps[3],
+        EntryStep::SetProp {
+            prop: 0xdf01,
+            value: 7,
+            tolerant: false,
+            timeout_ms: None,
+        }
+    ));
+
+    let xa7 = ConfigStore::from_bundle(data("fuji/xa7/xa7.yaml"), Some(data("fuji/fuji.yaml")))
+        .expect("X-A7 bundle loads");
+    let remote_shooting = xa7
+        .mode_entry("legacy-app".into(), None, "remote-shooting".into())
+        .expect("remote-shooting entry");
+    assert!(matches!(
+        &ptp_steps(&remote_shooting)[0],
+        EntryStep::SetProp {
+            prop: 0xdf01,
+            value: 5,
+            timeout_ms: Some(30_000),
+            ..
+        }
+    ));
+    let cleanup = xa7
+        .mode_entry("legacy-app".into(), None, "mode-mismatch-cleanup".into())
+        .expect("mode-mismatch-cleanup entry");
+    assert!(matches!(
+        &ptp_steps(&cleanup)[0],
+        EntryStep::SetProp {
+            prop: 0xdf01,
+            value: 7,
+            timeout_ms: None,
+            ..
+        }
+    ));
 }

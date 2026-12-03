@@ -99,11 +99,13 @@ struct Transport {
     bytes: Mutex<VecDeque<u8>>,
     sent: Mutex<Vec<Vec<u8>>>,
     requested: Mutex<Vec<u32>>,
+    sleep_requests: Mutex<Vec<u32>>,
     touches: AtomicUsize,
     invalidated: AtomicBool,
     fragment_limit: usize,
     hang_reads: bool,
     fire_deadline: bool,
+    yield_before_read: bool,
 }
 
 impl Transport {
@@ -150,11 +152,13 @@ impl Transport {
             bytes: Mutex::new(bytes.into()),
             sent: Mutex::new(Vec::new()),
             requested: Mutex::new(Vec::new()),
+            sleep_requests: Mutex::new(Vec::new()),
             touches: AtomicUsize::new(0),
             invalidated: AtomicBool::new(false),
             fragment_limit: 37_019,
             hang_reads: false,
             fire_deadline: false,
+            yield_before_read: false,
         })
     }
 
@@ -163,11 +167,13 @@ impl Transport {
             bytes: Mutex::new(VecDeque::new()),
             sent: Mutex::new(Vec::new()),
             requested: Mutex::new(Vec::new()),
+            sleep_requests: Mutex::new(Vec::new()),
             touches: AtomicUsize::new(0),
             invalidated: AtomicBool::new(false),
             fragment_limit: 1,
             hang_reads: true,
             fire_deadline: true,
+            yield_before_read: false,
         })
     }
 
@@ -184,11 +190,13 @@ impl Transport {
             bytes: Mutex::new(bytes.into()),
             sent: Mutex::new(Vec::new()),
             requested: Mutex::new(Vec::new()),
+            sleep_requests: Mutex::new(Vec::new()),
             touches: AtomicUsize::new(0),
             invalidated: AtomicBool::new(false),
             fragment_limit: 37_019,
             hang_reads: false,
             fire_deadline: false,
+            yield_before_read: false,
         })
     }
 
@@ -203,11 +211,13 @@ impl Transport {
             bytes: Mutex::new(bytes.into()),
             sent: Mutex::new(Vec::new()),
             requested: Mutex::new(Vec::new()),
+            sleep_requests: Mutex::new(Vec::new()),
             touches: AtomicUsize::new(0),
             invalidated: AtomicBool::new(false),
             fragment_limit: 37_019,
             hang_reads: false,
             fire_deadline: false,
+            yield_before_read: false,
         })
     }
 
@@ -216,11 +226,30 @@ impl Transport {
             bytes: Mutex::new(VecDeque::new()),
             sent: Mutex::new(Vec::new()),
             requested: Mutex::new(Vec::new()),
+            sleep_requests: Mutex::new(Vec::new()),
             touches: AtomicUsize::new(0),
             invalidated: AtomicBool::new(false),
             fragment_limit: 1,
             hang_reads: true,
             fire_deadline: false,
+            yield_before_read: false,
+        })
+    }
+
+    fn yielding_once(payload: Vec<u8>) -> Arc<Self> {
+        let base = Self::new(payload, 0x2001);
+        let bytes = std::mem::take(&mut *base.bytes.lock().unwrap());
+        Arc::new(Self {
+            bytes: Mutex::new(bytes),
+            sent: Mutex::new(Vec::new()),
+            requested: Mutex::new(Vec::new()),
+            sleep_requests: Mutex::new(Vec::new()),
+            touches: AtomicUsize::new(0),
+            invalidated: AtomicBool::new(false),
+            fragment_limit: 37_019,
+            hang_reads: false,
+            fire_deadline: false,
+            yield_before_read: true,
         })
     }
 }
@@ -244,6 +273,19 @@ impl PtpStreamingTransport for Transport {
         if self.hang_reads {
             futures::future::pending().await
         } else {
+            if self.yield_before_read {
+                let mut yielded = false;
+                std::future::poll_fn(|cx| {
+                    if yielded {
+                        std::task::Poll::Ready(())
+                    } else {
+                        yielded = true;
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+            }
             let mut source = self.bytes.lock().unwrap();
             let count = (max_bytes as usize)
                 .min(self.fragment_limit)
@@ -252,8 +294,9 @@ impl PtpStreamingTransport for Transport {
         }
     }
 
-    async fn sleep(&self, _ms: u32) -> Result<(), PtpTransportError> {
+    async fn sleep(&self, ms: u32) -> Result<(), PtpTransportError> {
         self.touches.fetch_add(1, Ordering::SeqCst);
+        self.sleep_requests.lock().unwrap().push(ms);
         if self.fire_deadline && !self.sent.lock().unwrap().is_empty() {
             Ok(())
         } else {
@@ -616,4 +659,70 @@ fn cancelling_mid_frame_invalidates_the_session() {
     assert!(!transport.invalidated.load(Ordering::SeqCst));
     drop(future);
     assert!(transport.invalidated.load(Ordering::SeqCst));
+}
+
+#[test]
+fn streaming_action_applies_step_timeout_ms_override() {
+    let original = common::data("fuji/gfx100ii/gfx100ii.yaml");
+    let body = original.replacen(
+        r#"      getObject:
+        mode: ""
+        initiator:
+          params: [handle]
+          steps:
+            - { sendOp: "0x1009", params: [{ runtime: handle }] }"#,
+        r#"      getObject:
+        mode: ""
+        initiator:
+          params: [handle]
+          steps:
+            - { sendOp: "0x1009", params: [{ runtime: handle }], timeoutMs: 30000 }"#,
+        1,
+    );
+    assert_ne!(body, original, "streaming getObject step must be replaced");
+    let custom_store = ConfigStore::from_manufacturer_index_with_defaults(
+        common::data("fuji/index.yaml"),
+        common::data("fuji/fuji.yaml"),
+        common::real_fuji_bodies_with("gfx100ii", body),
+    )
+    .expect("timeout-overridden streaming manifest loads");
+
+    let transport = Transport::yielding_once(b"payload".to_vec());
+    let outcome = block_on(run_streaming_action(
+        custom_store.clone(),
+        "wireless-tether".into(),
+        ActionVerb::GetObject,
+        transport.clone(),
+        Arc::new(Sink::default()),
+        runtime_handle(),
+        Some(7),
+    ))
+    .expect("streaming action with timeoutMs succeeds");
+    assert_eq!(outcome.total_bytes, 7);
+    let sleeps = transport.sleep_requests.lock().unwrap().clone();
+    assert!(!sleeps.is_empty());
+    assert!(
+        sleeps.iter().all(|&ms| ms == 30_000),
+        "expected every streaming I/O deadline to use 30,000 ms, got {sleeps:?}"
+    );
+
+    let hanging = Transport::hanging();
+    let error = block_on(run_streaming_action(
+        custom_store,
+        "wireless-tether".into(),
+        ActionVerb::GetObject,
+        hanging.clone(),
+        Arc::new(Sink::default()),
+        runtime_handle(),
+        None,
+    ))
+    .unwrap_err();
+    assert!(matches!(error, PtpStreamingError::DeadlineExceeded { .. }));
+    assert!(hanging.invalidated.load(Ordering::SeqCst));
+    let hanging_sleeps = hanging.sleep_requests.lock().unwrap().clone();
+    assert!(!hanging_sleeps.is_empty());
+    assert!(
+        hanging_sleeps.iter().all(|&ms| ms == 30_000),
+        "expected hanging streaming deadline to use 30,000 ms, got {hanging_sleeps:?}"
+    );
 }

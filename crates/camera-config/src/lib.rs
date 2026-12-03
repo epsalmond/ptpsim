@@ -2641,6 +2641,22 @@ fn require_valid_ptp_steps_with_collections(
                 "{step_path} must contain exactly one action"
             )));
         }
+        if let Some(timeout_ms) = step.timeout_ms {
+            let is_wire_op = step.set_prop.is_some()
+                || step.get_prop.is_some()
+                || step.read_echo.is_some()
+                || step.send_op.is_some();
+            if !is_wire_op {
+                return Err(ManifestError::Contract(format!(
+                    "{step_path}.timeoutMs is valid only for setProp, getProp, readEcho, or sendOp"
+                )));
+            }
+            if timeout_ms == 0 {
+                return Err(ManifestError::Contract(format!(
+                    "{step_path}.timeoutMs must be > 0"
+                )));
+            }
+        }
         if let Some(await_until) = &step.await_until {
             if !step.captures.is_empty() {
                 let has_polled_value = matches!(await_until.source, AwaitSource::Poll { .. })

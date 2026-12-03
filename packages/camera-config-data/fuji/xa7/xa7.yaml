@@ -118,7 +118,9 @@ connections:
       - mode-mismatch-cleanup
     entries:
       # The legacy app selects the direct feature value normally. Neutral major
-      # mode 4 or 6 selects the alternate value.
+      # mode 4 or 6 selects the alternate value. Active-mode 0xdf01 writes use
+      # a 30 s timeout so first-time on-camera peer confirmation does not hit
+      # the default 10 s deadline.
       - to: photo-receiver
         steps:
           - getProp: "0xd212"
@@ -126,13 +128,13 @@ connections:
           - if:
               slot: cameraFunctionMode
               equals: 4
-              then: [{ setProp: "0xdf01", value: 8 }]
+              then: [{ setProp: "0xdf01", value: 8, timeoutMs: 30000 }]
               else:
                 - if:
                     slot: cameraFunctionMode
                     equals: 6
-                    then: [{ setProp: "0xdf01", value: 8 }]
-                    else: [{ setProp: "0xdf01", value: 1 }]
+                    then: [{ setProp: "0xdf01", value: 8, timeoutMs: 30000 }]
+                    else: [{ setProp: "0xdf01", value: 1, timeoutMs: 30000 }]
           - { getProp: "0xdf21" }
           - { setProp: "0xdf21", value: 4 }
 
@@ -143,13 +145,13 @@ connections:
           - if:
               slot: cameraFunctionMode
               equals: 4
-              then: [{ setProp: "0xdf01", value: 9 }]
+              then: [{ setProp: "0xdf01", value: 9, timeoutMs: 30000 }]
               else:
                 - if:
                     slot: cameraFunctionMode
                     equals: 6
-                    then: [{ setProp: "0xdf01", value: 9 }]
-                    else: [{ setProp: "0xdf01", value: 2 }]
+                    then: [{ setProp: "0xdf01", value: 9, timeoutMs: 30000 }]
+                    else: [{ setProp: "0xdf01", value: 2, timeoutMs: 30000 }]
           - { getProp: "0xdf22" }
           - { setProp: "0xdf22", value: 5 }
 
@@ -160,19 +162,19 @@ connections:
           - if:
               slot: cameraFunctionMode
               equals: 4
-              then: [{ setProp: "0xdf01", value: 10 }]
+              then: [{ setProp: "0xdf01", value: 10, timeoutMs: 30000 }]
               else:
                 - if:
                     slot: cameraFunctionMode
                     equals: 6
-                    then: [{ setProp: "0xdf01", value: 10 }]
-                    else: [{ setProp: "0xdf01", value: 17 }]
+                    then: [{ setProp: "0xdf01", value: 10, timeoutMs: 30000 }]
+                    else: [{ setProp: "0xdf01", value: 17, timeoutMs: 30000 }]
           - { getProp: "0xdf31" }
           - { setProp: "0xdf31", value: 2 }
 
       - to: remote-shooting
         steps:
-          - { setProp: "0xdf01", value: 5 }
+          - { setProp: "0xdf01", value: 5, timeoutMs: 30000 }
           - { getProp: "0xdf24" }
           - { setProp: "0xdf24", value: 0x0002000c }
           - { sendOp: "0x101c", params: [0, 0], captures: [{ bind: openCaptureTxId, as: transactionId }] }
@@ -182,19 +184,19 @@ connections:
       - to: remote-photo-view
         steps:
           - { setProp: "0xdf00", value: 6 }
-          - { setProp: "0xdf01", value: 11 }
+          - { setProp: "0xdf01", value: 11, timeoutMs: 30000 }
           - { getProp: "0xdf25" }
           - { setProp: "0xdf25", value: 5 }
 
       - to: reserved-photo-receive
         steps:
-          - { setProp: "0xdf01", value: 18 }
+          - { setProp: "0xdf01", value: 18, timeoutMs: 30000 }
           - { getProp: "0xdf26" }
           - { setProp: "0xdf26", value: 1 }
 
       - to: firmware-update
         steps:
-          - { setProp: "0xdf01", value: 19 }
+          - { setProp: "0xdf01", value: 19, timeoutMs: 30000 }
           - { getProp: "0xdf27" }
           - { setProp: "0xdf27", value: 1 }
 
@@ -323,6 +325,7 @@ properties:
         connections: [legacy-app]
         evidence: [legacyApp4102]
     evidence: [legacyApp4102]
+  # Write-only on hardware: 0x1015 0xdf01 returns 2 uninitialized bytes.
   "0xdf01":
     name: functionMode
     type: u16
@@ -338,7 +341,7 @@ properties:
     name: photoViewerVersion
     type: u32
     access: readWrite
-    initialValue: 0
+    initialValue: 5
     dispositions:
       - disposition: descriptorUnsupported
         connections: [legacy-app]
@@ -348,7 +351,7 @@ properties:
     name: remoteShootingVersion
     type: u32
     access: readWrite
-    initialValue: 0
+    initialValue: 0x00020009
     dispositions:
       - disposition: descriptorUnsupported
         connections: [legacy-app]

@@ -1169,32 +1169,33 @@ impl PtpCtx {
 
             self.control_attempts = None;
             self.deferred_tolerance = None;
-            let result = if matches!(step, EntryStep::AwaitUntil { .. }) {
-                self.run_step_once(step, here).await
-            } else {
-                let backend = self.backend.clone();
-                let selected = select(
-                    Box::pin(self.run_step_once(step, here)),
-                    backend.sleep(DEFAULT_STEP_TIMEOUT_MS),
-                )
-                .await;
-                match selected {
-                    Either::Left((result, pending_clock)) => {
-                        drop(pending_clock);
-                        result
-                    }
-                    Either::Right((clock, pending_step)) => {
-                        drop(pending_step);
-                        match clock {
-                            Ok(()) => Err(StepError {
-                                step: here.to_string(),
-                                detail: format!(
-                                    "step deadline exceeded after {DEFAULT_STEP_TIMEOUT_MS}ms"
-                                ),
-                                class: FailureClass::Deadline,
-                                meta: None,
-                            }),
-                            Err(error) => Err(transport_step_error(here, error)),
+            let result = match step_deadline_ms(step) {
+                None => self.run_step_once(step, here).await,
+                Some(step_timeout_ms) => {
+                    let backend = self.backend.clone();
+                    let selected = select(
+                        Box::pin(self.run_step_once(step, here)),
+                        backend.sleep(step_timeout_ms),
+                    )
+                    .await;
+                    match selected {
+                        Either::Left((result, pending_clock)) => {
+                            drop(pending_clock);
+                            result
+                        }
+                        Either::Right((clock, pending_step)) => {
+                            drop(pending_step);
+                            match clock {
+                                Ok(()) => Err(StepError {
+                                    step: here.to_string(),
+                                    detail: format!(
+                                        "step deadline exceeded after {step_timeout_ms}ms"
+                                    ),
+                                    class: FailureClass::Deadline,
+                                    meta: None,
+                                }),
+                                Err(error) => Err(transport_step_error(here, error)),
+                            }
                         }
                     }
                 }
@@ -1304,7 +1305,13 @@ impl PtpCtx {
     ) -> Pin<Box<dyn Future<Output = Result<Option<TxMeta>, StepError>> + Send + 'a>> {
         Box::pin(async move {
             match step {
-                EntryStep::SetProp { prop, value, .. } => {
+                EntryStep::SetProp {
+                    prop,
+                    value,
+                    timeout_ms,
+                    ..
+                } => {
+                    let op_timeout_ms = timeout_ms.unwrap_or(DEFAULT_OP_TIMEOUT_MS);
                     let width = self.store.property_value_width(*prop).ok_or_else(|| {
                         self.other(here, format!("property {prop:#06x} has no scalar width"))
                     })?;
@@ -1317,6 +1324,7 @@ impl PtpCtx {
                             vec![*prop as u32],
                             Some(payload),
                             Some(*prop),
+                            op_timeout_ms,
                         )
                         .await?;
                     self.require_ok(here, reply).map(Some)
@@ -1325,8 +1333,10 @@ impl PtpCtx {
                     prop,
                     slot,
                     if_missing,
+                    timeout_ms,
                     ..
                 } => {
+                    let op_timeout_ms = timeout_ms.unwrap_or(DEFAULT_OP_TIMEOUT_MS);
                     let Some(value) = self.runtime_params.get(slot) else {
                         return match if_missing {
                             FfiMissingRuntimeValue::Skip => Ok(None),
@@ -1344,11 +1354,18 @@ impl PtpCtx {
                             vec![*prop as u32],
                             Some(payload),
                             Some(*prop),
+                            op_timeout_ms,
                         )
                         .await?;
                     self.require_ok(here, reply).map(Some)
                 }
-                EntryStep::GetProp { prop, captures, .. } => {
+                EntryStep::GetProp {
+                    prop,
+                    captures,
+                    timeout_ms,
+                    ..
+                } => {
+                    let op_timeout_ms = timeout_ms.unwrap_or(DEFAULT_OP_TIMEOUT_MS);
                     let reply = self
                         .issue(
                             here,
@@ -1356,6 +1373,7 @@ impl PtpCtx {
                             vec![*prop as u32],
                             None,
                             Some(*prop),
+                            op_timeout_ms,
                         )
                         .await?;
                     if reply.meta.response_code != resp::OK {
@@ -1367,7 +1385,13 @@ impl PtpCtx {
                     self.capture_property(here, *prop, captures, &reply.payload)?;
                     Ok(Some(reply.meta))
                 }
-                EntryStep::ReadEcho { prop, captures, .. } => {
+                EntryStep::ReadEcho {
+                    prop,
+                    captures,
+                    timeout_ms,
+                    ..
+                } => {
+                    let op_timeout_ms = timeout_ms.unwrap_or(DEFAULT_OP_TIMEOUT_MS);
                     if captures.iter().any(|capture| {
                         matches!(capture.source, CaptureSourceInfo::RecordMember { .. })
                     }) {
@@ -1380,6 +1404,7 @@ impl PtpCtx {
                             vec![*prop as u32],
                             None,
                             Some(*prop),
+                            op_timeout_ms,
                         )
                         .await?;
                     let read = self.require_ok_reply(here, read)?;
@@ -1391,6 +1416,7 @@ impl PtpCtx {
                             vec![*prop as u32],
                             Some(read.payload),
                             Some(*prop),
+                            op_timeout_ms,
                         )
                         .await?;
                     self.require_ok(here, write).map(Some)
@@ -1400,12 +1426,16 @@ impl PtpCtx {
                     params,
                     captures,
                     repeat,
+                    timeout_ms,
                     ..
                 } => {
+                    let op_timeout_ms = timeout_ms.unwrap_or(DEFAULT_OP_TIMEOUT_MS);
                     let params = self.resolve_params(params, here)?;
                     let mut last = None;
                     for _ in 0..(*repeat).max(1) {
-                        let reply = self.issue(here, *op, params.clone(), None, None).await?;
+                        let reply = self
+                            .issue(here, *op, params.clone(), None, None, op_timeout_ms)
+                            .await?;
                         if reply.meta.response_code == resp::OK {
                             self.apply_captures(
                                 here,
@@ -1440,7 +1470,14 @@ impl PtpCtx {
                 } => {
                     let transport = self.frame_transport(here)?;
                     let reply = self
-                        .issue(here, op::CLOSE_SESSION, Vec::new(), None, None)
+                        .issue(
+                            here,
+                            op::CLOSE_SESSION,
+                            Vec::new(),
+                            None,
+                            None,
+                            DEFAULT_OP_TIMEOUT_MS,
+                        )
                         .await?;
                     let meta = self.require_ok_or_tolerate(here, reply, step_tolerant(step))?;
                     let close_frame = if *transport_close {
@@ -1462,7 +1499,14 @@ impl PtpCtx {
                 EntryStep::ReopenSession { .. } => {
                     let transport = self.frame_transport(here)?;
                     let reply = self
-                        .issue(here, op::CLOSE_SESSION, Vec::new(), None, None)
+                        .issue(
+                            here,
+                            op::CLOSE_SESSION,
+                            Vec::new(),
+                            None,
+                            None,
+                            DEFAULT_OP_TIMEOUT_MS,
+                        )
                         .await?;
                     self.require_ok_or_tolerate(here, reply, step_tolerant(step))?;
                     let close_frame = self
@@ -1733,6 +1777,7 @@ impl PtpCtx {
                             vec![prop as u32],
                             None,
                             Some(prop),
+                            DEFAULT_OP_TIMEOUT_MS,
                         )
                         .await?;
                     let reply = self.require_ok_reply(here, reply)?;
@@ -1771,6 +1816,97 @@ impl PtpCtx {
     }
 
     fn run_loop<'a>(
+        &'a mut self,
+        kind: &'a FfiLoopKind,
+        here: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<TxMeta>, StepError>> + Send + 'a>> {
+        Box::pin(async move {
+            let (body, iterations) = match kind {
+                FfiLoopKind::ForEach {
+                    collection, body, ..
+                } => {
+                    let len = self
+                        .collections
+                        .get(collection)
+                        .ok_or_else(|| {
+                            self.other(here, format!("collection {collection:?} is unbound"))
+                        })?
+                        .len();
+                    if len > MAX_FOREACH_ITERS {
+                        return Err(self.other(
+                            here,
+                            format!("collection exceeds {MAX_FOREACH_ITERS} elements"),
+                        ));
+                    }
+                    (body.as_slice(), len as u32)
+                }
+                FfiLoopKind::Chunk {
+                    total, size, body, ..
+                } => {
+                    let total = self
+                        .bindings
+                        .get(total)
+                        .and_then(action_value_u64)
+                        .ok_or_else(|| {
+                            self.other(here, "chunk total slot is not a bound u64".into())
+                        })?;
+                    let window = match size {
+                        FfiChunkSize::Literal { value } => *value as u64,
+                        FfiChunkSize::Runtime { slot } => self
+                            .bindings
+                            .get(slot)
+                            .and_then(action_value_u64)
+                            .ok_or_else(|| {
+                                self.other(
+                                    here,
+                                    format!("chunk size slot {slot:?} is not a bound u64"),
+                                )
+                            })?,
+                    };
+                    if window == 0 {
+                        return Err(self.other(here, "chunk size must be non-zero".into()));
+                    }
+                    let chunks = total.div_ceil(window).min(MAX_CHUNK_ITERS as u64) as u32;
+                    (body.as_slice(), chunks)
+                }
+            };
+
+            let enforce_runtime_deadline =
+                body.iter().any(has_explicit_budget) && !body.iter().any(contains_budgeted_loop);
+            if enforce_runtime_deadline {
+                let loop_timeout_ms = DEFAULT_STEP_TIMEOUT_MS
+                    .max(sum_step_budgets(body).saturating_mul(iterations.max(1)));
+                let backend = self.backend.clone();
+                let selected = select(
+                    Box::pin(self.run_loop_body(kind, here)),
+                    backend.sleep(loop_timeout_ms),
+                )
+                .await;
+                match selected {
+                    Either::Left((result, pending_clock)) => {
+                        drop(pending_clock);
+                        result
+                    }
+                    Either::Right((clock, pending_loop)) => {
+                        drop(pending_loop);
+                        match clock {
+                            Ok(()) => Err(StepError {
+                                step: here.to_string(),
+                                detail: format!("step deadline exceeded after {loop_timeout_ms}ms"),
+                                class: FailureClass::Deadline,
+                                meta: None,
+                            }),
+                            Err(error) => Err(transport_step_error(here, error)),
+                        }
+                    }
+                }
+            } else {
+                self.run_loop_body(kind, here).await
+            }
+        })
+    }
+
+    fn run_loop_body<'a>(
         &'a mut self,
         kind: &'a FfiLoopKind,
         here: &'a str,
@@ -1873,19 +2009,37 @@ impl PtpCtx {
         params: Vec<u32>,
         data_out: Option<Vec<u8>>,
         property: Option<u16>,
+        op_timeout_ms: u32,
     ) -> Result<WireReply, StepError> {
         match self.backend.clone() {
             TxnBackend::Frame(transport) => {
-                self.issue_frames(here, transport, operation, params, data_out, property)
-                    .await
+                self.issue_frames(
+                    here,
+                    transport,
+                    operation,
+                    params,
+                    data_out,
+                    property,
+                    op_timeout_ms,
+                )
+                .await
             }
             TxnBackend::Transaction(transport) => {
-                self.issue_typed(here, transport, operation, params, data_out, property)
-                    .await
+                self.issue_typed(
+                    here,
+                    transport,
+                    operation,
+                    params,
+                    data_out,
+                    property,
+                    op_timeout_ms,
+                )
+                .await
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn issue_frames(
         &mut self,
         here: &str,
@@ -1894,13 +2048,10 @@ impl PtpCtx {
         params: Vec<u32>,
         data_out: Option<Vec<u8>>,
         property: Option<u16>,
+        op_timeout_ms: u32,
     ) -> Result<WireReply, StepError> {
         let transaction_id = self
-            .transport_deadline(
-                transport.reserve_transaction_id(),
-                DEFAULT_OP_TIMEOUT_MS,
-                here,
-            )
+            .transport_deadline(transport.reserve_transaction_id(), op_timeout_ms, here)
             .await?;
         let command = ptp_core::PtpIpPacket::OperationRequest(ptp_core::OperationRequest {
             data_phase_info: if data_out.is_some() { 2 } else { 1 },
@@ -1910,12 +2061,8 @@ impl PtpCtx {
         });
         let command = frame_encode(self.command_framing, &command)
             .map_err(|error| self.other(here, error.to_string()))?;
-        self.transport_deadline(
-            transport.send_command_frame(command),
-            DEFAULT_OP_TIMEOUT_MS,
-            here,
-        )
-        .await?;
+        self.transport_deadline(transport.send_command_frame(command), op_timeout_ms, here)
+            .await?;
         if let Some(payload) = data_out {
             match self.command_framing {
                 PtpFraming::Standard => {
@@ -1932,7 +2079,7 @@ impl PtpCtx {
                             .map_err(|error| self.other(here, error.to_string()))?;
                         self.transport_deadline(
                             transport.send_command_frame(frame),
-                            DEFAULT_OP_TIMEOUT_MS,
+                            op_timeout_ms,
                             here,
                         )
                         .await?;
@@ -1944,7 +2091,7 @@ impl PtpCtx {
                             .map_err(|error| self.other(here, error.to_string()))?;
                     self.transport_deadline(
                         transport.send_command_frame(data),
-                        DEFAULT_OP_TIMEOUT_MS,
+                        op_timeout_ms,
                         here,
                     )
                     .await?;
@@ -1958,7 +2105,7 @@ impl PtpCtx {
         let mut standard_ended = false;
         for _ in 0..MAX_COMMAND_FRAMES {
             let frame = self
-                .transport_deadline(transport.next_command_frame(), DEFAULT_OP_TIMEOUT_MS, here)
+                .transport_deadline(transport.next_command_frame(), op_timeout_ms, here)
                 .await?;
             let packet = frame_decode(self.command_framing, &frame)
                 .map_err(|error| self.other(here, error.to_string()))?;
@@ -2071,6 +2218,7 @@ impl PtpCtx {
     /// race-against-`sleep` deadline backs the per-call `timeout_ms`. The
     /// daemon owns transaction ids, so the reply meta and any data output
     /// report `0`; a manifest `transactionId` capture on this path binds 0.
+    #[allow(clippy::too_many_arguments)]
     async fn issue_typed(
         &mut self,
         here: &str,
@@ -2079,16 +2227,17 @@ impl PtpCtx {
         params: Vec<u32>,
         data_out: Option<Vec<u8>>,
         property: Option<u16>,
+        op_timeout_ms: u32,
     ) -> Result<WireReply, StepError> {
         let result = self
             .transport_deadline(
                 async move {
                     transport
-                        .execute(operation, params, data_out, DEFAULT_OP_TIMEOUT_MS)
+                        .execute(operation, params, data_out, op_timeout_ms)
                         .await
                         .map_err(PtpTransportError::from)
                 },
-                DEFAULT_OP_TIMEOUT_MS,
+                op_timeout_ms,
                 here,
             )
             .await?;
@@ -2808,6 +2957,161 @@ fn transport_step_error(here: &str, error: PtpTransportError) -> StepError {
         detail: error.to_string(),
         class,
         meta: None,
+    }
+}
+
+fn leaf_wire_budget_ms(step: &EntryStep) -> Option<u32> {
+    match step {
+        EntryStep::SetProp { timeout_ms, .. }
+        | EntryStep::SetPropRuntime { timeout_ms, .. }
+        | EntryStep::GetProp { timeout_ms, .. } => *timeout_ms,
+        EntryStep::ReadEcho { timeout_ms, .. } => timeout_ms.map(|ms| ms.saturating_mul(2)),
+        EntryStep::SendOp {
+            repeat, timeout_ms, ..
+        } => timeout_ms.map(|ms| ms.saturating_mul((*repeat).max(1))),
+        _ => None,
+    }
+}
+
+fn has_explicit_budget(step: &EntryStep) -> bool {
+    match step {
+        EntryStep::SetProp { timeout_ms, .. }
+        | EntryStep::SetPropRuntime { timeout_ms, .. }
+        | EntryStep::GetProp { timeout_ms, .. }
+        | EntryStep::ReadEcho { timeout_ms, .. }
+        | EntryStep::SendOp { timeout_ms, .. } => timeout_ms.is_some(),
+        EntryStep::OpenChannel { .. }
+        | EntryStep::ReopenSession { .. }
+        | EntryStep::CloseSession { .. } => false,
+        EntryStep::AwaitUntil { .. } => true,
+        EntryStep::Retry {
+            steps,
+            fallback_steps,
+            ..
+        } => {
+            steps.iter().any(has_explicit_budget) || fallback_steps.iter().any(has_explicit_budget)
+        }
+        EntryStep::Loop { kind, .. } => match kind {
+            FfiLoopKind::ForEach { body, .. } | FfiLoopKind::Chunk { body, .. } => {
+                body.iter().any(has_explicit_budget)
+            }
+        },
+        EntryStep::If { then_steps, .. } => then_steps.iter().any(has_explicit_budget),
+        EntryStep::IfElse {
+            then_steps,
+            else_steps,
+            ..
+        } => {
+            then_steps.iter().any(has_explicit_budget) || else_steps.iter().any(has_explicit_budget)
+        }
+    }
+}
+
+fn contains_budgeted_loop(step: &EntryStep) -> bool {
+    match step {
+        EntryStep::Loop { .. } => has_explicit_budget(step),
+        EntryStep::If { then_steps, .. } => then_steps.iter().any(contains_budgeted_loop),
+        EntryStep::IfElse {
+            then_steps,
+            else_steps,
+            ..
+        } => {
+            then_steps.iter().any(contains_budgeted_loop)
+                || else_steps.iter().any(contains_budgeted_loop)
+        }
+        EntryStep::Retry {
+            steps,
+            fallback_steps,
+            ..
+        } => {
+            steps.iter().any(contains_budgeted_loop)
+                || fallback_steps.iter().any(contains_budgeted_loop)
+        }
+        EntryStep::AwaitUntil { on_each, .. } => on_each.iter().any(contains_budgeted_loop),
+        _ => false,
+    }
+}
+
+fn step_budget_ms(step: &EntryStep) -> u32 {
+    match step {
+        EntryStep::SetProp { timeout_ms, .. }
+        | EntryStep::SetPropRuntime { timeout_ms, .. }
+        | EntryStep::GetProp { timeout_ms, .. } => timeout_ms.unwrap_or(DEFAULT_OP_TIMEOUT_MS),
+        EntryStep::ReadEcho { timeout_ms, .. } => timeout_ms
+            .unwrap_or(DEFAULT_OP_TIMEOUT_MS)
+            .saturating_mul(2),
+        EntryStep::SendOp {
+            repeat, timeout_ms, ..
+        } => timeout_ms
+            .unwrap_or(DEFAULT_OP_TIMEOUT_MS)
+            .saturating_mul((*repeat).max(1)),
+        EntryStep::OpenChannel { .. } => DEFAULT_OP_TIMEOUT_MS,
+        EntryStep::CloseSession { .. } => DEFAULT_OP_TIMEOUT_MS.saturating_mul(2),
+        EntryStep::ReopenSession { .. } => DEFAULT_OP_TIMEOUT_MS.saturating_mul(3),
+        EntryStep::AwaitUntil { timeout_ms, .. } => (*timeout_ms).max(1),
+        EntryStep::If { then_steps, .. } => sum_step_budgets(then_steps),
+        EntryStep::IfElse {
+            then_steps,
+            else_steps,
+            ..
+        } => sum_step_budgets(then_steps).max(sum_step_budgets(else_steps)),
+        EntryStep::Retry {
+            steps,
+            fallback_steps,
+            max_attempts,
+            retry_delay_ms,
+            ..
+        } => {
+            let attempts = (*max_attempts).max(1);
+            let retries = attempts.saturating_sub(1);
+            sum_step_budgets(steps)
+                .saturating_mul(attempts)
+                .saturating_add(retry_delay_ms.saturating_mul(retries))
+                .saturating_add(sum_step_budgets(fallback_steps))
+        }
+        EntryStep::Loop { kind, .. } => match kind {
+            FfiLoopKind::ForEach { body, .. } | FfiLoopKind::Chunk { body, .. } => {
+                sum_step_budgets(body)
+            }
+        },
+    }
+}
+
+fn sum_step_budgets(steps: &[EntryStep]) -> u32 {
+    steps
+        .iter()
+        .fold(0_u32, |acc, step| acc.saturating_add(step_budget_ms(step)))
+}
+
+fn step_deadline_ms(step: &EntryStep) -> Option<u32> {
+    match step {
+        EntryStep::AwaitUntil { .. } => None,
+        EntryStep::SetProp { .. }
+        | EntryStep::SetPropRuntime { .. }
+        | EntryStep::GetProp { .. }
+        | EntryStep::ReadEcho { .. }
+        | EntryStep::SendOp { .. } => {
+            Some(leaf_wire_budget_ms(step).unwrap_or(DEFAULT_STEP_TIMEOUT_MS))
+        }
+        EntryStep::Loop { .. } => {
+            if has_explicit_budget(step) {
+                None
+            } else {
+                Some(DEFAULT_STEP_TIMEOUT_MS)
+            }
+        }
+        EntryStep::If { .. } | EntryStep::IfElse { .. } | EntryStep::Retry { .. } => {
+            if contains_budgeted_loop(step) {
+                None
+            } else if has_explicit_budget(step) {
+                Some(DEFAULT_STEP_TIMEOUT_MS.max(step_budget_ms(step)))
+            } else {
+                Some(DEFAULT_STEP_TIMEOUT_MS)
+            }
+        }
+        EntryStep::OpenChannel { .. }
+        | EntryStep::ReopenSession { .. }
+        | EntryStep::CloseSession { .. } => Some(DEFAULT_STEP_TIMEOUT_MS),
     }
 }
 

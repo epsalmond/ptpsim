@@ -188,16 +188,20 @@ fn xa7_legacy_app_d212_and_property_dispositions_match_hardware_evidence() {
     }
 
     // Direct GetDevicePropValue succeeds for 0xdf01 (u16), 0xdf22 (u32), and 0xdf24 (u32).
-    for (offset, (code, expected_len)) in [(0xdf01u32, 2usize), (0xdf22, 4), (0xdf24, 4)]
-        .into_iter()
-        .enumerate()
-    {
-        let payload = data_reply(engine.on_operation(
-            &request(op::GET_DEVICE_PROP_VALUE, 20 + offset as u32, vec![code]),
-            None,
-        ));
-        assert_eq!(payload.len(), expected_len, "0x{code:04x}");
-    }
+    let df01_payload = data_reply(
+        engine.on_operation(&request(op::GET_DEVICE_PROP_VALUE, 20, vec![0xdf01]), None),
+    );
+    assert_eq!(df01_payload.len(), 2, "0xdf01");
+
+    let df22_payload = data_reply(
+        engine.on_operation(&request(op::GET_DEVICE_PROP_VALUE, 21, vec![0xdf22]), None),
+    );
+    assert_eq!(df22_payload, 5u32.to_le_bytes(), "0xdf22");
+
+    let df24_payload = data_reply(
+        engine.on_operation(&request(op::GET_DEVICE_PROP_VALUE, 22, vec![0xdf24]), None),
+    );
+    assert_eq!(df24_payload, 0x0002_0009u32.to_le_bytes(), "0xdf24");
 
     // SetDevicePropValue(0xdf00) still succeeds and updates subsequent 0xd212 reads.
     let set_df00 = engine.on_operation(
