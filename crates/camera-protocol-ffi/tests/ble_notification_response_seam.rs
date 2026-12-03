@@ -34,7 +34,9 @@ fn responds_to_each_xa7_date_request_on_pair_and_reconnect() {
     assert_eq!(fresh.mechanism, "legacy-app-pair");
     for handle in [fresh.plan_handle.as_str(), "xa7:legacy-app-reconnect"] {
         assert_eq!(
-            store.ble_notification_response_sources(handle.into()),
+            store
+                .ble_notification_response_sources(handle.into())
+                .unwrap(),
             [DATE_STATE]
         );
         let mut camera = BleResponder::new([DATE_STATE.into(), LOCAL_TIME.into()]);
@@ -86,9 +88,10 @@ fn other_notifications_and_plans_produce_no_date_write() {
             .unwrap()
             .is_none());
     }
-    for handle in ["gfx100ii:ble", "xa7:legacy-app-establish-wifi-ap", "bad"] {
+    for handle in ["gfx100ii:ble", "xa7:legacy-app-establish-wifi-ap"] {
         assert!(store
             .ble_notification_response_sources(handle.into())
+            .unwrap()
             .is_empty());
         assert!(store
             .ble_notification_response(handle.into(), DATE_STATE.into(), vec![1, 0], JANUARY)
@@ -163,5 +166,63 @@ fn notification_response_rules_reject_unusable_declarations() {
         let result = camera_config::index::ResolvedManufacturerIndex::from_yaml(&invalid);
         let error = result.expect_err("invalid response rule fails at index load");
         assert!(error.to_string().contains(expected_error), "{error}");
+        if replacement == "writeGatt: absentGatt" {
+            assert!(
+                matches!(error, camera_config::ConfigError::Validation { path, .. }
+                if path == "models.xa7.establishments.legacy-app-pair.notificationResponses[0].writeGatt")
+            );
+        }
     }
+}
+
+#[test]
+fn invalid_ble_plan_handles_produce_an_error() {
+    let store = common::real_fuji_store();
+    for handle in [
+        "bad",
+        "xa7:unknown-plan",
+        "unknown-model:ble",
+        "gfx100ii:usb",
+    ] {
+        assert!(matches!(
+            store.ble_notification_response_sources(handle.into()),
+            Err(CodecError::Encode(_))
+        ));
+        assert!(matches!(
+            store.ble_notification_response(handle.into(), DATE_STATE.into(), vec![1, 0], JANUARY),
+            Err(CodecError::Encode(_))
+        ));
+    }
+}
+
+#[test]
+fn index_rejects_duplicate_notification_response_sources() {
+    let index = common::data("fuji/index.yaml");
+    let rule = "            - { notifyGatt: dateSyncState, matchPayload: \"0100\", writeGatt: localDateTime, writeEncoding: localDateTime }";
+    let invalid = index.replacen(rule, &format!("{rule}\n{rule}"), 1);
+    assert_ne!(index, invalid, "date rule found in the shipped index");
+    let error = camera_config::index::ResolvedManufacturerIndex::from_yaml(&invalid)
+        .expect_err("the source can only appear once in a plan's rules");
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate notification response source"),
+        "{error}"
+    );
+}
+
+#[test]
+fn index_rejects_notification_response_rules_on_usb_plans() {
+    let index = common::data("fuji/index.yaml");
+    let anchor = "          mechanism: usb-claim-open";
+    let invalid = index.replacen(anchor, &format!("{anchor}\n          notificationResponses:\n            - {{ notifyGatt: dateSyncState, matchPayload: \"0100\", writeGatt: localDateTime, writeEncoding: localDateTime }}"), 1);
+    assert_ne!(index, invalid, "USB plan found in the shipped index");
+    let error = camera_config::index::ResolvedManufacturerIndex::from_yaml(&invalid)
+        .expect_err("USB plans have no BLE link");
+    assert!(
+        error
+            .to_string()
+            .contains("notificationResponses requires a BLE link"),
+        "{error}"
+    );
 }

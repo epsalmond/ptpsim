@@ -1850,7 +1850,7 @@ object ConfigStore
   method action_catalog() -> ActionCatalog
   method ble_action(model: String, action: String) -> Option<BleActionPlan>
   method ble_notification_response(plan_handle: String, characteristic: String, notification: Bytes, local_time: BleLocalDateTime) throws(CodecError) -> Option<BleNotificationWrite>
-  method ble_notification_response_sources(plan_handle: String) -> Vec<String>
+  method ble_notification_response_sources(plan_handle: String) throws(CodecError) -> Vec<String>
   method build_pcss_callback_ack(connection: String) throws(CodecError) -> Bytes
   method build_pcss_discovery(connection: String, callback_ipv4: String) throws(CodecError) -> Bytes
   method build_pcss_init(connection: String, initiator_guid: Bytes, client_ipv4: String, friendly_name: String) throws(CodecError) -> Bytes

@@ -770,7 +770,7 @@ fn resolve_camera_initiated_transfer(
 ) -> Result<ResolvedCameraInitiatedTransfer, ConfigError> {
     let path = format!("models.{model_id}.cameraInitiatedTransfer");
     let resolve_gatt = |name: &str, suffix: &str| {
-        crate::index::parse::resolve_one_gatt_name(name, gatt, &format!("{path}.{suffix}"))
+        crate::index::parse::resolve_one_gatt_name(name, gatt, &format!("{path}.{suffix}.gatt"))
     };
     let parse_bytes = |value: &str, suffix: &str| {
         parse_hex_bytes(value).ok_or_else(|| ConfigError::Validation {

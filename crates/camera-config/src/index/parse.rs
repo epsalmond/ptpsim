@@ -775,12 +775,13 @@ fn resolve_gatt_field(
     let Some(Value::String(name)) = m.get(&gatt_key).cloned() else {
         return Ok(());
     };
-    let resolved = resolve_one_gatt_name(&name, gatt, path_ctx)?;
+    let resolved = resolve_one_gatt_name(&name, gatt, &format!("{path_ctx}.gatt"))?;
     m.insert(gatt_key, Value::String(resolved));
     Ok(())
 }
 
-/// Resolve a single symbolic GATT name to its UUID (or accept an inline UUID).
+/// Resolve a symbolic GATT name or accept an inline UUID. Use the authored
+/// field's full path in a validation error.
 pub(crate) fn resolve_one_gatt_name(
     name: &str,
     gatt: &BTreeMap<String, String>,
@@ -793,7 +794,7 @@ pub(crate) fn resolve_one_gatt_name(
         Ok(name.to_string())
     } else {
         Err(ConfigError::Validation {
-            path: format!("{path_ctx}.gatt"),
+            path: path_ctx.to_string(),
             message: format!("undefined gatt symbolic name '{name}'"),
         })
     }

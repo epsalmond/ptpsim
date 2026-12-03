@@ -701,11 +701,12 @@ source when the plan's subscribe succeeds and retain it while that peripheral
 is connected. Drain the transport's buffer from subscription time and handle
 subsequent deliveries through the same consumer. Rebind on reconnect and stop
 the consumer when its link ends. Use the current local civil date and time for
-each `ble_notification_response(plan_handle, characteristic, payload, local_time)`
-call. A matching response returns a characteristic and bytes for a regular
-acknowledged write on that same link. Serialize writes and discard work that
-belongs to a closed link. The finite establishment executor returns normally
-while this host-owned consumer runs.
+each `ble_notification_response(plan_handle, characteristic, notification, local_time)`
+call. Both queries require a resolvable BLE plan handle. A plan that declares no
+responses yields an empty source list and no write. A matching response returns
+a characteristic and bytes for an acknowledged write on that same link.
+Serialize writes and discard work that belongs to a closed link. The finite
+establishment executor returns normally while this host-owned consumer runs.
 
 The X-A7 `legacy-app-pair` and `legacy-app-reconnect` plans declare no marker,
 so their `confirmOutcome` is `NotDeclared`. A completed walk does not show that

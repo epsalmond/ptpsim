@@ -52,11 +52,15 @@ pub struct BleNotificationWrite {
 #[uniffi::export]
 impl ConfigStore {
     /// Notification sources to service from subscription until disconnect.
-    pub fn ble_notification_response_sources(&self, plan_handle: String) -> Vec<String> {
-        rules(self, &plan_handle)
+    /// An unresolvable BLE plan handle returns an error.
+    pub fn ble_notification_response_sources(
+        &self,
+        plan_handle: String,
+    ) -> Result<Vec<String>, CodecError> {
+        Ok(rules(self, &plan_handle)?
             .iter()
             .map(|rule| rule.notify_gatt.clone())
-            .collect()
+            .collect())
     }
 
     /// Evaluate each notification independently. A result carries no evidence
@@ -68,7 +72,7 @@ impl ConfigStore {
         notification: Vec<u8>,
         local_time: BleLocalDateTime,
     ) -> Result<Option<BleNotificationWrite>, CodecError> {
-        let Some(rule) = rules(self, &plan_handle).iter().find(|rule| {
+        let Some(rule) = rules(self, &plan_handle)?.iter().find(|rule| {
             rule.notify_gatt.eq_ignore_ascii_case(&characteristic)
                 && camera_config::parse_hex_bytes(&rule.match_payload).as_deref()
                     == Some(notification.as_slice())
@@ -85,16 +89,16 @@ impl ConfigStore {
     }
 }
 
-fn rules<'a>(store: &'a ConfigStore, plan_handle: &str) -> &'a [BleNotificationResponse] {
-    resolve_plan_ref(store, plan_handle, |_| ())
-        .ok()
-        .and_then(|resolved| {
-            resolved
-                .view
-                .ble
-                .as_ref()?
-                .establishment(&resolved.mechanism)
-        })
+fn rules<'a>(
+    store: &'a ConfigStore,
+    plan_handle: &str,
+) -> Result<&'a [BleNotificationResponse], CodecError> {
+    let resolved = resolve_plan_ref(store, plan_handle, CodecError::Encode)?;
+    resolved
+        .view
+        .ble
+        .as_ref()
+        .and_then(|ble| ble.establishment(&resolved.mechanism))
         .map(|plan| plan.notification_responses.as_slice())
-        .unwrap_or_default()
+        .ok_or_else(|| CodecError::Encode(format!("unknown BLE establishment plan {plan_handle}")))
 }
