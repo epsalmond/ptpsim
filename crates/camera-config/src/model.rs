@@ -2508,7 +2508,9 @@ pub struct Step {
     pub repeat: u32,
     /// Optional per-operation timeout override in milliseconds for wire-op
     /// steps (`setProp`, `getProp`, `readEcho`, `sendOp`). Overrides the
-    /// default 10,000 ms transport deadline and leaf step deadline. Must be > 0.
+    /// default 10,000 ms transport deadline and scales the leaf step deadline
+    /// (`timeoutMs` for `setProp`/`getProp`, `2 * timeoutMs` for `readEcho`,
+    /// `max(1, repeat) * timeoutMs` for `sendOp`). Must be > 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u32>,
     /// Poll `source` until `until` holds over observed property values, running

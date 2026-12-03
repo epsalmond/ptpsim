@@ -1169,31 +1169,33 @@ impl PtpCtx {
 
             self.control_attempts = None;
             self.deferred_tolerance = None;
-            let result = if matches!(step, EntryStep::AwaitUntil { .. }) {
-                self.run_step_once(step, here).await
-            } else {
-                let step_timeout_ms = step_deadline_ms(step);
-                let backend = self.backend.clone();
-                let selected = select(
-                    Box::pin(self.run_step_once(step, here)),
-                    backend.sleep(step_timeout_ms),
-                )
-                .await;
-                match selected {
-                    Either::Left((result, pending_clock)) => {
-                        drop(pending_clock);
-                        result
-                    }
-                    Either::Right((clock, pending_step)) => {
-                        drop(pending_step);
-                        match clock {
-                            Ok(()) => Err(StepError {
-                                step: here.to_string(),
-                                detail: format!("step deadline exceeded after {step_timeout_ms}ms"),
-                                class: FailureClass::Deadline,
-                                meta: None,
-                            }),
-                            Err(error) => Err(transport_step_error(here, error)),
+            let result = match step_deadline_ms(step) {
+                None => self.run_step_once(step, here).await,
+                Some(step_timeout_ms) => {
+                    let backend = self.backend.clone();
+                    let selected = select(
+                        Box::pin(self.run_step_once(step, here)),
+                        backend.sleep(step_timeout_ms),
+                    )
+                    .await;
+                    match selected {
+                        Either::Left((result, pending_clock)) => {
+                            drop(pending_clock);
+                            result
+                        }
+                        Either::Right((clock, pending_step)) => {
+                            drop(pending_step);
+                            match clock {
+                                Ok(()) => Err(StepError {
+                                    step: here.to_string(),
+                                    detail: format!(
+                                        "step deadline exceeded after {step_timeout_ms}ms"
+                                    ),
+                                    class: FailureClass::Deadline,
+                                    meta: None,
+                                }),
+                                Err(error) => Err(transport_step_error(here, error)),
+                            }
                         }
                     }
                 }
@@ -1814,6 +1816,97 @@ impl PtpCtx {
     }
 
     fn run_loop<'a>(
+        &'a mut self,
+        kind: &'a FfiLoopKind,
+        here: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<TxMeta>, StepError>> + Send + 'a>> {
+        Box::pin(async move {
+            let (body, iterations) = match kind {
+                FfiLoopKind::ForEach {
+                    collection, body, ..
+                } => {
+                    let len = self
+                        .collections
+                        .get(collection)
+                        .ok_or_else(|| {
+                            self.other(here, format!("collection {collection:?} is unbound"))
+                        })?
+                        .len();
+                    if len > MAX_FOREACH_ITERS {
+                        return Err(self.other(
+                            here,
+                            format!("collection exceeds {MAX_FOREACH_ITERS} elements"),
+                        ));
+                    }
+                    (body.as_slice(), len as u32)
+                }
+                FfiLoopKind::Chunk {
+                    total, size, body, ..
+                } => {
+                    let total = self
+                        .bindings
+                        .get(total)
+                        .and_then(action_value_u64)
+                        .ok_or_else(|| {
+                            self.other(here, "chunk total slot is not a bound u64".into())
+                        })?;
+                    let window = match size {
+                        FfiChunkSize::Literal { value } => *value as u64,
+                        FfiChunkSize::Runtime { slot } => self
+                            .bindings
+                            .get(slot)
+                            .and_then(action_value_u64)
+                            .ok_or_else(|| {
+                                self.other(
+                                    here,
+                                    format!("chunk size slot {slot:?} is not a bound u64"),
+                                )
+                            })?,
+                    };
+                    if window == 0 {
+                        return Err(self.other(here, "chunk size must be non-zero".into()));
+                    }
+                    let chunks = total.div_ceil(window).min(MAX_CHUNK_ITERS as u64) as u32;
+                    (body.as_slice(), chunks)
+                }
+            };
+
+            let enforce_runtime_deadline =
+                body.iter().any(has_explicit_budget) && !body.iter().any(contains_budgeted_loop);
+            if enforce_runtime_deadline {
+                let loop_timeout_ms = DEFAULT_STEP_TIMEOUT_MS
+                    .max(sum_step_budgets(body).saturating_mul(iterations.max(1)));
+                let backend = self.backend.clone();
+                let selected = select(
+                    Box::pin(self.run_loop_body(kind, here)),
+                    backend.sleep(loop_timeout_ms),
+                )
+                .await;
+                match selected {
+                    Either::Left((result, pending_clock)) => {
+                        drop(pending_clock);
+                        result
+                    }
+                    Either::Right((clock, pending_loop)) => {
+                        drop(pending_loop);
+                        match clock {
+                            Ok(()) => Err(StepError {
+                                step: here.to_string(),
+                                detail: format!("step deadline exceeded after {loop_timeout_ms}ms"),
+                                class: FailureClass::Deadline,
+                                meta: None,
+                            }),
+                            Err(error) => Err(transport_step_error(here, error)),
+                        }
+                    }
+                }
+            } else {
+                self.run_loop_body(kind, here).await
+            }
+        })
+    }
+
+    fn run_loop_body<'a>(
         &'a mut self,
         kind: &'a FfiLoopKind,
         here: &'a str,
@@ -2867,56 +2960,159 @@ fn transport_step_error(here: &str, error: PtpTransportError) -> StepError {
     }
 }
 
-fn step_deadline_ms(step: &EntryStep) -> u32 {
+fn leaf_wire_budget_ms(step: &EntryStep) -> Option<u32> {
     match step {
         EntryStep::SetProp { timeout_ms, .. }
         | EntryStep::SetPropRuntime { timeout_ms, .. }
-        | EntryStep::GetProp { timeout_ms, .. }
-        | EntryStep::ReadEcho { timeout_ms, .. }
-        | EntryStep::SendOp { timeout_ms, .. } => timeout_ms.unwrap_or(DEFAULT_STEP_TIMEOUT_MS),
-        EntryStep::If { .. }
-        | EntryStep::IfElse { .. }
-        | EntryStep::Retry { .. }
-        | EntryStep::Loop { .. } => DEFAULT_STEP_TIMEOUT_MS.max(nested_max_timeout(step)),
-        EntryStep::OpenChannel { .. }
-        | EntryStep::ReopenSession { .. }
-        | EntryStep::CloseSession { .. }
-        | EntryStep::AwaitUntil { .. } => DEFAULT_STEP_TIMEOUT_MS,
+        | EntryStep::GetProp { timeout_ms, .. } => *timeout_ms,
+        EntryStep::ReadEcho { timeout_ms, .. } => timeout_ms.map(|ms| ms.saturating_mul(2)),
+        EntryStep::SendOp {
+            repeat, timeout_ms, ..
+        } => timeout_ms.map(|ms| ms.saturating_mul((*repeat).max(1))),
+        _ => None,
     }
 }
 
-fn nested_max_timeout(step: &EntryStep) -> u32 {
+fn has_explicit_budget(step: &EntryStep) -> bool {
     match step {
         EntryStep::SetProp { timeout_ms, .. }
         | EntryStep::SetPropRuntime { timeout_ms, .. }
         | EntryStep::GetProp { timeout_ms, .. }
         | EntryStep::ReadEcho { timeout_ms, .. }
-        | EntryStep::SendOp { timeout_ms, .. } => timeout_ms.unwrap_or(0),
+        | EntryStep::SendOp { timeout_ms, .. } => timeout_ms.is_some(),
         EntryStep::OpenChannel { .. }
         | EntryStep::ReopenSession { .. }
-        | EntryStep::CloseSession { .. } => 0,
-        EntryStep::AwaitUntil { on_each, .. } => max_timeout_in_steps(on_each),
+        | EntryStep::CloseSession { .. } => false,
+        EntryStep::AwaitUntil { .. } => true,
         EntryStep::Retry {
             steps,
             fallback_steps,
             ..
-        } => max_timeout_in_steps(steps).max(max_timeout_in_steps(fallback_steps)),
+        } => {
+            steps.iter().any(has_explicit_budget) || fallback_steps.iter().any(has_explicit_budget)
+        }
         EntryStep::Loop { kind, .. } => match kind {
             FfiLoopKind::ForEach { body, .. } | FfiLoopKind::Chunk { body, .. } => {
-                max_timeout_in_steps(body)
+                body.iter().any(has_explicit_budget)
             }
         },
-        EntryStep::If { then_steps, .. } => max_timeout_in_steps(then_steps),
+        EntryStep::If { then_steps, .. } => then_steps.iter().any(has_explicit_budget),
         EntryStep::IfElse {
             then_steps,
             else_steps,
             ..
-        } => max_timeout_in_steps(then_steps).max(max_timeout_in_steps(else_steps)),
+        } => {
+            then_steps.iter().any(has_explicit_budget) || else_steps.iter().any(has_explicit_budget)
+        }
     }
 }
 
-fn max_timeout_in_steps(steps: &[EntryStep]) -> u32 {
-    steps.iter().map(nested_max_timeout).max().unwrap_or(0)
+fn contains_budgeted_loop(step: &EntryStep) -> bool {
+    match step {
+        EntryStep::Loop { .. } => has_explicit_budget(step),
+        EntryStep::If { then_steps, .. } => then_steps.iter().any(contains_budgeted_loop),
+        EntryStep::IfElse {
+            then_steps,
+            else_steps,
+            ..
+        } => {
+            then_steps.iter().any(contains_budgeted_loop)
+                || else_steps.iter().any(contains_budgeted_loop)
+        }
+        EntryStep::Retry {
+            steps,
+            fallback_steps,
+            ..
+        } => {
+            steps.iter().any(contains_budgeted_loop)
+                || fallback_steps.iter().any(contains_budgeted_loop)
+        }
+        EntryStep::AwaitUntil { on_each, .. } => on_each.iter().any(contains_budgeted_loop),
+        _ => false,
+    }
+}
+
+fn step_budget_ms(step: &EntryStep) -> u32 {
+    match step {
+        EntryStep::SetProp { timeout_ms, .. }
+        | EntryStep::SetPropRuntime { timeout_ms, .. }
+        | EntryStep::GetProp { timeout_ms, .. } => timeout_ms.unwrap_or(DEFAULT_OP_TIMEOUT_MS),
+        EntryStep::ReadEcho { timeout_ms, .. } => timeout_ms
+            .unwrap_or(DEFAULT_OP_TIMEOUT_MS)
+            .saturating_mul(2),
+        EntryStep::SendOp {
+            repeat, timeout_ms, ..
+        } => timeout_ms
+            .unwrap_or(DEFAULT_OP_TIMEOUT_MS)
+            .saturating_mul((*repeat).max(1)),
+        EntryStep::OpenChannel { .. } => DEFAULT_OP_TIMEOUT_MS,
+        EntryStep::CloseSession { .. } => DEFAULT_OP_TIMEOUT_MS.saturating_mul(2),
+        EntryStep::ReopenSession { .. } => DEFAULT_OP_TIMEOUT_MS.saturating_mul(3),
+        EntryStep::AwaitUntil { timeout_ms, .. } => (*timeout_ms).max(1),
+        EntryStep::If { then_steps, .. } => sum_step_budgets(then_steps),
+        EntryStep::IfElse {
+            then_steps,
+            else_steps,
+            ..
+        } => sum_step_budgets(then_steps).max(sum_step_budgets(else_steps)),
+        EntryStep::Retry {
+            steps,
+            fallback_steps,
+            max_attempts,
+            retry_delay_ms,
+            ..
+        } => {
+            let attempts = (*max_attempts).max(1);
+            let retries = attempts.saturating_sub(1);
+            sum_step_budgets(steps)
+                .saturating_mul(attempts)
+                .saturating_add(retry_delay_ms.saturating_mul(retries))
+                .saturating_add(sum_step_budgets(fallback_steps))
+        }
+        EntryStep::Loop { kind, .. } => match kind {
+            FfiLoopKind::ForEach { body, .. } | FfiLoopKind::Chunk { body, .. } => {
+                sum_step_budgets(body)
+            }
+        },
+    }
+}
+
+fn sum_step_budgets(steps: &[EntryStep]) -> u32 {
+    steps
+        .iter()
+        .fold(0_u32, |acc, step| acc.saturating_add(step_budget_ms(step)))
+}
+
+fn step_deadline_ms(step: &EntryStep) -> Option<u32> {
+    match step {
+        EntryStep::AwaitUntil { .. } => None,
+        EntryStep::SetProp { .. }
+        | EntryStep::SetPropRuntime { .. }
+        | EntryStep::GetProp { .. }
+        | EntryStep::ReadEcho { .. }
+        | EntryStep::SendOp { .. } => {
+            Some(leaf_wire_budget_ms(step).unwrap_or(DEFAULT_STEP_TIMEOUT_MS))
+        }
+        EntryStep::Loop { .. } => {
+            if has_explicit_budget(step) {
+                None
+            } else {
+                Some(DEFAULT_STEP_TIMEOUT_MS)
+            }
+        }
+        EntryStep::If { .. } | EntryStep::IfElse { .. } | EntryStep::Retry { .. } => {
+            if contains_budgeted_loop(step) {
+                None
+            } else if has_explicit_budget(step) {
+                Some(DEFAULT_STEP_TIMEOUT_MS.max(step_budget_ms(step)))
+            } else {
+                Some(DEFAULT_STEP_TIMEOUT_MS)
+            }
+        }
+        EntryStep::OpenChannel { .. }
+        | EntryStep::ReopenSession { .. }
+        | EntryStep::CloseSession { .. } => Some(DEFAULT_STEP_TIMEOUT_MS),
+    }
 }
 
 fn step_verb(step: &EntryStep) -> &'static str {

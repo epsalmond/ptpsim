@@ -778,8 +778,10 @@ consumers; the executor parses and verifies the returned matching frame. The
 executor uses the connection's declared command/event framing, including the
 standard PTP/IP `StartData`/`EndData` sequence, and races every pending
 transport call against that clock. An ordinary step has a 60-second aggregate
-budget in addition to the 10-second per-call backstop; `awaitUntil.timeoutMs`
-is its aggregate budget. A deadline drops the losing foreign future;
+budget in addition to the 10-second per-call backstop. Wire-operation steps
+declaring `timeoutMs` override the 10-second per-call backstop and scale their
+leaf or enclosing composite step deadline accordingly; `awaitUntil.timeoutMs`
+is its own aggregate budget. A deadline drops the losing foreign future;
 cancelling the whole exported future does the same. Socket reads may therefore
 remain pending indefinitely: consumers must not add a second semantic timeout
 or retry policy around them.

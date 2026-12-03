@@ -4254,3 +4254,824 @@ modes:
         ]
     );
 }
+
+enum ScriptedFrameReply {
+    Ok {
+        delay_ms: u64,
+        payload: Option<Vec<u8>>,
+    },
+    Response {
+        delay_ms: u64,
+        code: u16,
+    },
+    Hang,
+}
+
+struct ScriptedClockFrameTransport {
+    clock: Arc<Mutex<VirtualClockState>>,
+    replies: Mutex<VecDeque<ScriptedFrameReply>>,
+    pending_frames: Mutex<VecDeque<Vec<u8>>>,
+    next_txn: AtomicUsize,
+    last_txn: AtomicUsize,
+    last_op: AtomicUsize,
+}
+
+impl ScriptedClockFrameTransport {
+    fn new(clock: Arc<Mutex<VirtualClockState>>, replies: Vec<ScriptedFrameReply>) -> Self {
+        Self {
+            clock,
+            replies: Mutex::new(replies.into()),
+            pending_frames: Mutex::new(VecDeque::new()),
+            next_txn: AtomicUsize::new(1),
+            last_txn: AtomicUsize::new(0),
+            last_op: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PtpExecutorTransport for ScriptedClockFrameTransport {
+    async fn open_channel(&self, _role: SocketRole) -> Result<(), PtpTransportError> {
+        Ok(())
+    }
+
+    async fn reserve_transaction_id(&self) -> Result<u32, PtpTransportError> {
+        let txn = self.next_txn.fetch_add(1, Ordering::SeqCst);
+        self.last_txn.store(txn, Ordering::SeqCst);
+        Ok(txn as u32)
+    }
+
+    async fn send_command_frame(&self, frame: Vec<u8>) -> Result<(), PtpTransportError> {
+        if let Ok(PtpIpPacket::OperationRequest(req)) = protocol_primitives::usb_ptp::decode(&frame)
+        {
+            self.last_op.store(req.code as usize, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    async fn next_command_frame(&self) -> Result<Vec<u8>, PtpTransportError> {
+        if let Some(frame) = self.pending_frames.lock().unwrap().pop_front() {
+            return Ok(frame);
+        }
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(ScriptedFrameReply::Hang);
+        let txn = self.last_txn.load(Ordering::SeqCst) as u32;
+        let op = self.last_op.load(Ordering::SeqCst) as u16;
+        match reply {
+            ScriptedFrameReply::Ok { delay_ms, payload } => {
+                if delay_ms > 0 {
+                    VirtualClockTimer::schedule(Arc::clone(&self.clock), delay_ms, false).await;
+                }
+                let ok_frame = protocol_primitives::usb_ptp::encode(
+                    &PtpIpPacket::OperationResponse(ptp_core::OperationResponse {
+                        code: ptp_core::codes::resp::OK,
+                        transaction_id: txn,
+                        params: Vec::new(),
+                    }),
+                )
+                .expect("encode OK");
+                if let Some(bytes) = payload {
+                    let data_frame = protocol_primitives::usb_ptp::encode_data(op, txn, &bytes);
+                    self.pending_frames.lock().unwrap().push_back(ok_frame);
+                    Ok(data_frame)
+                } else {
+                    Ok(ok_frame)
+                }
+            }
+            ScriptedFrameReply::Response { delay_ms, code } => {
+                if delay_ms > 0 {
+                    VirtualClockTimer::schedule(Arc::clone(&self.clock), delay_ms, false).await;
+                }
+                let frame = protocol_primitives::usb_ptp::encode(&PtpIpPacket::OperationResponse(
+                    ptp_core::OperationResponse {
+                        code,
+                        transaction_id: txn,
+                        params: Vec::new(),
+                    },
+                ))
+                .expect("encode response");
+                Ok(frame)
+            }
+            ScriptedFrameReply::Hang => futures::future::pending().await,
+        }
+    }
+
+    async fn next_event_frame(&self, _event_code: u16) -> Result<Vec<u8>, PtpTransportError> {
+        unreachable!()
+    }
+
+    async fn close_command_channel(
+        &self,
+        _transport_close_frame: Option<Vec<u8>>,
+    ) -> Result<(), PtpTransportError> {
+        unreachable!()
+    }
+
+    async fn reopen_command_session(&self) -> Result<PtpSessionOpenResult, PtpTransportError> {
+        unreachable!()
+    }
+
+    async fn sleep(&self, ms: u32) -> Result<(), PtpTransportError> {
+        VirtualClockTimer::schedule(Arc::clone(&self.clock), u64::from(ms), true).await;
+        Ok(())
+    }
+}
+
+#[test]
+fn read_echo_and_repeated_send_op_scale_leaf_step_deadline() {
+    let yaml = r#"schema: camera-config/v1
+camera: { manufacturer: Test, model: MultiOpLeaf }
+properties:
+  "0xdf2a": { name: echoProp, type: u16, access: readWrite, initialValue: 7 }
+operations:
+  "0x1015": { name: GetDevicePropValue, connections: [legacy-app] }
+  "0x1016": { name: SetDevicePropValue, connections: [legacy-app] }
+  "0x902b": { name: RepeatOp, connections: [legacy-app] }
+connections:
+  legacy-app:
+    commandFraming: usb
+    eventFraming: usb
+    modes: [echo-mode, repeat-mode]
+    entries:
+      - to: echo-mode
+        steps:
+          - { readEcho: "0xdf2a", timeoutMs: 30000 }
+      - to: repeat-mode
+        steps:
+          - { sendOp: "0x902b", repeat: 4, timeoutMs: 20000 }
+modes:
+  echo-mode: {}
+  repeat-mode: {}
+"#;
+    let store = ConfigStore::from_bundle(yaml.into(), None).expect("manifest loads");
+
+    // ReadEcho with timeoutMs: 30000: 20 s read + 20 s write = 40 s succeeds (leaf cap 60 s).
+    let echo_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let echo_transport = Arc::new(ScriptedClockFrameTransport::new(
+        Arc::clone(&echo_clock),
+        vec![
+            ScriptedFrameReply::Ok {
+                delay_ms: 20_000,
+                payload: Some(7u16.to_le_bytes().to_vec()),
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 20_000,
+                payload: None,
+            },
+        ],
+    ));
+    let echo_outcome = drive_virtual_clock(
+        &echo_clock,
+        run_mode_entry(
+            Arc::clone(&store),
+            "legacy-app".into(),
+            None,
+            "echo-mode".into(),
+            echo_transport,
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect("readEcho 20s read + 20s write succeeds under timeoutMs: 30000");
+    assert_eq!(echo_outcome.steps_run, 1);
+    assert_eq!(echo_clock.lock().unwrap().now_ms, 40_000);
+
+    // SendOp with repeat: 4, timeoutMs: 20000: four 6 s replies (24 s total) succeed.
+    let repeat_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let repeat_transport = Arc::new(ScriptedClockFrameTransport::new(
+        Arc::clone(&repeat_clock),
+        (0..4)
+            .map(|_| ScriptedFrameReply::Ok {
+                delay_ms: 6_000,
+                payload: None,
+            })
+            .collect(),
+    ));
+    let repeat_outcome = drive_virtual_clock(
+        &repeat_clock,
+        run_mode_entry(
+            Arc::clone(&store),
+            "legacy-app".into(),
+            None,
+            "repeat-mode".into(),
+            repeat_transport,
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect("four 6s repeated sendOp replies succeed under timeoutMs: 20000");
+    assert_eq!(repeat_outcome.steps_run, 1);
+    assert_eq!(repeat_clock.lock().unwrap().now_ms, 24_000);
+
+    // SendOp with repeat: 4, timeoutMs: 20000 fails at 20,000 ms if one reply stalls.
+    let stall_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let stall_transport = Arc::new(ScriptedClockFrameTransport::new(
+        Arc::clone(&stall_clock),
+        vec![ScriptedFrameReply::Hang],
+    ));
+    let stall_error = drive_virtual_clock(
+        &stall_clock,
+        run_mode_entry(
+            store,
+            "legacy-app".into(),
+            None,
+            "repeat-mode".into(),
+            stall_transport,
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect_err("stalled repeated sendOp must fail at 20,000 ms");
+    assert!(matches!(
+        stall_error,
+        PtpExecutorError::StepFailed {
+            kind: ExecutorStepFailureKind::DeadlineExceeded,
+            ..
+        }
+    ));
+    assert_eq!(stall_clock.lock().unwrap().now_ms, 20_000);
+}
+
+#[test]
+fn get_prop_and_set_prop_runtime_respect_long_and_short_timeout_ms() {
+    let yaml = r#"schema: camera-config/v1
+camera: { manufacturer: Test, model: PropTimeouts }
+properties:
+  "0xdf01": { name: functionMode, type: u16, access: readWrite, initialValue: 0 }
+operations:
+  "0x1015": { name: GetDevicePropValue, connections: [legacy-app] }
+  "0x1016": { name: SetDevicePropValue, connections: [legacy-app] }
+connections:
+  legacy-app:
+    commandFraming: usb
+    eventFraming: usb
+    modes: [long-get, short-get]
+    entries:
+      - to: long-get
+        steps:
+          - { getProp: "0xdf01", timeoutMs: 30000 }
+      - to: short-get
+        steps:
+          - { getProp: "0xdf01", timeoutMs: 5000 }
+    actions:
+      keepalive:
+        mode: ""
+        initiator:
+          params: [targetMode]
+          steps:
+            - { setProp: "0xdf01", value: { runtime: targetMode }, timeoutMs: 30000 }
+      autofocusRelease:
+        mode: ""
+        initiator:
+          params: [targetMode]
+          steps:
+            - { setProp: "0xdf01", value: { runtime: targetMode }, timeoutMs: 5000 }
+modes:
+  long-get: {}
+  short-get: {}
+"#;
+    let store = ConfigStore::from_bundle(yaml.into(), None).expect("manifest loads");
+
+    // GetProp timeoutMs: 30000 waits past 10 s and succeeds at 15 s.
+    let long_get_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let long_get_transport = Arc::new(ScriptedClockFrameTransport::new(
+        Arc::clone(&long_get_clock),
+        vec![ScriptedFrameReply::Ok {
+            delay_ms: 15_000,
+            payload: Some(9u16.to_le_bytes().to_vec()),
+        }],
+    ));
+    let outcome = drive_virtual_clock(
+        &long_get_clock,
+        run_mode_entry(
+            Arc::clone(&store),
+            "legacy-app".into(),
+            None,
+            "long-get".into(),
+            long_get_transport,
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect("getProp timeoutMs: 30000 succeeds at 15 s");
+    assert_eq!(outcome.steps_run, 1);
+    assert_eq!(long_get_clock.lock().unwrap().now_ms, 15_000);
+
+    // GetProp timeoutMs: 5000 (< 10 s) times out at 5 s when silent.
+    let short_get_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let short_get_transport = Arc::new(ScriptedClockFrameTransport::new(
+        Arc::clone(&short_get_clock),
+        vec![ScriptedFrameReply::Hang],
+    ));
+    let error = drive_virtual_clock(
+        &short_get_clock,
+        run_mode_entry(
+            Arc::clone(&store),
+            "legacy-app".into(),
+            None,
+            "short-get".into(),
+            short_get_transport,
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect_err("getProp timeoutMs: 5000 times out at 5 s");
+    assert!(matches!(
+        error,
+        PtpExecutorError::StepFailed {
+            kind: ExecutorStepFailureKind::DeadlineExceeded,
+            ..
+        }
+    ));
+    assert_eq!(short_get_clock.lock().unwrap().now_ms, 5_000);
+
+    // SetPropRuntime timeoutMs: 30000 succeeds at 15 s.
+    let runtime_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let runtime_transport = Arc::new(ScriptedClockFrameTransport::new(
+        Arc::clone(&runtime_clock),
+        vec![ScriptedFrameReply::Ok {
+            delay_ms: 15_000,
+            payload: None,
+        }],
+    ));
+    let request = ActionInvocationRequest {
+        catalog_revision: store.action_catalog().revision,
+        action_id: "keepalive".into(),
+        connection: "legacy-app".into(),
+        mode: String::new(),
+        role: ActionRole::Initiator,
+        parameters: vec![ActionArgument {
+            name: "targetMode".into(),
+            value: ActionValue::U64 { value: 9 },
+        }],
+    };
+    let runtime_outcome = drive_virtual_clock(
+        &runtime_clock,
+        execute_initiator_action(
+            Arc::clone(&store),
+            request,
+            runtime_transport,
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+        ),
+    )
+    .expect("setPropRuntime timeoutMs: 30000 succeeds at 15 s");
+    assert_eq!(runtime_outcome.steps_run, 1);
+    assert_eq!(runtime_clock.lock().unwrap().now_ms, 15_000);
+
+    // SetPropRuntime timeoutMs: 5000 times out at 5 s when silent.
+    let short_runtime_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let short_runtime_transport = Arc::new(ScriptedClockFrameTransport::new(
+        Arc::clone(&short_runtime_clock),
+        vec![ScriptedFrameReply::Hang],
+    ));
+    let short_request = ActionInvocationRequest {
+        catalog_revision: store.action_catalog().revision,
+        action_id: "autofocusRelease".into(),
+        connection: "legacy-app".into(),
+        mode: String::new(),
+        role: ActionRole::Initiator,
+        parameters: vec![ActionArgument {
+            name: "targetMode".into(),
+            value: ActionValue::U64 { value: 9 },
+        }],
+    };
+    let short_error = drive_virtual_clock(
+        &short_runtime_clock,
+        execute_initiator_action(
+            store,
+            short_request,
+            short_runtime_transport,
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+        ),
+    )
+    .expect_err("setPropRuntime timeoutMs: 5000 times out at 5 s");
+    assert!(matches!(
+        short_error,
+        PtpExecutorError::StepFailed {
+            kind: ExecutorStepFailureKind::DeadlineExceeded,
+            ..
+        }
+    ));
+    assert_eq!(short_runtime_clock.lock().unwrap().now_ms, 5_000);
+}
+
+#[test]
+fn composite_step_budgets_cover_await_until_retry_sequential_if_and_loop() {
+    let yaml = r#"schema: camera-config/v1
+camera: { manufacturer: Test, model: CompositeBudgets }
+properties:
+  "0xdf01": { name: functionMode, type: u16, access: readWrite, initialValue: 0 }
+  "0xd209": { name: readyState, type: u16, access: readOnly, initialValue: 0 }
+operations:
+  "0x1007": { name: GetObjectHandles, connections: [legacy-app] }
+  "0x1015": { name: GetDevicePropValue, connections: [legacy-app] }
+  "0x1016": { name: SetDevicePropValue, connections: [legacy-app] }
+connections:
+  legacy-app:
+    commandFraming: usb
+    eventFraming: usb
+    modes: [if-await, retry-mode, if-sequential, loop-mode]
+    entries:
+      - to: if-await
+        steps:
+          - if:
+              slot: mode
+              equals: 1
+              then:
+                - awaitUntil:
+                    source: { poll: "0xd209" }
+                    until: { prop: "0xd209", eq: 1 }
+                    timeoutMs: 90000
+                    intervalMs: 25000
+      - to: retry-mode
+        steps:
+          - retry:
+              whenResponseCodes: ["0x2019"]
+              maxAttempts: 3
+              retryDelayMs: 1000
+              steps:
+                - { setProp: "0xdf01", value: 9, timeoutMs: 30000 }
+      - to: if-sequential
+        steps:
+          - if:
+              slot: mode
+              equals: 1
+              then:
+                - { setProp: "0xdf01", value: 5, timeoutMs: 40000 }
+                - { setProp: "0xdf01", value: 9, timeoutMs: 40000 }
+      - to: loop-mode
+        steps:
+          - sendOp: "0x1007"
+            captures: [{ bind: handles, as: ptpU32Array }]
+          - loop:
+              forEach:
+                in: handles
+                bind: handle
+                body:
+                  - { setProp: "0xdf01", value: 9, timeoutMs: 30000 }
+modes:
+  if-await: {}
+  retry-mode: {}
+  if-sequential: {}
+  loop-mode: {}
+"#;
+    let store = ConfigStore::from_bundle(yaml.into(), None).expect("manifest loads");
+
+    // 1. If wrapping AwaitUntil { timeoutMs: 90000 } succeeds at 75 s (past 60 s).
+    let await_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let await_transport = Arc::new(ScriptedClockFrameTransport::new(
+        Arc::clone(&await_clock),
+        vec![
+            ScriptedFrameReply::Ok {
+                delay_ms: 0,
+                payload: Some(0u16.to_le_bytes().to_vec()),
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 0,
+                payload: Some(0u16.to_le_bytes().to_vec()),
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 0,
+                payload: Some(0u16.to_le_bytes().to_vec()),
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 0,
+                payload: Some(1u16.to_le_bytes().to_vec()),
+            },
+        ],
+    ));
+    let await_outcome = drive_virtual_clock(
+        &await_clock,
+        run_mode_entry(
+            Arc::clone(&store),
+            "legacy-app".into(),
+            None,
+            "if-await".into(),
+            await_transport,
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            vec![PtpRuntimeValue {
+                key: "mode".into(),
+                value: 1,
+            }],
+        ),
+    )
+    .expect("if wrapping awaitUntil 90s must not clip at 60s");
+    assert_eq!(await_outcome.steps_run, 2);
+    assert_eq!(await_clock.lock().unwrap().now_ms, 75_000);
+
+    // 2. Retry (maxAttempts: 3, retryDelayMs: 1000) wrapping setProp { timeoutMs: 30000 }
+    //    succeeds on attempt 3 after two 25 s 0x2019 responses (77 s total).
+    let retry_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let retry_transport = Arc::new(ScriptedClockFrameTransport::new(
+        Arc::clone(&retry_clock),
+        vec![
+            ScriptedFrameReply::Response {
+                delay_ms: 25_000,
+                code: ptp_core::codes::resp::DEVICE_BUSY,
+            },
+            ScriptedFrameReply::Response {
+                delay_ms: 25_000,
+                code: ptp_core::codes::resp::DEVICE_BUSY,
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 25_000,
+                payload: None,
+            },
+        ],
+    ));
+    let retry_outcome = drive_virtual_clock(
+        &retry_clock,
+        run_mode_entry(
+            Arc::clone(&store),
+            "legacy-app".into(),
+            None,
+            "retry-mode".into(),
+            retry_transport,
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect("retry budget covers 3 attempts + retry delays (77s total)");
+    assert_eq!(retry_outcome.steps_run, 2);
+    assert_eq!(retry_clock.lock().unwrap().now_ms, 77_000);
+
+    // 3. If wrapping two sequential setProp { timeoutMs: 40000 } taking 35 s each (70 s total).
+    let seq_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let seq_transport = Arc::new(ScriptedClockFrameTransport::new(
+        Arc::clone(&seq_clock),
+        vec![
+            ScriptedFrameReply::Ok {
+                delay_ms: 35_000,
+                payload: None,
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 35_000,
+                payload: None,
+            },
+        ],
+    ));
+    let seq_outcome = drive_virtual_clock(
+        &seq_clock,
+        run_mode_entry(
+            Arc::clone(&store),
+            "legacy-app".into(),
+            None,
+            "if-sequential".into(),
+            seq_transport,
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            vec![PtpRuntimeValue {
+                key: "mode".into(),
+                value: 1,
+            }],
+        ),
+    )
+    .expect("sequential 40s steps inside if succeed in 70s total");
+    assert_eq!(seq_outcome.steps_run, 3);
+    assert_eq!(seq_clock.lock().unwrap().now_ms, 70_000);
+
+    // 4. Loop over 3 items wrapping setProp { timeoutMs: 30000 } taking 25 s each (75 s total).
+    let mut handles_payload = Vec::new();
+    handles_payload.extend_from_slice(&3u32.to_le_bytes());
+    for handle in [1u32, 2, 3] {
+        handles_payload.extend_from_slice(&handle.to_le_bytes());
+    }
+    let loop_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let loop_transport = Arc::new(ScriptedClockFrameTransport::new(
+        Arc::clone(&loop_clock),
+        vec![
+            ScriptedFrameReply::Ok {
+                delay_ms: 0,
+                payload: Some(handles_payload),
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 25_000,
+                payload: None,
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 25_000,
+                payload: None,
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 25_000,
+                payload: None,
+            },
+        ],
+    ));
+    let loop_outcome = drive_virtual_clock(
+        &loop_clock,
+        run_mode_entry(
+            store,
+            "legacy-app".into(),
+            None,
+            "loop-mode".into(),
+            loop_transport,
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect("3-iteration loop of 25s steps under timeoutMs: 30000 succeeds in 75s");
+    assert_eq!(loop_outcome.steps_run, 5);
+    assert_eq!(loop_clock.lock().unwrap().now_ms, 75_000);
+}
+
+struct VirtualClockTxnTransport {
+    clock: Arc<Mutex<VirtualClockState>>,
+    reply_delay_ms: Option<u64>,
+    calls: Mutex<Vec<(u16, Vec<u32>, u32)>>,
+}
+
+impl VirtualClockTxnTransport {
+    fn new(clock: Arc<Mutex<VirtualClockState>>, reply_delay_ms: Option<u64>) -> Self {
+        Self {
+            clock,
+            reply_delay_ms,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PtpTransactionTransport for VirtualClockTxnTransport {
+    async fn execute(
+        &self,
+        opcode: u16,
+        params: Vec<u32>,
+        _data_out: Option<Vec<u8>>,
+        timeout_ms: u32,
+    ) -> Result<PtpTransactionResult, PtpTransactionError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((opcode, params, timeout_ms));
+        match self.reply_delay_ms {
+            Some(delay_ms) => {
+                VirtualClockTimer::schedule(Arc::clone(&self.clock), delay_ms, false).await;
+                Ok(PtpTransactionResult {
+                    response_code: ptp_core::codes::resp::OK,
+                    params: Vec::new(),
+                    data_in: None,
+                })
+            }
+            None => futures::future::pending().await,
+        }
+    }
+
+    async fn read_partial_object(
+        &self,
+        _handle: u32,
+        _offset: u64,
+        _length: u32,
+        _timeout_ms: u32,
+    ) -> Result<Vec<u8>, PtpTransactionError> {
+        unreachable!()
+    }
+
+    async fn next_event(
+        &self,
+        _event_code: u16,
+    ) -> Result<PtpTransactionEvent, PtpTransactionError> {
+        unreachable!()
+    }
+
+    async fn shutdown(&self) -> Result<(), PtpTransactionError> {
+        Ok(())
+    }
+
+    async fn sleep(&self, ms: u32) -> Result<(), PtpTransactionError> {
+        VirtualClockTimer::schedule(Arc::clone(&self.clock), u64::from(ms), true).await;
+        Ok(())
+    }
+}
+
+#[test]
+fn transaction_seam_virtual_clock_enforces_long_and_short_step_timeout_ms() {
+    let yaml = r#"schema: camera-config/v1
+camera: { manufacturer: Test, model: TxnVirtualClock }
+properties:
+  "0xdf01": { name: functionMode, type: u16, access: readWrite, initialValue: 0 }
+operations:
+  "0x1016": { name: SetDevicePropValue, connections: [daemon-link] }
+connections:
+  daemon-link:
+    kind: usb
+    session: { ownership: daemonAttached }
+    modes: [long-mode, short-mode]
+    entries:
+      - to: long-mode
+        steps:
+          - { setProp: "0xdf01", value: 9, timeoutMs: 30000 }
+      - to: short-mode
+        steps:
+          - { setProp: "0xdf01", value: 9, timeoutMs: 5000 }
+modes:
+  long-mode: {}
+  short-mode: {}
+"#;
+    let store = ConfigStore::from_bundle(yaml.into(), None).expect("manifest loads");
+
+    // Delayed reply at 15 s succeeds under timeoutMs: 30000.
+    let ok_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let ok_transport = Arc::new(VirtualClockTxnTransport::new(
+        Arc::clone(&ok_clock),
+        Some(15_000),
+    ));
+    let outcome = drive_virtual_clock(
+        &ok_clock,
+        run_mode_entry_txn(
+            Arc::clone(&store),
+            "daemon-link".into(),
+            None,
+            "long-mode".into(),
+            ok_transport.clone(),
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect("txn execute reply at 15s succeeds under timeoutMs: 30000");
+    assert_eq!(outcome.steps_run, 1);
+    assert_eq!(ok_clock.lock().unwrap().now_ms, 15_000);
+    assert_eq!(
+        *ok_transport.calls.lock().unwrap(),
+        vec![(0x1016, vec![0xdf01], 30_000)]
+    );
+
+    // Stalled execute under timeoutMs: 30000 fails at 30,000 ms via sleep.
+    let long_stall_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let long_stall_transport = Arc::new(VirtualClockTxnTransport::new(
+        Arc::clone(&long_stall_clock),
+        None,
+    ));
+    let long_error = drive_virtual_clock(
+        &long_stall_clock,
+        run_mode_entry_txn(
+            Arc::clone(&store),
+            "daemon-link".into(),
+            None,
+            "long-mode".into(),
+            long_stall_transport,
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect_err("stalled txn execute must time out at 30,000 ms");
+    assert!(matches!(
+        long_error,
+        PtpExecutorError::StepFailed {
+            kind: ExecutorStepFailureKind::DeadlineExceeded,
+            ref detail,
+            ..
+        } if detail.contains("30000ms")
+    ));
+    assert_eq!(long_stall_clock.lock().unwrap().now_ms, 30_000);
+
+    // Stalled execute under short timeoutMs: 5000 (< 10 s) fails at 5,000 ms.
+    let short_stall_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let short_stall_transport = Arc::new(VirtualClockTxnTransport::new(
+        Arc::clone(&short_stall_clock),
+        None,
+    ));
+    let short_error = drive_virtual_clock(
+        &short_stall_clock,
+        run_mode_entry_txn(
+            store,
+            "daemon-link".into(),
+            None,
+            "short-mode".into(),
+            short_stall_transport.clone(),
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect_err("stalled txn execute under timeoutMs: 5000 must time out at 5,000 ms");
+    assert!(matches!(
+        short_error,
+        PtpExecutorError::StepFailed {
+            kind: ExecutorStepFailureKind::DeadlineExceeded,
+            ref detail,
+            ..
+        } if detail.contains("5000ms")
+    ));
+    assert_eq!(short_stall_clock.lock().unwrap().now_ms, 5_000);
+    assert_eq!(
+        *short_stall_transport.calls.lock().unwrap(),
+        vec![(0x1016, vec![0xdf01], 5_000)]
+    );
+}

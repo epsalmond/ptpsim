@@ -1795,20 +1795,30 @@ clock. Ordinary steps also have a 60-second aggregate budget, preventing a
 multi-phase or repeated verb from restarting the backstop indefinitely.
 Wire-operation steps (`setProp`, `getProp`, `readEcho`, and `sendOp`) accept
 an optional `timeoutMs` (`u32`, `> 0`) field that overrides the default
-10,000 ms per-operation transport deadline and the leaf step deadline for
-operations that may wait on on-camera confirmation or slow mode transitions.
-Manifest load rejects `timeoutMs: 0` and rejects `timeoutMs` on `awaitUntil`,
-`if`, `retry`, `loop`, `openChannel`, `closeSession`, and `reopenSession`.
-For composite steps (`if`, `retry`, `loop`), the aggregate step deadline is
-`max(60_000 ms, nested_max_timeout)` so an enclosing wrapper does not clip a
-nested wire-operation step declaring `timeoutMs > 60_000`, while ordinary
-steps without `timeoutMs` keep the 60-second aggregate budget. Connection
-setup (`connect_timeout`), `awaitUntil.timeoutMs`, and `retry` delay budgets
-remain separate: `awaitUntil.timeoutMs` is its own aggregate budget and covers
-event receipt, post-event polling, `onEach`, and interval sleeps. The default
-10-second per-call backstop applies where the manifest has no explicit budget.
-Losing or cancelling the race drops the foreign future, and an active semantic
-activity terminates exactly once as failed or cancelled.
+10,000 ms per-operation transport deadline for operations that may wait on
+on-camera confirmation or slow mode transitions. Manifest load rejects
+`timeoutMs: 0` and rejects `timeoutMs` on `awaitUntil`, `if`, `retry`, `loop`,
+`openChannel`, `closeSession`, and `reopenSession`. When a leaf wire step
+declares `timeoutMs`, its leaf step deadline is `timeoutMs` for `setProp` and
+`getProp`, `2 * timeoutMs` for `readEcho` (read then write), and
+`max(1, repeat) * timeoutMs` for `sendOp`. Whole-object streaming actions
+(`run_streaming_action`) apply the step's `timeoutMs` as their per-I/O
+deadline in place of the 10-second default. For composite steps (`if`,
+`retry`, `loop`), when no nested step declares `timeoutMs` or `awaitUntil`,
+the 60-second aggregate budget applies unchanged. When a composite step
+contains an explicit `timeoutMs` or `awaitUntil`, `if` sums sequential step
+budgets in each branch (taking the longer branch for `if`/`else`), `retry`
+multiplies its attempt body budget by `maxAttempts` and adds
+`(maxAttempts - 1) * retryDelayMs` plus any `fallback` budget, and `loop`
+scales its body budget by the runtime iteration count, each with 60,000 ms as
+a floor; an outer composite wrapping a budgeted `loop` defers to the loop and
+inner step deadlines. Connection setup (`connect_timeout`),
+`awaitUntil.timeoutMs`, and `retry` delay budgets remain separate:
+`awaitUntil.timeoutMs` is its own aggregate budget and covers event receipt,
+post-event polling, `onEach`, and interval sleeps. The default 10-second
+per-call backstop applies where the manifest has no explicit budget. Losing or
+cancelling the race drops the foreign future, and an active semantic activity
+terminates exactly once as failed or cancelled.
 
 Standard PTP/IP data-out uses `StartData` followed by `EndData`; data-in must
 finish with `EndData` and match the declared total length. Scalar property
@@ -2326,9 +2336,8 @@ owns. The executor supplies `timeout_ms` from the wire-operation step's manifest
 `timeoutMs` override (`10_000 ms` default when absent; §11.24 rules apply)
 and races the call against the same deadline. Connection setup
 (`connect_timeout`), `awaitUntil.timeoutMs`, `retry` delay budgets, and the
-step aggregate (`timeoutMs` on a leaf wire step or
-`max(60_000 ms, nested_max_timeout)` on a composite step) remain separate
-executor-owned budgets raced against `sleep`.
+step aggregate (leaf scaled `timeoutMs` or composite budget under §11.24)
+remain separate executor-owned budgets raced against `sleep`.
 
 **Executor entry points.**
 
