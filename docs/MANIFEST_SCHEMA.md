@@ -339,9 +339,9 @@ body is handled only when its stable kind equals `whenFailure`; unrelated
 failures escape unchanged. On a selected failure, `onFailure` runs before
 `retryWhen` is evaluated, so it may capture the diagnostic value used by the
 predicate. A missing predicate field is an error. A false predicate or an
-exhausted `maxAttempts` rethrows the selected body failure with only the named
-`failureContext` values attached. A true predicate with attempts remaining
-sleeps for `retryDelayMs`, then reruns `steps`. `maxAttempts` includes the
+exhausted `maxAttempts` rethrows the selected body failure, preserving its
+context and adding the named `failureContext` values. A true predicate with
+attempts remaining sleeps for `retryDelayMs`, then reruns `steps`. `maxAttempts` includes the
 first attempt and must be at least one. The outer step report's `attempts`
 counts retries consumed (zero on the first attempt); nested steps retain their
 own reports. `onFailure` is
@@ -597,6 +597,7 @@ condition vocabulary.
     captureAs: wholePayload         # optional whole value → scope (hex), per iteration
     until: { wifiStatus: { eq: 1 } } # a Predicate over scope (the `if:` vocabulary)
     failWhen: { wifiStatus: { eq: 0 } } # optional terminal rejection
+    rejectionReason: launch_declined   # optional semantic identifier
     failureEvidence:                  # optional compound rejection proof
       steps:
         - bleRead: { gatt: failureDetail, encoding: u16-le, captureAs: failureDetail, tolerant: true }
@@ -629,10 +630,20 @@ before those steps, preventing a tolerated probe failure from reusing stale
 evidence. The failure becomes `ConditionRejected` only if `when` matches after
 the probe; otherwise observation continues. This models compound rejection
 evidence without teaching the engine any manufacturer-specific state values.
+
 For a notify source, those evidence steps cannot read the source characteristic,
 including through nested control flow. Callback transports cannot distinguish
 that read response from a racing notification, so compound evidence must come
 from a separate characteristic.
+
+An optional `rejectionReason` names the confirmed rejection with a
+lowercase snake-case identifier starting with a letter. Use ASCII lowercase
+letters, digits, and single underscores between segments. It requires
+`failWhen`. A terminal `ConditionRejected` exposes that literal under
+`rejectionReason` in its failure context. The reason is absent if `until`
+wins, if the await times out, or if an operation fails. It adds no captures to
+the exported context.
+`retry.failureContext` reserves the `rejectionReason` key for this declaration.
 
 A notify source cannot combine `seedRead: true` with `failWhen`. Callback APIs
 such as CoreBluetooth deliver read responses and notifications through the

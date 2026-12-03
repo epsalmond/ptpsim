@@ -2288,6 +2288,115 @@ fn nikon_lss_executor_rejects_malformed_configuration_lengths() {
     }
 }
 
+#[test]
+fn legacy_wifi_ap_exports_only_confirmed_rejection_reason() {
+    let index = ResolvedManufacturerIndex::from_yaml(&data("fuji/index.yaml")).unwrap();
+    let ble = index
+        .models
+        .iter()
+        .find(|model| model.id == "xa7")
+        .unwrap()
+        .ble
+        .as_ref()
+        .unwrap();
+    let ap_state = uuid(ble, "apState");
+    let launch = uuid(ble, "functionLaunchRequest");
+    let ssid = uuid(ble, "cameraSSIDNameString");
+    let pairing_key = uuid(ble, "pairingKey");
+    let cases = [
+        (
+            Some(&[3, 0][..]),
+            ExecutorStepFailureKind::ConditionRejected,
+        ),
+        (Some(&[0, 0][..]), ExecutorStepFailureKind::DeadlineExceeded),
+        (Some(&[3][..]), ExecutorStepFailureKind::DeadlineExceeded),
+        (None, ExecutorStepFailureKind::Other),
+    ];
+    for (value, expected_kind) in cases {
+        let mut responder = BleResponder::new([
+            ap_state.clone(),
+            launch.clone(),
+            ssid.clone(),
+            pairing_key.clone(),
+        ]);
+        if let Some(value) = value {
+            responder = responder.serve_read(&ap_state, value);
+        }
+        let transport = Arc::new(ResponderTransport::new(responder));
+        // Park the first poll interval so the deadline wins after the first read.
+        let (_advance, pause) = oneshot::channel();
+        *transport.held_sleep.lock().unwrap() = Some((1000, pause));
+        let error = block_on(run_establishment_with_wifi_join_expiry(
+            store(),
+            "xa7:legacy-app".into(),
+            transport.clone(),
+            Arc::new(Recorder::default()),
+            Arc::new(ActivityRecorder::default()),
+            vec![
+                KeyValue {
+                    key: "pairingKeyBytes".into(),
+                    value: "01020304".into(),
+                },
+                KeyValue {
+                    key: "apState".into(),
+                    value: "3".into(),
+                },
+                KeyValue {
+                    key: "apStateRaw".into(),
+                    value: "0300".into(),
+                },
+                KeyValue {
+                    key: "privateValue".into(),
+                    value: "private".into(),
+                },
+            ],
+            vec![],
+            vec![KeyValue {
+                key: "launchMode".into(),
+                value: "4".into(),
+            }],
+        ))
+        .expect_err("no case starts a manually requested access point");
+        let ExecutorError::StepFailed { kind, context, .. } = error else {
+            panic!("unexpected error: {error}");
+        };
+        assert_eq!(kind, expected_kind, "AP read {value:?}");
+        if kind == ExecutorStepFailureKind::ConditionRejected {
+            assert_eq!(
+                context,
+                [KeyValue {
+                    key: "rejectionReason".into(),
+                    value: "reserved_image_transfer".into(),
+                }]
+            );
+        } else {
+            assert!(context.iter().all(|entry| entry.key == "observed"));
+        }
+        let log = Arc::try_unwrap(transport).ok().unwrap().into_log();
+        assert_eq!(
+            log.iter()
+                .filter(|event| matches!(event, BleEvent::Write { uuid, .. } if uuid == &launch))
+                .count(),
+            1,
+            "a rejected launch must not be replayed"
+        );
+        assert!(
+            !log.iter()
+                .any(|event| matches!(event, BleEvent::Read { uuid } if uuid != &ap_state)),
+            "the rejection does not read another characteristic"
+        );
+        if kind == ExecutorStepFailureKind::ConditionRejected {
+            assert_eq!(
+                log.iter()
+                    .filter(|event| matches!(event, BleEvent::Read { .. }))
+                    .count(),
+                1,
+                "one AP state observation is sufficient"
+            );
+        }
+    }
+}
+
 fn legacy_client_wait_launch() -> (
     Arc<ResponderTransport>,
     ObservedEstablishmentOutcome,

@@ -709,7 +709,10 @@ families:
                 capture: { at: 0, length: 2, encoding: u16-le, name: apState }
                 captureAs: apStateRaw
                 until: { apState: { eq: "1" } }
-                failWhen: { apState: { eq: "3" } }
+                # The whole-value capture is refreshed even on an invalid
+                # payload. An earlier decoded AP state cannot decide rejection.
+                failWhen: { apStateRaw: { eq: "0300" } }
+                rejectionReason: reserved_image_transfer
                 timeoutMs: 45000
                 intervalMs: 1000
             - bleRead: { gatt: cameraSSIDNameString, encoding: utf8-cstring, captureAs: ssid }

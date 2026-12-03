@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use camera_config::index::eval;
+use camera_config::index::types::AWAIT_REJECTION_REASON_KEY;
 use camera_config::index::{
     AcquireSource, AwaitSource, BleAwaitUntilStep, BleNotifyUntil, BleWriteChunkStep, CccdMode,
     Encoding, NotifyCapture, PredicateOp, RetryFailureKind, Step, StepValue,
@@ -1284,13 +1285,11 @@ fn run_step(ctx: &mut WalkCtx<'_>, step: &Step, here: &str) -> Result<(), WalkEr
                             predicate_holds(actual, s.retry_when.op, &s.retry_when.value);
                         attempts += 1;
                         if !should_retry || attempts >= s.max_attempts {
-                            body_error.context = s
-                                .failure_context
-                                .iter()
-                                .filter_map(|key| {
+                            body_error
+                                .context
+                                .extend(s.failure_context.iter().filter_map(|key| {
                                     ctx.scope.get(key).map(|value| (key.clone(), value.clone()))
-                                })
-                                .collect();
+                                }));
                             return Err(body_error);
                         }
                     }
@@ -1454,7 +1453,11 @@ fn run_await_until(
                         predicate.value,
                         evidence
                     ),
-                    context: BTreeMap::new(),
+                    context: s
+                        .rejection_reason
+                        .iter()
+                        .map(|reason| (AWAIT_REJECTION_REASON_KEY.to_string(), reason.clone()))
+                        .collect(),
                 });
             }
         }
