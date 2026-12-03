@@ -15,6 +15,9 @@ use cc::parse_hex_code;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+mod ble_notification;
+pub use ble_notification::{BleLocalDateTime, BleNotificationWrite};
+
 pub mod executor;
 pub use executor::{
     run_ble_action, run_establishment, run_post_exit_readiness, BleExecutorTransport,

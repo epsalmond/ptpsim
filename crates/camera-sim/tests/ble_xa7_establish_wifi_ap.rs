@@ -459,12 +459,10 @@ fn registration_subscribes_only_to_cccd_characteristics_and_skips_ssid() {
 /// cue that no evidence supports.
 #[test]
 fn no_client_traffic_changes_simulated_registration_state() {
-    // The legacy vendor mobile app's local-time characteristic. The manifest
-    // declares no GATT key for it because it performs no time write.
-    const LOCAL_TIME: &str = "B9BFD37F-CCAD-4D36-A1EE-018E792B3EDF";
     let view = xa7();
     let ble = view.ble.as_ref().unwrap();
-    let mut responder = registration_responder_with(ble, &[], &[], &[LOCAL_TIME]);
+    let local_time = uuid(ble, "localDateTime");
+    let mut responder = registration_responder_with(ble, &[], &[], &[&local_time]);
 
     let first = walk_registration(&registration_steps(ble), &mut responder)
         .expect("registration completes");
@@ -477,7 +475,7 @@ fn no_client_traffic_changes_simulated_registration_state() {
     let name = uuid(ble, "deviceNameString");
     let serial = uuid(ble, "protectedSerialString");
     responder
-        .write(LOCAL_TIME, &[0xEA, 0x07, 11, 24, 12, 0, 0])
+        .write(&local_time, &[0xEA, 0x07, 11, 24, 12, 0, 0])
         .expect("time write accepted");
     responder
         .write(&name, b"host\0")

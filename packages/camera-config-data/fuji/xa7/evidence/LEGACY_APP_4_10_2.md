@@ -2,11 +2,9 @@
 
 ## Scope
 
-This document records how the legacy vendor mobile app, version 4.10.2,
-connects to an X-A7. It comes from analysis of the app's code. Statements
-describe what the app does, not what the camera requires. This reduction
-uses no capture of this app with an X-A7. Where the analysis does not state
-something, this document says it is unknown.
+This document records the legacy vendor mobile app 4.10.2 Build 48 behavior
+and separately identified X-A7 hardware observations. The hardware
+observations come from other clients.
 
 ## Discovery
 
@@ -45,14 +43,13 @@ Fresh pairing and saved-key reconnect run the same queue:
    (`BF6DC9CF-3606-4EC9-A4C8-D77576E93EA4`) first with indication (`02 00`),
    followed by AP state (`02 00`), transfer state (`02 00`), date sync
    (`01 00` notification), location sync (`01 00`), and firmware state
-   (`02 00`, only when discovered). On X-A7 hardware (firmware 1.33), GATT
-   discovery established that SSID is read-only with no `0x2902` CCCD
-   descriptor, so the app skips it under its missing-descriptor rule below
-   rather than subscribing to it. Exactly five characteristics in that service
-   expose a `0x2902` descriptor directly after their value: AP state, transfer
+   (`02 00`, only when discovered). X-A7 GATT discovery and firmware 1.33
+   analysis established that SSID is read-only with no `0x2902` CCCD descriptor.
+   The app's missing-descriptor rule skips it. Exactly five characteristics in
+   that service expose a `0x2902` descriptor directly after their value: AP state, transfer
    state, date sync, location sync, and firmware state. A hardware run on an
-   X-A7 that skipped SSID and enabled four of those CCCDs in the app's order
-   completed pairing ("Pairing complete") (#622).
+   X-A7 that skipped SSID, enabled four of those CCCDs, and answered the date
+   sync request reached "Pairing complete" (#606, #622).
 7. When the last descriptor callback finds the CCCD queue empty, the app marks
    the link ready. In parallel it reads AP state, then transfer state. Ready
    does not wait for those two reads.
@@ -164,9 +161,10 @@ reads no passphrase or BSSID.
 
 ## Pairing-screen cue
 
-Unknown. Which event ends the camera's pairing screen is camera firmware logic
-and cannot be determined from the app. The app sends no ready message on the
-wire.
+The event that ends the camera's pairing screen remains unisolated. The app
+sends no ready message on the wire. The November 30 run reached "Pairing
+complete" after four CCCD enables and a date response. The same run did not
+withhold the response after the fourth enable.
 
 A field run on an X-A7 sent the second name write, the CCCD sequence, and the
 AP-state and transfer-state reads. The camera stayed on its pairing screen.
@@ -175,16 +173,85 @@ camera went back to keyed pairing adverts. Reading the serial three times at
 5 s intervals kept the link up, but the camera stayed on its pairing screen.
 That run sent no time write and made no GATT `2A00` read. See #355.
 
+## Date sync
+
+In the legacy app 4.10.2 Build 48, `BTCamera`'s `onCharacteristicChanged`
+reads `F9150137-5D40-4801-A8DC-F7FC5B01DA50` as an unsigned 16-bit integer at
+offset zero. Value 1 queues a response. `BTCamera.setChDateTime` looks up
+`B9BFD37F-CCAD-4D36-A1EE-018E792B3EDF` in the current-time service
+`E872B11F-D526-4AE1-9BB4-89A99D48FA59` and samples the phone's local clock.
+`BTCamera.DateTime.setCurrentTime` adds 1 to `Calendar.MONTH` and selects
+`Calendar.HOUR_OF_DAY`. `getByteArrayDateTime` writes the low and high bytes
+of the year followed by single bytes for month (January = 1), day, hour,
+minute, and second. The analyzed APK has SHA-256
+`09286ea48ebe6fbf5edfc812cc5d3ebab1960baec8f702fae2a77152663821aa`.
+
+On November 30, 2026, raw ATT and HCI runs on an X-A7 of unread firmware
+revision confirmed date state as NOTIFY with a `0x2902` descriptor and the
+current-time characteristic as write-only. The camera sent `01 00` about
+22 ms after the fourth CCCD enable (AP state, transfer state, date sync,
+location sync). It returned an ATT Write Response for the 7-byte date. The
+camera then showed "Pairing complete", advertised keyless, and asked whether
+to set the date from the phone. The pairing write used a time eight hours
+ahead of the camera. The camera clock did not change.
+
+Accepting the date prompt generated a second `01 00`. With the response
+withheld at that prompt, the body showed "Cannot set datetime". Enabling
+smartphone sync on a later connection generated date and location `01 00`
+together and the date write received an ATT Write Response. On subsequent
+paired connections both signals arrived just after the fourth enable. Paired
+device count was zero in the runs until the body had finished its pairing
+screens and been power-cycled. It then read one. See [the November 30 hardware
+record](https://github.com/epsalmond/ptpsim/issues/606#issuecomment-7289517815).
+
+The pairing and saved-key reconnect plans declare a response to every exact
+`01 00` notification on that connection. The host supplies fresh local time
+for each request. The response has no registration confirmation semantics.
+
+## Remaining hardware capture
+
+Use an authorized X-A7 and record its exact firmware, its starting pairing
+and clock settings, and the client version. Retain a Bluetooth HCI trace,
+video of the camera display, and an independent advertisement log on a shared
+timebase. Record the keyed advert, discovered GATT properties and descriptors,
+CCCD acknowledgements, every date request/write/response, camera prompts,
+paired-device count reads, and link closure. Reduce identifiers and pairing
+keys before sharing the trace.
+
+1. Follow the fresh-pair sequence with the unmodified legacy Android app
+   4.10.2 Build 48. Timestamp the body leaving pairing UI and any confirmation prompted by
+   the body. Disconnect, identify a keyless advert for the same camera, and
+   capture the app replaying the saved key and reconnecting without returning
+   to pairing mode. Compare the packets immediately before and after the UI
+   and advertisement changes. These observations diagnose which wire cue can
+   confirm registration (#355).
+2. Use matching fresh-pair raw ATT runs on that firmware. Write the key, phone
+   name, and protocol version, then enable AP and transfer indications and
+   date and location notifications, in order. Use identical starting state,
+   traffic, and observation window in both runs. Observe until the pairing UI
+   times out or reaches a recorded observation cap. Respond to the first `01 00`
+   in one run and withhold the first date write in the other. Until that
+   outcome is recorded, do not answer a later prompt in either run. Compare
+   UI exit and keyless adverts between arms. This controls for the fourth
+   CCCD enable. Keep any later response and paired-count checks separately
+   timestamped. A Write Response establishes ATT acceptance of the payload.
+3. After pairing, record the running clock in the camera's date setting.
+   Trigger a fresh date request with the camera's smartphone-sync prompt or
+   setting. In the responding arm, send a date distinguishable from that
+   baseline in both month and time, using a day valid in each candidate month.
+   Use a value for which the 0-based and 1-based interpretations are both
+   possible, and record the phone's local date/time and zone. Read the actual
+   date and time displayed on the body after the response and again after
+   reconnect or power cycle. Run a separate withheld-response control with the
+   same starting state and prompt. Restore the starting settings and correct
+   local clock when the authorized test permits. The observed clock change
+   distinguishes the accepted month interpretation from a write that leaves
+   the clock untouched (#606).
+
 ## Not modelled
 
 The manifest does not perform these app behaviors.
 
-- **Date sync.** When a date-sync-state notification carries value 1, the app
-  queues a 7-byte local-time write to `B9BFD37F-CCAD-4D36-A1EE-018E792B3EDF`
-  (current-time service `E872B11F-D526-4AE1-9BB4-89A99D48FA59`): `u16-le` year,
-  then one byte each for month, day, hour, minute, and second. The analysis
-  does not state whether the month is 0-based or 1-based, or the width of the
-  date-sync notification. Whether an X-A7 sends this notification is unknown.
 - **Location sync.** When a location-sync-state notification carries value 1,
   the app looks for a location fix younger than 2 hours, waiting at most 10 s.
   With a fix it writes 23 bytes to `0F36EC14-29E5-411A-A1B6-64EE8383F090`.
@@ -220,9 +287,9 @@ step in the app.
   `2A25` read starts bonding, both values are persisted, and the SSID drives
   the Wi-Fi join.
 - **No SSID subscribe.** Legacy app 4.10.2's static CCCD queue lists SSID
-  first and skips it at runtime when no `0x2902` descriptor is present. On
-  X-A7 hardware (firmware 1.33), SSID is read-only with no `0x2902` descriptor,
-  so the manifest omits the SSID subscribe step and subscribes only to the five
+  first and skips it at runtime when no `0x2902` descriptor is present. X-A7
+  GATT discovery and firmware 1.33 analysis found that SSID is read-only with
+  no `0x2902` descriptor, so the manifest subscribes only to the five
   characteristics in that service that expose a `0x2902` descriptor (#622).
 - **AP-state subscribe.** Strict, unlike a single CCCD in the app: the app
   never marks the link ready when the remaining CCCD writes fail without a

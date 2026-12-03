@@ -812,6 +812,19 @@ families:
                 timeoutMs: 30000
 
 
+  # Observed on the X-A7. The queue above provides the CCCD, while the
+  # response remains available for later requests on the same BLE link (#606).
+  legacy-app-date-sync:
+    ble:
+      gatt:
+        localDateTime: "B9BFD37F-CCAD-4D36-A1EE-018E792B3EDF"
+      establishments:
+        legacy-app-pair:
+          notificationResponses: &legacyAppDateSync
+            - { notifyGatt: dateSyncState, matchPayload: "0100", writeGatt: localDateTime, writeEncoding: localDateTime }
+        legacy-app-reconnect:
+          notificationResponses: *legacyAppDateSync
+
 models:
   - id: gfx100ii
     displayName: "GFX100 II"
@@ -962,7 +975,7 @@ models:
   # records remain valid because the fallback model and routes are unchanged.
   - id: xa7
     displayName: "X-A7"
-    inherits: [fuji]
+    inherits: [fuji, legacy-app-date-sync]
     manifest: xa7/xa7.yaml
     signatures:
       bleXa7PairingAdvert:

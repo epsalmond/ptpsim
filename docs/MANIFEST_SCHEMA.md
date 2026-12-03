@@ -109,6 +109,25 @@ Steps in the YAML reference GATT characteristics by symbolic name (`gatt: pairin
 
 If a step references a `gatt:` name not declared in the resolved family `gatt:` map, that's a load-time error.
 
+### 11.3a BLE connection notification responses
+
+A BLE establishment can declare `notificationResponses` for the lifetime of
+its subscribed link. Each rule names `notifyGatt`, an exact `matchPayload`
+hex byte string, `writeGatt`, and a `writeEncoding`. GATT names resolve as in
+§11.3. Each source must have a top-level `bleSubscribe` in `notify` mode in
+that same plan, and must occur at most once in `notificationResponses`.
+
+```yaml
+notificationResponses:
+  - { notifyGatt: dateSyncState, matchPayload: "0100", writeGatt: localDateTime, writeEncoding: localDateTime }
+```
+
+`localDateTime` encodes a local civil date as a little-endian 16-bit year plus
+five bytes for 1-based month, day, 24-hour hour, minute, and second. The host
+supplies the time at each request. The rule fires on the whole payload and
+characteristic match, including repeated notifications later on the same link.
+The rule operates independently of establishment completion and confirmation.
+
 ### 11.4 BLE peripheral binding (`bleConnect` contract)
 
 The FFI never sees a `CBPeripheral`. The app holds it.
