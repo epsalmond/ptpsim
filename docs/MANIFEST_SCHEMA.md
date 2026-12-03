@@ -2434,8 +2434,9 @@ ble-establish-wifi-ap:
 | `sessionOpen.maxAttempts` | greater than zero | Session opens within one handoff attempt, counting the first. |
 | `sessionOpen.retryDelayMs` | zero or more | Wait before each session-open retry within one handoff attempt. |
 
-Every value is an unsigned 32-bit integer: milliseconds for `...Ms` fields, a
-count otherwise. Every field is required, and an unknown field is a load error.
+Every field in the table is required and takes an unsigned 32-bit integer.
+Fields ending in `Ms` are in milliseconds. Other fields are counts. An unknown
+field is a load error.
 Validation errors name the field, for example
 `models.<id>.establishments.<mechanism>.wifiHandoff.join.associationTimeoutMs`.
 The block is optional. A plan without it declares no policy, and the consumer
@@ -2447,6 +2448,31 @@ the schema has no generic marker for a plan that returns a network. A USB
 establishment plan (§11.29) cannot carry the block; that is a load error.
 `EstablishmentBlock` itself rejects unknown keys, so a misspelled
 `wifiHandoff` fails at load instead of being ignored.
+
+`join.expiry` is optional. Author the plan's steps so the walk completes only
+after the camera reports that its access point is up. Load-time validation
+checks only the observation fields. The block declares a GATT characteristic
+to read on the same BLE link during the Wi-Fi join window.
+The first read occurs when the consumer starts observing. Subsequent reads
+wait `intervalMs` after each read, and the exact `value` payload signals that
+the camera has stopped waiting for a Wi-Fi client.
+
+```yaml
+join:
+  settleMs: 4000
+  associationTimeoutMs: 20000
+  expiry: { gatt: apState, value: "0000", intervalMs: 1000 }
+```
+
+`gatt` accepts a symbolic name or a UUID (§11.3). `value` is a nonempty
+hexadecimal byte string. `intervalMs` is an unsigned 32-bit integer greater
+than zero. All three fields are required when the block is present.
+
+The executor reads current state so indications queued before launch cannot
+signal expiry. Expiry ends the join for this launch. A BLE failure leaves the
+AP state unknown. The consumer owns the join window and cancels observation
+after association, when the handoff ends, or before another plan uses the
+same transport. A cached-credential rejoin has no observer from a fresh walk.
 
 **Fresh launch.** A fresh launch is a handoff in which the consumer walked this
 plan's `steps` and the walk completed. A handoff that joins with credentials

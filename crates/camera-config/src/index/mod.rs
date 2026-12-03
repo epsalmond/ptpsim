@@ -43,5 +43,5 @@ pub use types::{
     ReconnectSuggestion, RetryFailureKind, RetryStep, SessionOpenPolicy, Signature, SignatureKind,
     Step, StepConfirmation, StepOptions, StepValue, SuggestsBlock, Transform,
     UsbAwaitInterruptStep, UsbBulkInStep, UsbBulkOutStep, UsbClaimStep, UsbInterfaceTriple,
-    WifiHandoffPolicy, WifiJoinPolicy,
+    WifiHandoffPolicy, WifiJoinExpiryPolicy, WifiJoinPolicy,
 };

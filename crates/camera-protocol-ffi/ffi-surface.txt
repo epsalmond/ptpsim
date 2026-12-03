@@ -667,6 +667,10 @@ record ObservationStringField
   field key: String
   field value: String
 
+record ObservedEstablishmentOutcome contains_object
+  field outcome: ExecutionOutcome
+  field wifi_join_expiry: Option<WifiJoinExpiry>
+
 record ObservedScopeInfo
   field connection: String
   field mode: String
@@ -1029,9 +1033,15 @@ record WifiHandoffPolicy
   field join: WifiJoinPolicy
   field session_open: SessionOpenPolicy
 
+record WifiJoinExpiryPolicy
+  field gatt: String
+  field value: String
+  field interval_ms: u32
+
 record WifiJoinPolicy
   field settle_ms: u32
   field association_timeout_ms: u32
+  field expiry: Option<WifiJoinExpiryPolicy> = default
 
 enum AcquireSource
   case BleAdvert(offset: u32, length: u32, encoding: String)
@@ -1828,6 +1838,10 @@ enum ValueWidth
   case I16
   case I32
 
+enum WifiJoinExpiryOutcome
+  case Expired
+  case Cancelled
+
 object BleExecutorTransport callback_trait
   method await_disconnect() async throws(TransportError)
   method connect() async throws(TransportError)
@@ -1967,6 +1981,10 @@ object UsbExecutorTransport callback_trait
   method release_and_close() async throws(UsbTransportError)
   method sleep(ms: u32) async throws(UsbTransportError)
 
+object WifiJoinExpiry
+  method await_expiry() async throws(ExecutorError) -> WifiJoinExpiryOutcome
+  method cancel()
+
 fn await_until_satisfied(until: FfiPredicate, observed: Vec<PropObservation>) -> bool
 
 fn build_app_init(guid: Bytes, friendly_name: String) throws(CodecError) -> Bytes
@@ -2028,6 +2046,8 @@ fn record_stream_value(stream: RecordStreamResult, member: u16) -> Option<PtpVal
 fn run_ble_action(store: ConfigStore, model: String, action: String, transport: BleExecutorTransport, observer: StepObserver, initial_scope: Vec<KeyValue>, runtime_params: Vec<KeyValue>) async throws(ExecutorError) -> ExecutionOutcome
 
 fn run_establishment(store: ConfigStore, plan_handle: String, transport: BleExecutorTransport, observer: StepObserver, activity_observer: ConnectionActivityObserver, initial_scope: Vec<KeyValue>, initial_encodings: Vec<KeyValue>, runtime_params: Vec<KeyValue>) async throws(ExecutorError) -> ExecutionOutcome
+
+fn run_establishment_with_wifi_join_expiry(store: ConfigStore, plan_handle: String, transport: BleExecutorTransport, observer: StepObserver, activity_observer: ConnectionActivityObserver, initial_scope: Vec<KeyValue>, initial_encodings: Vec<KeyValue>, runtime_params: Vec<KeyValue>) async throws(ExecutorError) -> ObservedEstablishmentOutcome
 
 fn run_initiator_action(store: ConfigStore, request: ActionInvocationRequest, transport: PtpExecutorTransport, observer: StepObserver, activity_observer: ConnectionActivityObserver) async throws(PtpExecutorError) -> PtpExecutionOutcome
 

@@ -282,7 +282,7 @@ pub enum BleNotificationWriteEncoding {
 
 /// Wi-Fi handoff policy (schema §11.31). One handoff attempt is one join
 /// followed by one session-open sequence. The consumer runs the loop; the
-/// manifest only supplies the values. Every field is required.
+/// manifest supplies its policy and any join expiry observation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WifiHandoffPolicy {
@@ -308,6 +308,20 @@ pub struct WifiJoinPolicy {
     /// may use a shorter bound of its own in recovery. Must be greater than
     /// zero.
     pub association_timeout_ms: u32,
+    /// Optional observation from the same BLE link after the launch walk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<WifiJoinExpiryPolicy>,
+}
+
+/// Read-based observation of the camera ending its Wi-Fi client wait.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WifiJoinExpiryPolicy {
+    pub gatt: String,
+    /// Exact payload as hexadecimal bytes.
+    pub value: String,
+    /// Delay between reads. Must be greater than zero.
+    pub interval_ms: u32,
 }
 
 /// The session-open half of a [`WifiHandoffPolicy`].

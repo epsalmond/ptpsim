@@ -251,6 +251,16 @@ pub struct WifiJoinPolicy {
     /// Upper bound on confirming the phone is on the returned network, from
     /// when each join request resolves.
     pub association_timeout_ms: u32,
+    /// Read-based observation of the camera ending its client wait.
+    #[uniffi(default)]
+    pub expiry: Option<WifiJoinExpiryPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct WifiJoinExpiryPolicy {
+    pub gatt: String,
+    pub value: String,
+    pub interval_ms: u32,
 }
 
 /// The session-open half of a [`WifiHandoffPolicy`].
@@ -273,6 +283,15 @@ impl From<&ix::WifiHandoffPolicy> for WifiHandoffPolicy {
             join: WifiJoinPolicy {
                 settle_ms: policy.join.settle_ms,
                 association_timeout_ms: policy.join.association_timeout_ms,
+                expiry: policy
+                    .join
+                    .expiry
+                    .as_ref()
+                    .map(|expiry| WifiJoinExpiryPolicy {
+                        gatt: expiry.gatt.clone(),
+                        value: expiry.value.clone(),
+                        interval_ms: expiry.interval_ms,
+                    }),
             },
             session_open: SessionOpenPolicy {
                 settle_ms: policy.session_open.settle_ms,

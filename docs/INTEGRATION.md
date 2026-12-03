@@ -565,6 +565,23 @@ them. MANIFEST_SCHEMA §11.31 defines the
 loop, the clock origins, and which failures are retried. `wifiHandoff` is nil
 when the plan declares no policy; the consumer then uses its own defaults.
 
+Use `runEstablishmentWithWifiJoinExpiry` for a fresh Wi-Fi launch. It returns
+the usual walk result in `outcome` and a single-use `wifiJoinExpiry` object
+when the successful plan declares `wifiHandoff.join.expiry`. Run its async
+`awaitExpiry()` alongside the Wi-Fi join and association check, including the
+fresh-launch settle. The method returns `Expired` when
+it reads the declared expiry value over the walk's BLE transport. End the
+join for that launch if expiry wins. A thrown `ExecutorError` indicates
+observation failed and leaves the AP state unknown. Call the object's
+`cancel()` and await completion when association succeeds, the join ends,
+or the attempt is superseded. An interrupted watch returns `Cancelled`.
+The explicit call also works in host bindings that do not propagate task
+cancellation into Rust. Keep the
+walk's BLE link bound to that launch until observation ends. An unused
+object performs no I/O. Walks without the declaration return nil for
+`wifiJoinExpiry`. Each read emits the usual `StepObserver` reports at the path
+`wifiHandoff.join.expiry`.
+
 Saved-camera reconnect is a fresh-observation loop. For each advert, call
 `reconnectDecision` with the scope persisted from pairing. `Wake` means walk the
 returned wake plan, expect the peer to disconnect while booting, then resume the

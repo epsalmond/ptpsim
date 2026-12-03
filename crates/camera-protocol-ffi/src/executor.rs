@@ -24,21 +24,22 @@
 //! lose a notification that raced a seed read.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use camera_config::index::eval;
 use camera_config::index::{
     AcquireSource, AwaitSource, BleAwaitUntilStep, BleNotifyStep, BleNotifyUntil,
     BleWriteChunkStep, Encoding, EstablishmentBlock, NotifyCapture, Predicate, PredicateOp, Step,
-    StepValue, UsbInterfaceTriple,
+    StepValue, UsbInterfaceTriple, WifiJoinExpiryPolicy,
 };
 use camera_config::{
-    ConnectionActivityBinding as ConfigActivityBinding,
+    parse_hex_bytes, ConnectionActivityBinding as ConfigActivityBinding,
     ConnectionActivityDescriptor as ConfigActivityDescriptor,
     ConnectionActivitySequence as ConfigActivitySequence,
 };
-use futures_util::future::{select, Either, FutureExt};
+use futures_util::future::{select, AbortHandle, AbortRegistration, Abortable, Either, FutureExt};
 use protocol_primitives::{NikonConnectionConfiguration, NikonLssClient, NikonLssSession};
 
 use crate::usb_executor::{UsbExecutorTransport, UsbTransportError};
@@ -340,6 +341,159 @@ pub struct ExecutionOutcome {
     pub summary: EstablishmentWalkSummary,
 }
 
+#[derive(Debug, uniffi::Record)]
+pub struct ObservedEstablishmentOutcome {
+    pub outcome: ExecutionOutcome,
+    /// Single-use observation on the transport that launched this access point.
+    pub wifi_join_expiry: Option<Arc<WifiJoinExpiry>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum WifiJoinExpiryOutcome {
+    Expired,
+    Cancelled,
+}
+
+/// One join-window observation, bound to the successful launch's transport.
+#[derive(uniffi::Object)]
+pub struct WifiJoinExpiry {
+    gatt: String,
+    value: Vec<u8>,
+    interval_ms: u32,
+    ready: Mutex<Option<WifiJoinExpiryObservation>>,
+    abort: AbortHandle,
+}
+
+struct WifiJoinExpiryObservation {
+    transport: Arc<dyn BleExecutorTransport>,
+    observer: Arc<dyn StepObserver>,
+    registration: AbortRegistration,
+}
+
+const WIFI_JOIN_EXPIRY_PATH: &str = "wifiHandoff.join.expiry";
+
+impl fmt::Debug for WifiJoinExpiry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WifiJoinExpiry").finish_non_exhaustive()
+    }
+}
+
+impl WifiJoinExpiry {
+    fn new(
+        policy: WifiJoinExpiryPolicy,
+        transport: Arc<dyn BleExecutorTransport>,
+        observer: Arc<dyn StepObserver>,
+    ) -> Self {
+        let (abort, registration) = AbortHandle::new_pair();
+        Self {
+            gatt: policy.gatt,
+            value: parse_hex_bytes(&policy.value).expect("the index loader validates the payload"),
+            interval_ms: policy.interval_ms,
+            ready: Mutex::new(Some(WifiJoinExpiryObservation {
+                transport,
+                observer,
+                registration,
+            })),
+            abort,
+        }
+    }
+
+    async fn read(
+        &self,
+        transport: &Arc<dyn BleExecutorTransport>,
+        observer: &Arc<dyn StepObserver>,
+    ) -> Result<Vec<u8>, StepError> {
+        let mut report = StepReport {
+            step_path: WIFI_JOIN_EXPIRY_PATH.into(),
+            verb: "bleRead".into(),
+            characteristic: Some(self.gatt.clone()),
+            operation: None,
+            property: None,
+            response_code: None,
+            transaction_id: None,
+            tolerant: false,
+            outcome: StepOutcome::Started,
+            error: None,
+            attempts: 0,
+            activity_id: None,
+            activity_version: None,
+        };
+        let mut guard = StepTerminalGuard::new(observer.clone(), &report);
+        observer.on_step(report.clone());
+        let result = deadline(
+            transport,
+            DEFAULT_OP_TIMEOUT_MS,
+            "Wi-Fi join expiry read",
+            transport.read(self.gatt.clone()),
+        )
+        .await
+        .map_err(|error| StepError::operation(WIFI_JOIN_EXPIRY_PATH, error));
+        report.outcome = match &result {
+            Ok(_) => StepOutcome::Succeeded,
+            Err(error) => {
+                report.error = Some(error.message.clone());
+                StepOutcome::Failed
+            }
+        };
+        guard.finish();
+        observer.on_step(report);
+        result
+    }
+}
+
+#[uniffi::export]
+impl WifiJoinExpiry {
+    /// Read current state until the configured expiry payload is observed.
+    /// Transport failures throw. Another caller cannot start a second watch.
+    pub async fn await_expiry(&self) -> Result<WifiJoinExpiryOutcome, ExecutorError> {
+        let ready = self.ready.lock().unwrap().take();
+        let Some(WifiJoinExpiryObservation {
+            transport,
+            observer,
+            registration,
+        }) = ready
+        else {
+            if self.abort.is_aborted() {
+                return Ok(WifiJoinExpiryOutcome::Cancelled);
+            }
+            return Err(StepError::other(
+                WIFI_JOIN_EXPIRY_PATH,
+                "expiry observation already used".into(),
+            )
+            .into());
+        };
+        let watch = async {
+            for _ in 0..MAX_LOOP_ITERS {
+                let value = self.read(&transport, &observer).await?;
+                if value == self.value {
+                    return Ok(WifiJoinExpiryOutcome::Expired);
+                }
+                transport
+                    .sleep(self.interval_ms)
+                    .await
+                    .map_err(|error| StepError::transport(WIFI_JOIN_EXPIRY_PATH, error))?;
+            }
+            Err(StepError::other(
+                WIFI_JOIN_EXPIRY_PATH,
+                format!("expiry loop exceeded {MAX_LOOP_ITERS} iterations"),
+            ))
+        };
+        match Abortable::new(watch, registration).await {
+            Ok(result) => result.map_err(Into::into),
+            Err(_) => Ok(WifiJoinExpiryOutcome::Cancelled),
+        }
+    }
+
+    /// Stop an in-flight watch and release its pending BLE operation. Also
+    /// safe before observation begins and after it finishes.
+    pub fn cancel(&self) {
+        self.abort.abort();
+        let ready = self.ready.lock().unwrap().take();
+        // Releasing foreign objects can run host code.
+        drop(ready);
+    }
+}
+
 /// Whether a completed establishment walk observed its declared registration
 /// confirmation signal (plan §11.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -442,7 +596,65 @@ pub async fn run_establishment(
     initial_encodings: Vec<KeyValue>,
     runtime_params: Vec<KeyValue>,
 ) -> Result<ExecutionOutcome, ExecutorError> {
-    let block = resolve_establishment(&store, &plan_handle)?;
+    let (outcome, _) = walk_ble_establishment(
+        &store,
+        plan_handle,
+        &transport,
+        &observer,
+        &activity_observer,
+        initial_scope,
+        initial_encodings,
+        runtime_params,
+    )
+    .await?;
+    Ok(outcome)
+}
+
+/// Run the same establishment walk. A successful plan declaring Wi-Fi join
+/// expiry also returns a single-use observer for the just-launched AP.
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)] // Mirrors run_establishment at the FFI seam.
+pub async fn run_establishment_with_wifi_join_expiry(
+    store: Arc<ConfigStore>,
+    plan_handle: String,
+    transport: Arc<dyn BleExecutorTransport>,
+    observer: Arc<dyn StepObserver>,
+    activity_observer: Arc<dyn ConnectionActivityObserver>,
+    initial_scope: Vec<KeyValue>,
+    initial_encodings: Vec<KeyValue>,
+    runtime_params: Vec<KeyValue>,
+) -> Result<ObservedEstablishmentOutcome, ExecutorError> {
+    let (outcome, expiry_policy) = walk_ble_establishment(
+        &store,
+        plan_handle,
+        &transport,
+        &observer,
+        &activity_observer,
+        initial_scope,
+        initial_encodings,
+        runtime_params,
+    )
+    .await?;
+    Ok(ObservedEstablishmentOutcome {
+        outcome,
+        wifi_join_expiry: expiry_policy
+            .map(|policy| Arc::new(WifiJoinExpiry::new(policy, transport, observer))),
+    })
+}
+
+#[allow(clippy::too_many_arguments)] // Both public entry points share the walk.
+async fn walk_ble_establishment(
+    store: &ConfigStore,
+    plan_handle: String,
+    transport: &Arc<dyn BleExecutorTransport>,
+    observer: &Arc<dyn StepObserver>,
+    activity_observer: &Arc<dyn ConnectionActivityObserver>,
+    initial_scope: Vec<KeyValue>,
+    initial_encodings: Vec<KeyValue>,
+    runtime_params: Vec<KeyValue>,
+) -> Result<(ExecutionOutcome, Option<WifiJoinExpiryPolicy>), ExecutorError> {
+    let block = resolve_establishment(store, &plan_handle)?;
+    let wifi_join_expiry = block.wifi_handoff.and_then(|policy| policy.join.expiry);
     let summary = NativeEstablishmentWalkSummary::for_steps(&block.steps);
     let encodings = initial_encodings
         .into_iter()
@@ -450,9 +662,9 @@ pub async fn run_establishment(
         .collect();
 
     let mut ctx = ExecCtx {
-        transport: ExecTransport::Ble(&transport),
-        observer: &observer,
-        activity_observer: Some(&activity_observer),
+        transport: ExecTransport::Ble(transport),
+        observer,
+        activity_observer: Some(activity_observer),
         active_activity: None,
         scope: initial_scope
             .into_iter()
@@ -468,8 +680,8 @@ pub async fn run_establishment(
         steps_run: 0,
         summary,
         refine: Some(RefineCtx {
-            source: RefinementSource::Store(&store),
-            plan_handle: plan_handle.clone(),
+            source: RefinementSource::Store(store),
+            plan_handle,
         }),
         usb_interfaces: BTreeMap::new(),
         usb_interface_claimed: false,
@@ -481,7 +693,7 @@ pub async fn run_establishment(
         ConfigActivitySequence::Steps,
     )
     .await?;
-    Ok(outcome(ctx))
+    Ok((outcome(ctx), wifi_join_expiry))
 }
 
 /// Walk the `postExitReadiness` gate of the plan behind `plan_handle` — the

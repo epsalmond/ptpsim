@@ -12,14 +12,15 @@ use std::sync::{Arc, Mutex};
 
 use camera_config::index::{CccdMode, FamilyBleBlock, ModelView, ResolvedManufacturerIndex};
 use camera_protocol_ffi::{
-    run_establishment, run_post_exit_readiness, BleManufacturerData, ConfigStore,
-    ConnectionActivityEvent, ConnectionActivityFailure, ConnectionActivityObserver,
-    ConnectionActivityRetry, ConnectionActivityTerminalSummary, EstablishmentConfirmOutcome,
-    EstablishmentRefinement, ExecutorError, ExecutorStepFailureKind, KeyValue, Recognition,
-    ReconnectDecision, ScanObservation, StepObserver, StepOutcome, StepReport, TransportError,
+    run_establishment, run_establishment_with_wifi_join_expiry, run_post_exit_readiness,
+    BleManufacturerData, ConfigStore, ConnectionActivityEvent, ConnectionActivityFailure,
+    ConnectionActivityObserver, ConnectionActivityRetry, ConnectionActivityTerminalSummary,
+    EstablishmentConfirmOutcome, EstablishmentRefinement, ExecutorError, ExecutorStepFailureKind,
+    KeyValue, ObservedEstablishmentOutcome, Recognition, ReconnectDecision, ScanObservation,
+    StepObserver, StepOutcome, StepReport, TransportError, WifiJoinExpiryOutcome,
 };
 use camera_sim::{BleEvent, BleResponder};
-use futures::executor::block_on;
+use futures::{channel::oneshot, executor::block_on, poll};
 use protocol_primitives::{NikonLssAuthenticationSelection, NikonLssClient, NikonLssServer};
 
 mod common;
@@ -355,6 +356,7 @@ struct ResponderTransport {
     responder: Mutex<BleResponder>,
     sleep_log: Arc<Mutex<Vec<u32>>>,
     held_action: Option<Mutex<HeldAction>>,
+    held_sleep: Mutex<Option<(u32, oneshot::Receiver<()>)>>,
 }
 
 struct HeldAction {
@@ -371,6 +373,7 @@ impl ResponderTransport {
             responder: Mutex::new(responder),
             sleep_log: Arc::new(Mutex::new(Vec::new())),
             held_action: None,
+            held_sleep: Mutex::new(None),
         }
     }
 
@@ -507,6 +510,16 @@ impl camera_protocol_ffi::BleExecutorTransport for ResponderTransport {
     }
     async fn sleep(&self, ms: u32) -> Result<(), TransportError> {
         self.sleep_log.lock().unwrap().push(ms);
+        let held = self
+            .held_sleep
+            .lock()
+            .unwrap()
+            .take_if(|(delay, _)| *delay == ms);
+        if let Some((_, wake)) = held {
+            wake.await.map_err(|_| TransportError::Failed {
+                detail: "test clock sender dropped".into(),
+            })?;
+        }
         if let Some(action) = &self.held_action {
             // Only completed waits advance this synthetic clock. Deadline
             // futures cancelled by ready I/O never advance the held action.
@@ -2275,6 +2288,197 @@ fn nikon_lss_executor_rejects_malformed_configuration_lengths() {
     }
 }
 
+fn legacy_client_wait_launch() -> (
+    Arc<ResponderTransport>,
+    ObservedEstablishmentOutcome,
+    String,
+    Arc<Recorder>,
+) {
+    let index = ResolvedManufacturerIndex::from_yaml(&data("fuji/index.yaml")).unwrap();
+    let ble = index
+        .models
+        .iter()
+        .find(|model| model.id == "xa7")
+        .unwrap()
+        .ble
+        .as_ref()
+        .unwrap();
+    let ap_state = uuid(ble, "apState");
+    let launch = uuid(ble, "functionLaunchRequest");
+    let ssid = uuid(ble, "cameraSSIDNameString");
+    let pairing_key = uuid(ble, "pairingKey");
+    let responder =
+        BleResponder::new([ap_state.clone(), launch.clone(), ssid.clone(), pairing_key])
+            .queue_notification(&ap_state, &[0, 0])
+            .serve_read(&ssid, b"CAMERA")
+            .with_ap_client_wait(&launch, Some(&[4, 0]), &ap_state, &[1, 0], &[0, 0]);
+    let transport = Arc::new(ResponderTransport::new(responder));
+    let reports = Arc::new(Recorder::default());
+    let outcome = block_on(run_establishment_with_wifi_join_expiry(
+        store(),
+        "xa7:legacy-app".into(),
+        transport.clone(),
+        reports.clone(),
+        Arc::new(ActivityRecorder::default()),
+        vec![KeyValue {
+            key: "pairingKeyBytes".into(),
+            value: "01020304".into(),
+        }],
+        vec![],
+        vec![KeyValue {
+            key: "launchMode".into(),
+            value: "4".into(),
+        }],
+    ))
+    .expect("the real launch plan still completes on AP state 1");
+    assert!(outcome
+        .outcome
+        .scope
+        .iter()
+        .any(|kv| kv.key == "ssid" && kv.value == "CAMERA"));
+    assert!(transport.responder.lock().unwrap().ap_wait_active());
+    (transport, outcome, ap_state, reports)
+}
+
+#[test]
+fn wifi_join_expiry_observes_late_reset_on_the_launch_transport() {
+    let (transport, outcome, ap_state, reports) = legacy_client_wait_launch();
+    let observer = outcome
+        .wifi_join_expiry
+        .expect("expiry observation declared");
+    let (advance, pause) = oneshot::channel();
+    *transport.held_sleep.lock().unwrap() = Some((1000, pause));
+    block_on(async {
+        let mut watch = Box::pin(observer.await_expiry());
+        assert!(poll!(&mut watch).is_pending(), "the live AP is ready");
+        assert!(
+            observer.await_expiry().await.is_err(),
+            "one owner per watch"
+        );
+        {
+            let mut responder = transport.responder.lock().unwrap();
+            assert_eq!(
+                responder.take_notification(&ap_state),
+                Some(vec![0, 0]),
+                "the stale prelaunch indication stayed queued"
+            );
+            assert!(responder.expire_ap_wait());
+        }
+        advance.send(()).unwrap();
+        assert_eq!(watch.await.unwrap(), WifiJoinExpiryOutcome::Expired);
+    });
+    let reports = reports.0.lock().unwrap();
+    let expiry_reports: Vec<_> = reports
+        .iter()
+        .filter(|report| report.step_path == "wifiHandoff.join.expiry")
+        .map(|report| (report.characteristic.as_deref(), report.outcome))
+        .collect();
+    assert_eq!(
+        expiry_reports,
+        [
+            (Some(ap_state.as_str()), StepOutcome::Started),
+            (Some(ap_state.as_str()), StepOutcome::Succeeded),
+            (Some(ap_state.as_str()), StepOutcome::Started),
+            (Some(ap_state.as_str()), StepOutcome::Succeeded),
+        ]
+    );
+}
+
+#[test]
+fn wifi_join_expiry_drop_cancels_inflight_poll_and_releases_transport() {
+    let (transport, outcome, _, _) = legacy_client_wait_launch();
+    let observer = outcome
+        .wifi_join_expiry
+        .expect("expiry observation declared");
+    let (advance, pause) = oneshot::channel();
+    *transport.held_sleep.lock().unwrap() = Some((1000, pause));
+    block_on(async {
+        let mut watch = Box::pin(observer.await_expiry());
+        assert!(
+            poll!(&mut watch).is_pending(),
+            "association can finish while the AP is live"
+        );
+        drop(watch);
+        assert!(
+            advance.is_canceled(),
+            "host cancellation dropped the pending transport call"
+        );
+        assert!(
+            observer.await_expiry().await.is_err(),
+            "a cancelled watch cannot be restarted"
+        );
+    });
+    assert_eq!(Arc::strong_count(&transport), 1);
+}
+
+#[test]
+fn wifi_join_expiry_cancel_ends_the_watch_when_association_completes() {
+    let (transport, outcome, ap_state, _) = legacy_client_wait_launch();
+    let observer = outcome
+        .wifi_join_expiry
+        .expect("expiry observation declared");
+    let (advance, pause) = oneshot::channel();
+    *transport.held_sleep.lock().unwrap() = Some((1000, pause));
+    block_on(async {
+        let mut watch = Box::pin(observer.await_expiry());
+        assert!(poll!(&mut watch).is_pending());
+        observer.cancel();
+        assert_eq!(watch.await.unwrap(), WifiJoinExpiryOutcome::Cancelled);
+        assert!(advance.is_canceled(), "the transport pause was dropped");
+    });
+    assert!(transport.responder.lock().unwrap().ap_wait_active());
+    assert_eq!(Arc::strong_count(&transport), 1);
+    assert_eq!(
+        transport
+            .responder
+            .lock()
+            .unwrap()
+            .log()
+            .iter()
+            .filter(|event| matches!(event, BleEvent::Read { uuid } if uuid == &ap_state))
+            .count(),
+        2,
+        "one readiness read and one watch read"
+    );
+}
+
+#[test]
+fn wifi_join_expiry_cancel_before_start_releases_transport_without_reading() {
+    let (transport, outcome, _, _) = legacy_client_wait_launch();
+    let observer = outcome
+        .wifi_join_expiry
+        .expect("expiry observation declared");
+    let previous_event_count = transport.responder.lock().unwrap().log().len();
+    observer.cancel();
+    observer.cancel();
+    assert_eq!(
+        block_on(observer.await_expiry()).unwrap(),
+        WifiJoinExpiryOutcome::Cancelled
+    );
+    assert_eq!(
+        transport.responder.lock().unwrap().log().len(),
+        previous_event_count
+    );
+    assert_eq!(Arc::strong_count(&transport), 1);
+}
+
+#[test]
+fn wifi_join_expiry_distinguishes_transport_failure_from_camera_expiry() {
+    let (transport, outcome, _, _) = legacy_client_wait_launch();
+    transport.responder.lock().unwrap().connect();
+    let observer = outcome
+        .wifi_join_expiry
+        .expect("expiry observation declared");
+    let error = block_on(observer.await_expiry()).expect_err("the read lost its discovered link");
+    assert!(matches!(
+        error,
+        ExecutorError::StepFailed {
+            kind: ExecutorStepFailureKind::Other,
+            ..
+        }
+    ));
+}
+
 #[test]
 fn legacy_app_establish_awaits_indications_and_completes_on_state_1_through_ffi() {
     // Synthetic xa7 legacy-app-establish-wifi-ap via the FFI seam.
@@ -2347,7 +2551,7 @@ camera: { manufacturer: FUJIFILM, model: X-A7 }";
         .queue_notification_after_fenced_write(&ap_state, &launch, 1, &[0x01, 0x00])
         .serve_read(&ssid_uuid, b"MY-AP");
     let transport = Arc::new(ResponderTransport::new(responder));
-    let outcome = block_on(run_establishment(
+    let outcome = block_on(run_establishment_with_wifi_join_expiry(
         store.clone(),
         plan_handle.clone(),
         transport.clone(),
@@ -2361,7 +2565,8 @@ camera: { manufacturer: FUJIFILM, model: X-A7 }";
         }],
     ))
     .expect("legacy app walk completes on 01");
-    assert_eq!(outcome.steps_run, 6);
+    assert_eq!(outcome.outcome.steps_run, 6);
+    assert!(outcome.wifi_join_expiry.is_none());
     let log = Arc::try_unwrap(transport)
         .unwrap_or_else(|_| panic!("sole owner"))
         .into_log();

@@ -13,7 +13,8 @@ use camera_config::index::eval::{advert_matches, BleAdvertFacts};
 use camera_config::index::{
     AdvertByteSource, AdvertPredicate, AwaitSource, BleNotifyUntil, CccdMode, Confidence, Encoding,
     PredicateOp, ReconnectDisposition, ResolvedManufacturerIndex, SessionOpenPolicy, Signature,
-    Step, StepConfirmation, StepValue, Transform, WifiHandoffPolicy, WifiJoinPolicy,
+    Step, StepConfirmation, StepValue, Transform, WifiHandoffPolicy, WifiJoinExpiryPolicy,
+    WifiJoinPolicy,
 };
 use camera_config::ConfigStore;
 
@@ -2973,13 +2974,18 @@ connections:
 
 /// The policy the Fuji index declares on both Wi-Fi AP plans. The values equal
 /// the constants the shipped iOS consumer hard-codes today.
-fn fuji_seed_wifi_handoff() -> WifiHandoffPolicy {
+fn fuji_seed_wifi_handoff(mechanism: &str) -> WifiHandoffPolicy {
     WifiHandoffPolicy {
         max_attempts: 2,
         retry_delay_ms: 2000,
         join: WifiJoinPolicy {
             settle_ms: 4000,
             association_timeout_ms: 20000,
+            expiry: (mechanism == "legacy-app-establish-wifi-ap").then(|| WifiJoinExpiryPolicy {
+                gatt: "A68E3F66-0FCC-4395-8D4C-AA980B5877FA".into(),
+                value: "0000".into(),
+                interval_ms: 1000,
+            }),
         },
         session_open: SessionOpenPolicy {
             settle_ms: 3000,
@@ -3008,7 +3014,7 @@ fn fuji_wifi_establishments_declare_wifi_handoff_policy() {
                 .unwrap_or_else(|| panic!("{model_id} resolves {mechanism}"));
             assert_eq!(
                 plan.wifi_handoff,
-                Some(fuji_seed_wifi_handoff()),
+                Some(fuji_seed_wifi_handoff(mechanism)),
                 "{model_id} {mechanism}"
             );
         }
@@ -3098,6 +3104,7 @@ fn wifi_handoff_accepts_zero_settles_and_delays() {
             join: WifiJoinPolicy {
                 settle_ms: 0,
                 association_timeout_ms: 1,
+                expiry: None,
             },
             session_open: SessionOpenPolicy {
                 settle_ms: 0,
@@ -3106,6 +3113,42 @@ fn wifi_handoff_accepts_zero_settles_and_delays() {
             },
         })
     );
+}
+
+#[test]
+fn wifi_handoff_rejects_invalid_join_expiry() {
+    let uuid = "00002A25-0000-1000-8000-00805F9B34FB";
+    for (expiry, field) in [
+        (
+            format!(r#"gatt: {uuid}, value: "00", intervalMs: 0"#),
+            "intervalMs",
+        ),
+        (
+            format!(r#"gatt: {uuid}, value: "0", intervalMs: 1000"#),
+            "value",
+        ),
+        (
+            format!(r#"gatt: {uuid}, value: "", intervalMs: 1000"#),
+            "value",
+        ),
+        (
+            format!(r#"gatt: {uuid}, value: "0z", intervalMs: 1000"#),
+            "value",
+        ),
+        (
+            r#"gatt: missing, value: "00", intervalMs: 1000"#.into(),
+            "gatt",
+        ),
+    ] {
+        let handoff = VALID_WIFI_HANDOFF.replace(
+            "associationTimeoutMs: 20000",
+            &format!("associationTimeoutMs: 20000, expiry: {{ {expiry} }}"),
+        );
+        let error = ResolvedManufacturerIndex::from_yaml(&wifi_handoff_index(&handoff))
+            .expect_err("an invalid expiry observation must not load");
+        assert!(matches!(error, ConfigError::Validation { path, .. }
+            if path.ends_with(&format!("wifiHandoff.join.expiry.{field}"))));
+    }
 }
 
 #[test]
@@ -3234,7 +3277,7 @@ models:
     );
     let yaml = yaml.replacen("inherits: [test]", "inherits: [test, slowJoin]", 1);
     let index = ResolvedManufacturerIndex::from_yaml(&yaml).expect("override layer loads");
-    let mut expected = fuji_seed_wifi_handoff();
+    let mut expected = fuji_seed_wifi_handoff("ble-establish-wifi-ap");
     expected.join.settle_ms = 9000;
     assert_eq!(tm1_wifi_handoff(&index), Some(expected));
 }

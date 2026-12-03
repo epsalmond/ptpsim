@@ -20,11 +20,12 @@ pub use ble_notification::{BleLocalDateTime, BleNotificationWrite};
 
 pub mod executor;
 pub use executor::{
-    run_ble_action, run_establishment, run_post_exit_readiness, BleExecutorTransport,
-    ConnectionActivityEvent, ConnectionActivityFailure, ConnectionActivityObserver,
-    ConnectionActivityRetry, ConnectionActivityTerminalSummary, EstablishmentConfirmOutcome,
-    EstablishmentWalkSummary, ExecutionOutcome, ExecutorError, ExecutorStepFailureKind,
-    StepObserver, StepOutcome, StepReport, TransportError,
+    run_ble_action, run_establishment, run_establishment_with_wifi_join_expiry,
+    run_post_exit_readiness, BleExecutorTransport, ConnectionActivityEvent,
+    ConnectionActivityFailure, ConnectionActivityObserver, ConnectionActivityRetry,
+    ConnectionActivityTerminalSummary, EstablishmentConfirmOutcome, EstablishmentWalkSummary,
+    ExecutionOutcome, ExecutorError, ExecutorStepFailureKind, ObservedEstablishmentOutcome,
+    StepObserver, StepOutcome, StepReport, TransportError, WifiJoinExpiry, WifiJoinExpiryOutcome,
 };
 pub mod ptp_executor;
 pub use ptp_executor::{
@@ -63,7 +64,7 @@ pub use mfg_index::{
     ModelMatch, NotifyCapture, Predicate, PredicateOp, ReadyReconnectCandidate,
     ReadyReconnectRecognition, Recognition, ReconnectDecision, ReconnectPolicy, ScanObservation,
     SessionOpenPolicy, Step, StepConfirmation, StepOptions, StepValue, Transform,
-    WifiHandoffPolicy, WifiJoinPolicy,
+    WifiHandoffPolicy, WifiJoinExpiryPolicy, WifiJoinPolicy,
 };
 mod observation_ffi;
 pub use observation_ffi::*;

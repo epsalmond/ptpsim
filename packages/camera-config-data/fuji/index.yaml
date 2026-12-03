@@ -494,13 +494,13 @@ families:
           # sessionOpen.settleMs covers the PTP/IP responder starting after the
           # network is up. The attempt counts, retry delays, and association
           # timeout are client policy, not firmware timing bounds.
-          wifiHandoff: &fujiWifiHandoff
+          wifiHandoff:
             maxAttempts: 2
             retryDelayMs: 2000
             join:
               settleMs: 4000
               associationTimeoutMs: 20000
-            sessionOpen:
+            sessionOpen: &fujiWifiSessionOpen
               settleMs: 3000
               maxAttempts: 2
               retryDelayMs: 2000
@@ -718,7 +718,16 @@ families:
           # visible within about 16 s of launch (#621), which fits inside
           # settleMs (4000) plus associationTimeoutMs (20000). Wi-Fi client
           # join and PTP/IP session-open timing remain unverified for this body.
-          wifiHandoff: *fujiWifiHandoff
+          wifiHandoff:
+            maxAttempts: 2
+            retryDelayMs: 2000
+            join:
+              settleMs: 4000
+              associationTimeoutMs: 20000
+              # Without a joining client the AP state returns to 00 00
+              # about 126 s after 01 00 (#621).
+              expiry: { gatt: apState, value: "0000", intervalMs: 1000 }
+            sessionOpen: *fujiWifiSessionOpen
 
       actions:
         auto-transfer-size-original:

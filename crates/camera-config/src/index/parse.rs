@@ -26,6 +26,7 @@ use super::types::{
     WifiHandoffPolicy, MAX_PAD_RIGHT_LENGTH,
 };
 use crate::error::ConfigError;
+use crate::parse_hex_bytes;
 
 /// The loader's output: one [`ModelView`] per declared model, in declaration
 /// order (§11.7). The order is preserved so signature-match callers can rely
@@ -291,6 +292,20 @@ fn build_ble_block(
     {
         for (name, plan) in plans.iter_mut() {
             let mech = name.as_str().unwrap_or("?").to_string();
+            if let Some(expiry) = plan
+                .get_mut("wifiHandoff")
+                .and_then(|handoff| handoff.get_mut("join"))
+                .and_then(|join| join.get_mut("expiry"))
+            {
+                resolve_gatt_field(
+                    expiry,
+                    &gatt_map,
+                    &format!(
+                        "models.{}.establishments.{mech}.wifiHandoff.join.expiry",
+                        model.id
+                    ),
+                )?;
+            }
             if let Some(steps) = plan
                 .get_mut("postExitReadiness")
                 .and_then(|s| s.as_sequence_mut())
@@ -910,6 +925,7 @@ fn validate_wifi_handoff(
     model_id: &str,
     mechanism: &str,
 ) -> Result<(), ConfigError> {
+    let base = format!("models.{model_id}.establishments.{mechanism}.wifiHandoff");
     let nonzero = [
         ("maxAttempts", policy.max_attempts),
         (
@@ -921,8 +937,22 @@ fn validate_wifi_handoff(
     for (field, value) in nonzero {
         if value == 0 {
             return Err(ConfigError::Validation {
-                path: format!("models.{model_id}.establishments.{mechanism}.wifiHandoff.{field}"),
+                path: format!("{base}.{field}"),
                 message: "must be greater than zero".into(),
+            });
+        }
+    }
+    if let Some(expiry) = &policy.join.expiry {
+        if expiry.interval_ms == 0 {
+            return Err(ConfigError::Validation {
+                path: format!("{base}.join.expiry.intervalMs"),
+                message: "must be greater than zero".into(),
+            });
+        }
+        if parse_hex_bytes(&expiry.value).is_none() {
+            return Err(ConfigError::Validation {
+                path: format!("{base}.join.expiry.value"),
+                message: "must be a nonempty hexadecimal byte string".into(),
             });
         }
     }
