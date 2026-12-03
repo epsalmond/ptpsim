@@ -14,13 +14,14 @@ use camera_protocol_ffi::{
     close_ptp_ip_session, open_ptp_ip_session, parse_action_verb,
     run_initiator_action as execute_initiator_action,
     run_initiator_action_to_sink as execute_initiator_action_to_sink, run_mode_entry,
-    run_mode_reestablishment_exit, run_selected_object_preparation, ActionArgument,
-    ActionInvocationRequest, ActionRole, ActionValue, ActionVerb, ConfigStore,
+    run_mode_entry_txn, run_mode_reestablishment_exit, run_selected_object_preparation,
+    ActionArgument, ActionInvocationRequest, ActionRole, ActionValue, ActionVerb, ConfigStore,
     ConnectionActivityEvent, ConnectionActivityFailure, ConnectionActivityObserver,
     ConnectionActivityRetry, ConnectionActivityTerminalSummary, ExecutorStepFailureKind,
     PtpDataOutput, PtpDataOutputSink, PtpDataOutputSinkError, PtpExecutionOutcome,
     PtpExecutorError, PtpExecutorTransport, PtpFraming, PtpIpSessionError, PtpRuntimeValue,
-    PtpSessionOpenResult, PtpTransportError, SocketRole, StepObserver, StepOutcome, StepReport,
+    PtpSessionOpenResult, PtpTransactionError, PtpTransactionEvent, PtpTransactionResult,
+    PtpTransactionTransport, PtpTransportError, SocketRole, StepObserver, StepOutcome, StepReport,
 };
 use camera_sim::{Engine, FaultMutation, FaultSelector, FaultSpec, FaultStage, Reply};
 use futures::executor::block_on;
@@ -3835,5 +3836,421 @@ modes:
             } if detail.contains("non-numeric or negative")
         ),
         "unexpected error: {error:?}"
+    );
+}
+
+#[derive(Default)]
+struct VirtualClockState {
+    now_ms: u64,
+    next_id: u64,
+    timers: Vec<(u64, u64)>,
+    sleep_requests: Vec<u32>,
+}
+
+struct VirtualClockTimer {
+    clock: Arc<Mutex<VirtualClockState>>,
+    id: u64,
+    deadline_ms: u64,
+}
+
+impl VirtualClockTimer {
+    fn schedule(clock: Arc<Mutex<VirtualClockState>>, delay_ms: u64, record_sleep: bool) -> Self {
+        let mut state = clock.lock().unwrap();
+        let id = state.next_id;
+        state.next_id += 1;
+        if record_sleep {
+            state.sleep_requests.push(delay_ms as u32);
+        }
+        let deadline_ms = state.now_ms.saturating_add(delay_ms);
+        state.timers.push((id, deadline_ms));
+        drop(state);
+        Self {
+            clock,
+            id,
+            deadline_ms,
+        }
+    }
+}
+
+impl Future for VirtualClockTimer {
+    type Output = ();
+
+    fn poll(self: std::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        let mut state = self.clock.lock().unwrap();
+        if state.now_ms >= self.deadline_ms {
+            state.timers.retain(|(id, _)| *id != self.id);
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for VirtualClockTimer {
+    fn drop(&mut self) {
+        let mut state = self.clock.lock().unwrap();
+        state.timers.retain(|(id, _)| *id != self.id);
+    }
+}
+
+fn drive_virtual_clock<F: Future>(clock: &Arc<Mutex<VirtualClockState>>, fut: F) -> F::Output {
+    let mut fut = Box::pin(fut);
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        if let Poll::Ready(output) = fut.as_mut().poll(&mut cx) {
+            return output;
+        }
+        let mut state = clock.lock().unwrap();
+        let next = state
+            .timers
+            .iter()
+            .map(|(_, deadline)| *deadline)
+            .min()
+            .expect("virtual clock stalled with no pending timer or reply");
+        state.now_ms = state.now_ms.max(next);
+    }
+}
+
+struct DelayedReplyFrameTransport {
+    clock: Arc<Mutex<VirtualClockState>>,
+    reply_delay_ms: Option<u64>,
+    next_txn: AtomicUsize,
+    last_txn: AtomicUsize,
+}
+
+impl DelayedReplyFrameTransport {
+    fn new(clock: Arc<Mutex<VirtualClockState>>, reply_delay_ms: Option<u64>) -> Self {
+        Self {
+            clock,
+            reply_delay_ms,
+            next_txn: AtomicUsize::new(1),
+            last_txn: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PtpExecutorTransport for DelayedReplyFrameTransport {
+    async fn open_channel(&self, _role: SocketRole) -> Result<(), PtpTransportError> {
+        Ok(())
+    }
+
+    async fn reserve_transaction_id(&self) -> Result<u32, PtpTransportError> {
+        let txn = self.next_txn.fetch_add(1, Ordering::SeqCst);
+        self.last_txn.store(txn, Ordering::SeqCst);
+        Ok(txn as u32)
+    }
+
+    async fn send_command_frame(&self, _frame: Vec<u8>) -> Result<(), PtpTransportError> {
+        Ok(())
+    }
+
+    async fn next_command_frame(&self) -> Result<Vec<u8>, PtpTransportError> {
+        match self.reply_delay_ms {
+            Some(delay_ms) => {
+                VirtualClockTimer::schedule(Arc::clone(&self.clock), delay_ms, false).await;
+                let txn = self.last_txn.load(Ordering::SeqCst) as u32;
+                let packet = PtpIpPacket::OperationResponse(ptp_core::OperationResponse {
+                    code: ptp_core::codes::resp::OK,
+                    transaction_id: txn,
+                    params: Vec::new(),
+                });
+                Ok(protocol_primitives::usb_ptp::encode(&packet).expect("encode OK"))
+            }
+            None => futures::future::pending().await,
+        }
+    }
+
+    async fn next_event_frame(&self, _event_code: u16) -> Result<Vec<u8>, PtpTransportError> {
+        unreachable!()
+    }
+
+    async fn close_command_channel(
+        &self,
+        _transport_close_frame: Option<Vec<u8>>,
+    ) -> Result<(), PtpTransportError> {
+        unreachable!()
+    }
+
+    async fn reopen_command_session(&self) -> Result<PtpSessionOpenResult, PtpTransportError> {
+        unreachable!()
+    }
+
+    async fn sleep(&self, ms: u32) -> Result<(), PtpTransportError> {
+        VirtualClockTimer::schedule(Arc::clone(&self.clock), u64::from(ms), true).await;
+        Ok(())
+    }
+}
+
+#[test]
+fn step_timeout_override_waits_past_default_10s_and_fails_at_30s_when_silent() {
+    let yaml = r#"schema: camera-config/v1
+camera: { manufacturer: Test, model: DeferredMode }
+properties:
+  "0xdf01": { name: functionMode, type: u16, access: readWrite, initialValue: 0 }
+operations:
+  "0x1016": { name: SetDevicePropValue, connections: [legacy-app] }
+connections:
+  legacy-app:
+    commandFraming: usb
+    eventFraming: usb
+    modes: [viewer]
+    entries:
+      - to: viewer
+        steps:
+          - { setProp: "0xdf01", value: 9, timeoutMs: 30000 }
+modes:
+  viewer: {}
+"#;
+    let store = ConfigStore::from_bundle(yaml.into(), None).expect("manifest loads");
+
+    // Reply at 15,000 ms (past the 10,000 ms default) succeeds under timeoutMs: 30000.
+    let clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let transport = Arc::new(DelayedReplyFrameTransport::new(
+        Arc::clone(&clock),
+        Some(15_000),
+    ));
+    let outcome = drive_virtual_clock(
+        &clock,
+        run_mode_entry(
+            Arc::clone(&store),
+            "legacy-app".into(),
+            None,
+            "viewer".into(),
+            transport,
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect("30s step timeout waits past 10s for reply at 15s");
+    assert_eq!(outcome.steps_run, 1);
+    let state = clock.lock().unwrap();
+    assert_eq!(state.now_ms, 15_000);
+    assert!(
+        state.sleep_requests.iter().all(|&ms| ms == 30_000),
+        "expected only 30,000 ms deadlines, got {:?}",
+        state.sleep_requests
+    );
+    drop(state);
+
+    // Silent peer fails with DeadlineExceeded at exactly 30,000 ms.
+    let silent_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let silent_transport = Arc::new(DelayedReplyFrameTransport::new(
+        Arc::clone(&silent_clock),
+        None,
+    ));
+    let error = drive_virtual_clock(
+        &silent_clock,
+        run_mode_entry(
+            store,
+            "legacy-app".into(),
+            None,
+            "viewer".into(),
+            silent_transport,
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect_err("silent peer must time out at 30,000 ms");
+    assert!(
+        matches!(
+            error,
+            PtpExecutorError::StepFailed {
+                kind: ExecutorStepFailureKind::DeadlineExceeded,
+                ref detail,
+                ..
+            } if detail.contains("30000ms")
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(silent_clock.lock().unwrap().now_ms, 30_000);
+}
+
+#[test]
+fn nested_if_step_timeout_above_60s_is_not_clipped_by_default_step_deadline() {
+    let yaml = r#"schema: camera-config/v1
+camera: { manufacturer: Test, model: LongNestedStep }
+properties:
+  "0xdf01": { name: functionMode, type: u16, access: readWrite, initialValue: 0 }
+operations:
+  "0x1016": { name: SetDevicePropValue, connections: [legacy-app] }
+connections:
+  legacy-app:
+    commandFraming: usb
+    eventFraming: usb
+    modes: [viewer]
+    entries:
+      - to: viewer
+        steps:
+          - if:
+              slot: mode
+              equals: 6
+              then:
+                - { setProp: "0xdf01", value: 9, timeoutMs: 90000 }
+modes:
+  viewer: {}
+"#;
+    let store = ConfigStore::from_bundle(yaml.into(), None).expect("manifest loads");
+
+    // Reply at 75,000 ms succeeds without being clipped by DEFAULT_STEP_TIMEOUT_MS (60,000 ms).
+    let clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let transport = Arc::new(DelayedReplyFrameTransport::new(
+        Arc::clone(&clock),
+        Some(75_000),
+    ));
+    let outcome = drive_virtual_clock(
+        &clock,
+        run_mode_entry(
+            Arc::clone(&store),
+            "legacy-app".into(),
+            None,
+            "viewer".into(),
+            transport,
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            vec![PtpRuntimeValue {
+                key: "mode".into(),
+                value: 6,
+            }],
+        ),
+    )
+    .expect("nested 90s step inside if must not be clipped at 60s");
+    assert_eq!(outcome.steps_run, 2);
+    assert_eq!(clock.lock().unwrap().now_ms, 75_000);
+
+    // Silent peer times out at 90,000 ms, not 60,000 ms.
+    let silent_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let silent_transport = Arc::new(DelayedReplyFrameTransport::new(
+        Arc::clone(&silent_clock),
+        None,
+    ));
+    let error = drive_virtual_clock(
+        &silent_clock,
+        run_mode_entry(
+            store,
+            "legacy-app".into(),
+            None,
+            "viewer".into(),
+            silent_transport,
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            vec![PtpRuntimeValue {
+                key: "mode".into(),
+                value: 6,
+            }],
+        ),
+    )
+    .expect_err("silent peer must time out at 90,000 ms");
+    assert!(
+        matches!(
+            error,
+            PtpExecutorError::StepFailed {
+                kind: ExecutorStepFailureKind::DeadlineExceeded,
+                ref detail,
+                ..
+            } if detail.contains("90000ms")
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(silent_clock.lock().unwrap().now_ms, 90_000);
+}
+
+#[derive(Default)]
+struct RecordingTxnTransport {
+    calls: Mutex<Vec<(u16, Vec<u32>, u32)>>,
+}
+
+#[async_trait::async_trait]
+impl PtpTransactionTransport for RecordingTxnTransport {
+    async fn execute(
+        &self,
+        opcode: u16,
+        params: Vec<u32>,
+        _data_out: Option<Vec<u8>>,
+        timeout_ms: u32,
+    ) -> Result<PtpTransactionResult, PtpTransactionError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((opcode, params, timeout_ms));
+        Ok(PtpTransactionResult {
+            response_code: ptp_core::codes::resp::OK,
+            params: Vec::new(),
+            data_in: None,
+        })
+    }
+
+    async fn read_partial_object(
+        &self,
+        _handle: u32,
+        _offset: u64,
+        _length: u32,
+        _timeout_ms: u32,
+    ) -> Result<Vec<u8>, PtpTransactionError> {
+        unreachable!()
+    }
+
+    async fn next_event(
+        &self,
+        _event_code: u16,
+    ) -> Result<PtpTransactionEvent, PtpTransactionError> {
+        unreachable!()
+    }
+
+    async fn shutdown(&self) -> Result<(), PtpTransactionError> {
+        Ok(())
+    }
+
+    async fn sleep(&self, _ms: u32) -> Result<(), PtpTransactionError> {
+        futures::future::pending().await
+    }
+}
+
+#[test]
+fn transaction_seam_forwards_step_timeout_ms_to_execute() {
+    let yaml = r#"schema: camera-config/v1
+camera: { manufacturer: Test, model: TxnTimeout }
+properties:
+  "0xdf01": { name: functionMode, type: u16, access: readWrite, initialValue: 0 }
+  "0xdf22": { name: photoViewerVersion, type: u32, access: readWrite, initialValue: 5 }
+operations:
+  "0x1016": { name: SetDevicePropValue, connections: [daemon-link] }
+connections:
+  daemon-link:
+    kind: usb
+    session: { ownership: daemonAttached }
+    modes: [viewer]
+    entries:
+      - to: viewer
+        steps:
+          - { setProp: "0xdf01", value: 9, timeoutMs: 30000 }
+          - { setProp: "0xdf22", value: 5 }
+modes:
+  viewer: {}
+"#;
+    let store = ConfigStore::from_bundle(yaml.into(), None).expect("manifest loads");
+    let transport = Arc::new(RecordingTxnTransport::default());
+    let outcome = block_on(run_mode_entry_txn(
+        store,
+        "daemon-link".into(),
+        None,
+        "viewer".into(),
+        transport.clone(),
+        Arc::new(Reports::default()),
+        Arc::new(Activities::default()),
+        Vec::new(),
+    ))
+    .expect("transaction mode entry succeeds");
+
+    assert_eq!(outcome.steps_run, 2);
+    assert_eq!(
+        *transport.calls.lock().unwrap(),
+        vec![
+            (0x1016, vec![0xdf01], 30_000),
+            (0x1016, vec![0xdf22], 10_000),
+        ]
     );
 }

@@ -2006,22 +2006,26 @@ pub enum EntryStep {
         prop: u16,
         value: i64,
         tolerant: bool,
+        timeout_ms: Option<u32>,
     },
     SetPropRuntime {
         prop: u16,
         slot: String,
         if_missing: FfiMissingRuntimeValue,
         tolerant: bool,
+        timeout_ms: Option<u32>,
     },
     GetProp {
         prop: u16,
         captures: Vec<CaptureInfo>,
         tolerant: bool,
+        timeout_ms: Option<u32>,
     },
     ReadEcho {
         prop: u16,
         captures: Vec<CaptureInfo>,
         tolerant: bool,
+        timeout_ms: Option<u32>,
     },
     SendOp {
         op: u16,
@@ -2029,6 +2033,7 @@ pub enum EntryStep {
         captures: Vec<CaptureInfo>,
         repeat: u32,
         tolerant: bool,
+        timeout_ms: Option<u32>,
     },
     /// Open a manifest-selected auxiliary PTP/IP channel at this point in the
     /// mode-entry/action sequence. The host owns the socket; Rust owns when the
@@ -4633,6 +4638,10 @@ fn map_camera_initiated_transfer(
 
 fn map_step(s: &cc::Step) -> Option<EntryStep> {
     let tolerant = s.tolerant;
+    let timeout_ms = s.timeout_ms;
+    if timeout_ms == Some(0) {
+        return None;
+    }
     if let Some(p) = &s.set_prop {
         let prop = parse_hex_code(p)?;
         return Some(match s.value.as_ref() {
@@ -4640,11 +4649,13 @@ fn map_step(s: &cc::Step) -> Option<EntryStep> {
                 prop,
                 value: 0,
                 tolerant,
+                timeout_ms,
             },
             Some(cc::SetPropValue::Literal(value)) => EntryStep::SetProp {
                 prop,
                 value: *value,
                 tolerant,
+                timeout_ms,
             },
             Some(cc::SetPropValue::Runtime(reference)) => EntryStep::SetPropRuntime {
                 prop,
@@ -4654,6 +4665,7 @@ fn map_step(s: &cc::Step) -> Option<EntryStep> {
                     cc::MissingRuntimeValue::Skip => FfiMissingRuntimeValue::Skip,
                 },
                 tolerant,
+                timeout_ms,
             },
         });
     }
@@ -4662,6 +4674,7 @@ fn map_step(s: &cc::Step) -> Option<EntryStep> {
             prop: parse_hex_code(p)?,
             captures: s.captures.iter().map(map_capture).collect(),
             tolerant,
+            timeout_ms,
         });
     }
     if let Some(p) = &s.read_echo {
@@ -4669,6 +4682,7 @@ fn map_step(s: &cc::Step) -> Option<EntryStep> {
             prop: parse_hex_code(p)?,
             captures: s.captures.iter().map(map_capture).collect(),
             tolerant,
+            timeout_ms,
         });
     }
     if let Some(o) = &s.send_op {
@@ -4678,7 +4692,11 @@ fn map_step(s: &cc::Step) -> Option<EntryStep> {
             captures: s.captures.iter().map(map_capture).collect(),
             repeat: s.repeat,
             tolerant,
+            timeout_ms,
         });
+    }
+    if timeout_ms.is_some() {
+        return None;
     }
     if let Some(role) = s.open_channel {
         return Some(EntryStep::OpenChannel {

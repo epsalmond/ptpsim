@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use camera_config::index::{FamilyBleBlock, ResolvedManufacturerIndex, Step};
 use camera_config::{
-    CameraManifest, CaptureSource, ModeEntryExecution, PayloadForm, PropertyDispositionKind,
-    SocketRole, WireFraming,
+    CameraManifest, CaptureSource, DescriptorValue, ModeEntryExecution, PayloadForm,
+    PropertyAccess, PropertyDispositionKind, SocketRole, WireFraming,
 };
 
 fn body_text() -> String {
@@ -306,4 +306,192 @@ fn xa7_ap_launch_plan_writes_persisted_pairing_key_before_subscribe() {
         matches!(&plan.steps[3], Step::BleSubscribe(sub) if sub.gatt == ble.gatt["apState"]),
         "AP-state subscribe follows the pairing-key write"
     );
+}
+
+#[test]
+fn xa7_active_mode_df01_steps_carry_30s_timeout_and_hardware_initial_values() {
+    let manifest = CameraManifest::from_yaml(&body_text()).expect("X-A7 manifest loads");
+    let entries = &manifest.connections["legacy-app"].entries;
+
+    let mut active_df01_count = 0usize;
+    fn collect_df01_timeouts(steps: &[camera_config::Step], out: &mut Vec<Option<u32>>) {
+        for step in steps {
+            if step.set_prop.as_deref() == Some("0xdf01") {
+                out.push(step.timeout_ms);
+            }
+            if let Some(if_step) = &step.if_step {
+                collect_df01_timeouts(&if_step.then_steps, out);
+                collect_df01_timeouts(&if_step.else_steps, out);
+            }
+        }
+    }
+
+    for (mode, expected_count) in [
+        ("photo-receiver", 3),
+        ("photo-viewer", 3),
+        ("gps-assist", 3),
+        ("remote-shooting", 1),
+        ("remote-photo-view", 1),
+        ("reserved-photo-receive", 1),
+        ("firmware-update", 1),
+    ] {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.to == mode)
+            .unwrap_or_else(|| panic!("missing {mode} entry"));
+        let mut timeouts = Vec::new();
+        collect_df01_timeouts(entry.ptp_steps().unwrap(), &mut timeouts);
+        assert_eq!(timeouts.len(), expected_count, "{mode} 0xdf01 step count");
+        assert!(
+            timeouts.iter().all(|timeout| *timeout == Some(30_000)),
+            "{mode} 0xdf01 steps must declare timeoutMs: 30000, got {timeouts:?}"
+        );
+        active_df01_count += timeouts.len();
+    }
+    assert_eq!(active_df01_count, 13);
+
+    let cleanup = entries
+        .iter()
+        .find(|entry| entry.to == "mode-mismatch-cleanup")
+        .expect("mode-mismatch-cleanup entry");
+    let mut cleanup_timeouts = Vec::new();
+    collect_df01_timeouts(cleanup.ptp_steps().unwrap(), &mut cleanup_timeouts);
+    assert_eq!(cleanup_timeouts, vec![None]);
+
+    assert_eq!(
+        manifest.properties["0xdf00"].initial_value,
+        Some(DescriptorValue::Int(4))
+    );
+    assert_eq!(
+        manifest.properties["0xdf01"].access,
+        Some(PropertyAccess::ReadWrite)
+    );
+    assert_eq!(
+        manifest.properties["0xdf22"].initial_value,
+        Some(DescriptorValue::Int(5))
+    );
+    assert_eq!(
+        manifest.properties["0xdf24"].initial_value,
+        Some(DescriptorValue::Int(0x0002_0009))
+    );
+}
+
+#[test]
+fn ptp_step_timeout_ms_parses_on_wire_ops_and_rejects_zero_or_non_wire_verbs() {
+    fn manifest_with_step(step_yaml: &str) -> String {
+        format!(
+            r#"schema: camera-config/v1
+camera: {{ manufacturer: Test, model: TimeoutBody }}
+properties:
+  "0xdf01": {{ name: functionMode, type: u16, access: readWrite, initialValue: 0 }}
+  "0xdf2a": {{ name: echoProp, type: u16, access: readWrite, initialValue: 0 }}
+operations:
+  "0x1001": {{ name: GetDeviceInfo, owner: standard-ptp }}
+modes:
+  active: {{ capabilities: [] }}
+connections:
+  app:
+    kind: ptpip
+    commandFraming: standard
+    bindings: {{ host: 192.168.0.1, command: 15740, event: 15741 }}
+    modes: [active]
+    entries:
+      - to: active
+        steps:
+{step_yaml}
+"#
+        )
+    }
+
+    // Valid on all four wire-op verbs.
+    let valid_yaml = manifest_with_step(
+        r#"          - { setProp: "0xdf01", value: 9, timeoutMs: 30000 }
+          - { getProp: "0xdf01", timeoutMs: 15000 }
+          - { readEcho: "0xdf2a", timeoutMs: 25000 }
+          - { sendOp: "0x1001", timeoutMs: 45000 }"#,
+    );
+    let manifest = CameraManifest::from_yaml(&valid_yaml).expect("valid wire-op timeoutMs");
+    let steps = manifest.connections["app"].entries[0].ptp_steps().unwrap();
+    assert_eq!(
+        steps.iter().map(|step| step.timeout_ms).collect::<Vec<_>>(),
+        vec![Some(30_000), Some(15_000), Some(25_000), Some(45_000)]
+    );
+
+    // Rejected when timeoutMs == 0.
+    for zero_step in [
+        r#"          - { setProp: "0xdf01", value: 9, timeoutMs: 0 }"#,
+        r#"          - { getProp: "0xdf01", timeoutMs: 0 }"#,
+        r#"          - { readEcho: "0xdf2a", timeoutMs: 0 }"#,
+        r#"          - { sendOp: "0x1001", timeoutMs: 0 }"#,
+    ] {
+        let error = CameraManifest::from_yaml(&manifest_with_step(zero_step))
+            .expect_err("timeoutMs: 0 must be rejected");
+        assert!(
+            error.to_string().contains("timeoutMs must be > 0"),
+            "unexpected error for {zero_step}: {error}"
+        );
+    }
+
+    // Rejected on non-wire-op verbs.
+    let non_wire_cases = [
+        (
+            "awaitUntil",
+            r#"          - timeoutMs: 30000
+            awaitUntil:
+              source: { poll: "0xdf01" }
+              until: { prop: "0xdf01", eq: 1 }
+              timeoutMs: 5000"#,
+        ),
+        (
+            "if",
+            r#"          - timeoutMs: 30000
+            if:
+              slot: mode
+              equals: 1
+              then: [{ setProp: "0xdf01", value: 1 }]"#,
+        ),
+        (
+            "retry",
+            r#"          - timeoutMs: 30000
+            retry:
+              whenResponseCodes: ["0x2019"]
+              maxAttempts: 2
+              steps: [{ setProp: "0xdf01", value: 1 }]"#,
+        ),
+        (
+            "loop",
+            r#"          - timeoutMs: 30000
+            loop:
+              chunk:
+                total: totalSize
+                size: 1024
+                offsetBind: offset
+                lengthBind: length
+                body: [{ sendOp: "0x1001" }]"#,
+        ),
+        (
+            "openChannel",
+            r#"          - { sendOp: "0x1001" }
+          - { openChannel: event, timeoutMs: 30000 }"#,
+        ),
+        (
+            "closeSession",
+            r#"          - { closeSession: {}, timeoutMs: 30000 }"#,
+        ),
+        (
+            "reopenSession",
+            r#"          - { reopenSession: {}, timeoutMs: 30000 }"#,
+        ),
+    ];
+
+    for (verb, step_yaml) in non_wire_cases {
+        let error = CameraManifest::from_yaml(&manifest_with_step(step_yaml))
+            .expect_err(&format!("timeoutMs must be rejected on {verb}"));
+        assert!(
+            error
+                .to_string()
+                .contains("timeoutMs is valid only for setProp, getProp, readEcho, or sendOp"),
+            "unexpected error for {verb}: {error}"
+        );
+    }
 }

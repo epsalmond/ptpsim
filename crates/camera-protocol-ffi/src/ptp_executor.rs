@@ -1172,10 +1172,11 @@ impl PtpCtx {
             let result = if matches!(step, EntryStep::AwaitUntil { .. }) {
                 self.run_step_once(step, here).await
             } else {
+                let step_timeout_ms = step_deadline_ms(step);
                 let backend = self.backend.clone();
                 let selected = select(
                     Box::pin(self.run_step_once(step, here)),
-                    backend.sleep(DEFAULT_STEP_TIMEOUT_MS),
+                    backend.sleep(step_timeout_ms),
                 )
                 .await;
                 match selected {
@@ -1188,9 +1189,7 @@ impl PtpCtx {
                         match clock {
                             Ok(()) => Err(StepError {
                                 step: here.to_string(),
-                                detail: format!(
-                                    "step deadline exceeded after {DEFAULT_STEP_TIMEOUT_MS}ms"
-                                ),
+                                detail: format!("step deadline exceeded after {step_timeout_ms}ms"),
                                 class: FailureClass::Deadline,
                                 meta: None,
                             }),
@@ -1304,7 +1303,13 @@ impl PtpCtx {
     ) -> Pin<Box<dyn Future<Output = Result<Option<TxMeta>, StepError>> + Send + 'a>> {
         Box::pin(async move {
             match step {
-                EntryStep::SetProp { prop, value, .. } => {
+                EntryStep::SetProp {
+                    prop,
+                    value,
+                    timeout_ms,
+                    ..
+                } => {
+                    let op_timeout_ms = timeout_ms.unwrap_or(DEFAULT_OP_TIMEOUT_MS);
                     let width = self.store.property_value_width(*prop).ok_or_else(|| {
                         self.other(here, format!("property {prop:#06x} has no scalar width"))
                     })?;
@@ -1317,6 +1322,7 @@ impl PtpCtx {
                             vec![*prop as u32],
                             Some(payload),
                             Some(*prop),
+                            op_timeout_ms,
                         )
                         .await?;
                     self.require_ok(here, reply).map(Some)
@@ -1325,8 +1331,10 @@ impl PtpCtx {
                     prop,
                     slot,
                     if_missing,
+                    timeout_ms,
                     ..
                 } => {
+                    let op_timeout_ms = timeout_ms.unwrap_or(DEFAULT_OP_TIMEOUT_MS);
                     let Some(value) = self.runtime_params.get(slot) else {
                         return match if_missing {
                             FfiMissingRuntimeValue::Skip => Ok(None),
@@ -1344,11 +1352,18 @@ impl PtpCtx {
                             vec![*prop as u32],
                             Some(payload),
                             Some(*prop),
+                            op_timeout_ms,
                         )
                         .await?;
                     self.require_ok(here, reply).map(Some)
                 }
-                EntryStep::GetProp { prop, captures, .. } => {
+                EntryStep::GetProp {
+                    prop,
+                    captures,
+                    timeout_ms,
+                    ..
+                } => {
+                    let op_timeout_ms = timeout_ms.unwrap_or(DEFAULT_OP_TIMEOUT_MS);
                     let reply = self
                         .issue(
                             here,
@@ -1356,6 +1371,7 @@ impl PtpCtx {
                             vec![*prop as u32],
                             None,
                             Some(*prop),
+                            op_timeout_ms,
                         )
                         .await?;
                     if reply.meta.response_code != resp::OK {
@@ -1367,7 +1383,13 @@ impl PtpCtx {
                     self.capture_property(here, *prop, captures, &reply.payload)?;
                     Ok(Some(reply.meta))
                 }
-                EntryStep::ReadEcho { prop, captures, .. } => {
+                EntryStep::ReadEcho {
+                    prop,
+                    captures,
+                    timeout_ms,
+                    ..
+                } => {
+                    let op_timeout_ms = timeout_ms.unwrap_or(DEFAULT_OP_TIMEOUT_MS);
                     if captures.iter().any(|capture| {
                         matches!(capture.source, CaptureSourceInfo::RecordMember { .. })
                     }) {
@@ -1380,6 +1402,7 @@ impl PtpCtx {
                             vec![*prop as u32],
                             None,
                             Some(*prop),
+                            op_timeout_ms,
                         )
                         .await?;
                     let read = self.require_ok_reply(here, read)?;
@@ -1391,6 +1414,7 @@ impl PtpCtx {
                             vec![*prop as u32],
                             Some(read.payload),
                             Some(*prop),
+                            op_timeout_ms,
                         )
                         .await?;
                     self.require_ok(here, write).map(Some)
@@ -1400,12 +1424,16 @@ impl PtpCtx {
                     params,
                     captures,
                     repeat,
+                    timeout_ms,
                     ..
                 } => {
+                    let op_timeout_ms = timeout_ms.unwrap_or(DEFAULT_OP_TIMEOUT_MS);
                     let params = self.resolve_params(params, here)?;
                     let mut last = None;
                     for _ in 0..(*repeat).max(1) {
-                        let reply = self.issue(here, *op, params.clone(), None, None).await?;
+                        let reply = self
+                            .issue(here, *op, params.clone(), None, None, op_timeout_ms)
+                            .await?;
                         if reply.meta.response_code == resp::OK {
                             self.apply_captures(
                                 here,
@@ -1440,7 +1468,14 @@ impl PtpCtx {
                 } => {
                     let transport = self.frame_transport(here)?;
                     let reply = self
-                        .issue(here, op::CLOSE_SESSION, Vec::new(), None, None)
+                        .issue(
+                            here,
+                            op::CLOSE_SESSION,
+                            Vec::new(),
+                            None,
+                            None,
+                            DEFAULT_OP_TIMEOUT_MS,
+                        )
                         .await?;
                     let meta = self.require_ok_or_tolerate(here, reply, step_tolerant(step))?;
                     let close_frame = if *transport_close {
@@ -1462,7 +1497,14 @@ impl PtpCtx {
                 EntryStep::ReopenSession { .. } => {
                     let transport = self.frame_transport(here)?;
                     let reply = self
-                        .issue(here, op::CLOSE_SESSION, Vec::new(), None, None)
+                        .issue(
+                            here,
+                            op::CLOSE_SESSION,
+                            Vec::new(),
+                            None,
+                            None,
+                            DEFAULT_OP_TIMEOUT_MS,
+                        )
                         .await?;
                     self.require_ok_or_tolerate(here, reply, step_tolerant(step))?;
                     let close_frame = self
@@ -1733,6 +1775,7 @@ impl PtpCtx {
                             vec![prop as u32],
                             None,
                             Some(prop),
+                            DEFAULT_OP_TIMEOUT_MS,
                         )
                         .await?;
                     let reply = self.require_ok_reply(here, reply)?;
@@ -1873,19 +1916,37 @@ impl PtpCtx {
         params: Vec<u32>,
         data_out: Option<Vec<u8>>,
         property: Option<u16>,
+        op_timeout_ms: u32,
     ) -> Result<WireReply, StepError> {
         match self.backend.clone() {
             TxnBackend::Frame(transport) => {
-                self.issue_frames(here, transport, operation, params, data_out, property)
-                    .await
+                self.issue_frames(
+                    here,
+                    transport,
+                    operation,
+                    params,
+                    data_out,
+                    property,
+                    op_timeout_ms,
+                )
+                .await
             }
             TxnBackend::Transaction(transport) => {
-                self.issue_typed(here, transport, operation, params, data_out, property)
-                    .await
+                self.issue_typed(
+                    here,
+                    transport,
+                    operation,
+                    params,
+                    data_out,
+                    property,
+                    op_timeout_ms,
+                )
+                .await
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn issue_frames(
         &mut self,
         here: &str,
@@ -1894,13 +1955,10 @@ impl PtpCtx {
         params: Vec<u32>,
         data_out: Option<Vec<u8>>,
         property: Option<u16>,
+        op_timeout_ms: u32,
     ) -> Result<WireReply, StepError> {
         let transaction_id = self
-            .transport_deadline(
-                transport.reserve_transaction_id(),
-                DEFAULT_OP_TIMEOUT_MS,
-                here,
-            )
+            .transport_deadline(transport.reserve_transaction_id(), op_timeout_ms, here)
             .await?;
         let command = ptp_core::PtpIpPacket::OperationRequest(ptp_core::OperationRequest {
             data_phase_info: if data_out.is_some() { 2 } else { 1 },
@@ -1910,12 +1968,8 @@ impl PtpCtx {
         });
         let command = frame_encode(self.command_framing, &command)
             .map_err(|error| self.other(here, error.to_string()))?;
-        self.transport_deadline(
-            transport.send_command_frame(command),
-            DEFAULT_OP_TIMEOUT_MS,
-            here,
-        )
-        .await?;
+        self.transport_deadline(transport.send_command_frame(command), op_timeout_ms, here)
+            .await?;
         if let Some(payload) = data_out {
             match self.command_framing {
                 PtpFraming::Standard => {
@@ -1932,7 +1986,7 @@ impl PtpCtx {
                             .map_err(|error| self.other(here, error.to_string()))?;
                         self.transport_deadline(
                             transport.send_command_frame(frame),
-                            DEFAULT_OP_TIMEOUT_MS,
+                            op_timeout_ms,
                             here,
                         )
                         .await?;
@@ -1944,7 +1998,7 @@ impl PtpCtx {
                             .map_err(|error| self.other(here, error.to_string()))?;
                     self.transport_deadline(
                         transport.send_command_frame(data),
-                        DEFAULT_OP_TIMEOUT_MS,
+                        op_timeout_ms,
                         here,
                     )
                     .await?;
@@ -1958,7 +2012,7 @@ impl PtpCtx {
         let mut standard_ended = false;
         for _ in 0..MAX_COMMAND_FRAMES {
             let frame = self
-                .transport_deadline(transport.next_command_frame(), DEFAULT_OP_TIMEOUT_MS, here)
+                .transport_deadline(transport.next_command_frame(), op_timeout_ms, here)
                 .await?;
             let packet = frame_decode(self.command_framing, &frame)
                 .map_err(|error| self.other(here, error.to_string()))?;
@@ -2071,6 +2125,7 @@ impl PtpCtx {
     /// race-against-`sleep` deadline backs the per-call `timeout_ms`. The
     /// daemon owns transaction ids, so the reply meta and any data output
     /// report `0`; a manifest `transactionId` capture on this path binds 0.
+    #[allow(clippy::too_many_arguments)]
     async fn issue_typed(
         &mut self,
         here: &str,
@@ -2079,16 +2134,17 @@ impl PtpCtx {
         params: Vec<u32>,
         data_out: Option<Vec<u8>>,
         property: Option<u16>,
+        op_timeout_ms: u32,
     ) -> Result<WireReply, StepError> {
         let result = self
             .transport_deadline(
                 async move {
                     transport
-                        .execute(operation, params, data_out, DEFAULT_OP_TIMEOUT_MS)
+                        .execute(operation, params, data_out, op_timeout_ms)
                         .await
                         .map_err(PtpTransportError::from)
                 },
-                DEFAULT_OP_TIMEOUT_MS,
+                op_timeout_ms,
                 here,
             )
             .await?;
@@ -2809,6 +2865,58 @@ fn transport_step_error(here: &str, error: PtpTransportError) -> StepError {
         class,
         meta: None,
     }
+}
+
+fn step_deadline_ms(step: &EntryStep) -> u32 {
+    match step {
+        EntryStep::SetProp { timeout_ms, .. }
+        | EntryStep::SetPropRuntime { timeout_ms, .. }
+        | EntryStep::GetProp { timeout_ms, .. }
+        | EntryStep::ReadEcho { timeout_ms, .. }
+        | EntryStep::SendOp { timeout_ms, .. } => timeout_ms.unwrap_or(DEFAULT_STEP_TIMEOUT_MS),
+        EntryStep::If { .. }
+        | EntryStep::IfElse { .. }
+        | EntryStep::Retry { .. }
+        | EntryStep::Loop { .. } => DEFAULT_STEP_TIMEOUT_MS.max(nested_max_timeout(step)),
+        EntryStep::OpenChannel { .. }
+        | EntryStep::ReopenSession { .. }
+        | EntryStep::CloseSession { .. }
+        | EntryStep::AwaitUntil { .. } => DEFAULT_STEP_TIMEOUT_MS,
+    }
+}
+
+fn nested_max_timeout(step: &EntryStep) -> u32 {
+    match step {
+        EntryStep::SetProp { timeout_ms, .. }
+        | EntryStep::SetPropRuntime { timeout_ms, .. }
+        | EntryStep::GetProp { timeout_ms, .. }
+        | EntryStep::ReadEcho { timeout_ms, .. }
+        | EntryStep::SendOp { timeout_ms, .. } => timeout_ms.unwrap_or(0),
+        EntryStep::OpenChannel { .. }
+        | EntryStep::ReopenSession { .. }
+        | EntryStep::CloseSession { .. } => 0,
+        EntryStep::AwaitUntil { on_each, .. } => max_timeout_in_steps(on_each),
+        EntryStep::Retry {
+            steps,
+            fallback_steps,
+            ..
+        } => max_timeout_in_steps(steps).max(max_timeout_in_steps(fallback_steps)),
+        EntryStep::Loop { kind, .. } => match kind {
+            FfiLoopKind::ForEach { body, .. } | FfiLoopKind::Chunk { body, .. } => {
+                max_timeout_in_steps(body)
+            }
+        },
+        EntryStep::If { then_steps, .. } => max_timeout_in_steps(then_steps),
+        EntryStep::IfElse {
+            then_steps,
+            else_steps,
+            ..
+        } => max_timeout_in_steps(then_steps).max(max_timeout_in_steps(else_steps)),
+    }
+}
+
+fn max_timeout_in_steps(steps: &[EntryStep]) -> u32 {
+    steps.iter().map(nested_max_timeout).max().unwrap_or(0)
 }
 
 fn step_verb(step: &EntryStep) -> &'static str {

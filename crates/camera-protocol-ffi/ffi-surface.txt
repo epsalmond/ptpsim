@@ -1245,11 +1245,11 @@ enum EntryParam
   case Runtime(slot: String, shift: u32, mask: Option<u64>)
 
 enum EntryStep
-  case SetProp(prop: u16, value: i64, tolerant: bool)
-  case SetPropRuntime(prop: u16, slot: String, if_missing: FfiMissingRuntimeValue, tolerant: bool)
-  case GetProp(prop: u16, captures: Vec<CaptureInfo>, tolerant: bool)
-  case ReadEcho(prop: u16, captures: Vec<CaptureInfo>, tolerant: bool)
-  case SendOp(op: u16, params: Vec<EntryParam>, captures: Vec<CaptureInfo>, repeat: u32, tolerant: bool)
+  case SetProp(prop: u16, value: i64, tolerant: bool, timeout_ms: Option<u32>)
+  case SetPropRuntime(prop: u16, slot: String, if_missing: FfiMissingRuntimeValue, tolerant: bool, timeout_ms: Option<u32>)
+  case GetProp(prop: u16, captures: Vec<CaptureInfo>, tolerant: bool, timeout_ms: Option<u32>)
+  case ReadEcho(prop: u16, captures: Vec<CaptureInfo>, tolerant: bool, timeout_ms: Option<u32>)
+  case SendOp(op: u16, params: Vec<EntryParam>, captures: Vec<CaptureInfo>, repeat: u32, tolerant: bool, timeout_ms: Option<u32>)
   case OpenChannel(role: SocketRole, tolerant: bool)
   case ReopenSession(tolerant: bool)
   case CloseSession(transport_close: bool, tolerant: bool)
