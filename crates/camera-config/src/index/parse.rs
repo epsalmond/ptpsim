@@ -23,7 +23,7 @@ use super::types::{
     AwaitSource, BleAdvertSignature, BleRequestMtuStep, CccdMode, EstablishmentBlock,
     FamilyBleBlock, FamilyPcssBlock, FamilyUsbBlock, IndexedModel, ManufacturerIndex, ModelView,
     PcssNotifySignature, Predicate, PredicateOp, Signature, SignatureKind, Step, StepValue,
-    WifiHandoffPolicy, MAX_PAD_RIGHT_LENGTH,
+    WifiHandoffPolicy, AWAIT_REJECTION_REASON_KEY, MAX_PAD_RIGHT_LENGTH,
 };
 use crate::error::ConfigError;
 use crate::parse_hex_bytes;
@@ -1208,6 +1208,26 @@ fn validate_step_with_context(
                     .to_string(),
             });
         }
+        if let Some(reason) = &s.rejection_reason {
+            let path = format!("{path}.rejectionReason");
+            if s.fail_when.is_none() {
+                return Err(ConfigError::Validation {
+                    path,
+                    message: "bleAwaitUntil rejectionReason requires failWhen".to_string(),
+                });
+            }
+            if reason.split('_').any(|part| {
+                part.is_empty()
+                    || !part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            }) {
+                return Err(ConfigError::Validation {
+                    path,
+                    message: "must be a lowercase snake-case identifier".to_string(),
+                });
+            }
+        }
         if s.failure_evidence.is_some() && s.fail_when.is_none() {
             return Err(ConfigError::Validation {
                 path: format!("{path}.failureEvidence"),
@@ -1249,6 +1269,16 @@ fn validate_step_with_context(
         }
     }
     if let Step::Retry(s) = step {
+        if s.failure_context
+            .iter()
+            .any(|key| key == AWAIT_REJECTION_REASON_KEY)
+        {
+            return Err(ConfigError::Validation {
+                path: format!("{path}.failureContext"),
+                message: "rejectionReason is reserved for a confirmed BLE await rejection"
+                    .to_string(),
+            });
+        }
         if s.max_attempts == 0 {
             return Err(ConfigError::Validation {
                 path: format!("{path}.maxAttempts"),

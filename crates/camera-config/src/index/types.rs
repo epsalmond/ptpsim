@@ -892,6 +892,9 @@ pub struct BleAwaitUntilStep {
     /// reliably distinguish a read response from a racing notification.
     #[serde(default)]
     pub fail_when: Option<Predicate>,
+    /// Semantic identifier exported only after a confirmed rejection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_reason: Option<String>,
     /// Optional evidence probe for a matching `fail_when`. The probe runs
     /// inside the await budget; rejection becomes terminal only when its
     /// `when` predicate matches the freshly-probed scope.
@@ -913,6 +916,9 @@ pub struct BleAwaitUntilStep {
     #[serde(flatten, default)]
     pub opts: StepOptions,
 }
+
+/// Reserved failure-context key for the manifest's literal await rejection reason.
+pub const AWAIT_REJECTION_REASON_KEY: &str = "rejectionReason";
 
 /// Additional evidence required before a `bleAwaitUntil.failWhen` match is
 /// classified as `conditionRejected`.

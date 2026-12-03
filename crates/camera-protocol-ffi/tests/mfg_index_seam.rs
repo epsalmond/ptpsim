@@ -1615,7 +1615,7 @@ fn xa7_legacy_app_ap_plan_surfaces_read_polling_contract() {
         .expect("X-A7 legacy app AP plan");
     assert_eq!(plan.mechanism, "legacy-app-establish-wifi-ap");
     assert_eq!(plan.prerequisite.as_deref(), Some("legacy-app-pair"));
-    let await_step = plan
+    let (source, until, fail_when, rejection_reason, timeout_ms, interval_ms) = plan
         .steps
         .iter()
         .find_map(|step| match step {
@@ -1623,25 +1623,30 @@ fn xa7_legacy_app_ap_plan_surfaces_read_polling_contract() {
                 source,
                 until,
                 fail_when,
+                rejection_reason,
                 timeout_ms,
                 interval_ms,
                 ..
-            } => Some((source, until, fail_when, timeout_ms, interval_ms)),
+            } => Some((
+                source,
+                until,
+                fail_when,
+                rejection_reason,
+                timeout_ms,
+                interval_ms,
+            )),
             _ => None,
         })
         .expect("AP state await step");
-    assert!(matches!(await_step.0, AwaitSource::Read { .. }));
-    assert_eq!(await_step.1.field, "apState");
-    assert_eq!(await_step.1.value, "1");
-    assert_eq!(
-        await_step
-            .2
-            .as_ref()
-            .map(|predicate| predicate.value.as_str()),
-        Some("3")
-    );
-    assert_eq!(*await_step.3, 45_000);
-    assert_eq!(*await_step.4, 1_000);
+    assert!(matches!(source, AwaitSource::Read { .. }));
+    assert_eq!(until.field, "apState");
+    assert_eq!(until.value, "1");
+    let fail_when = fail_when.as_ref().expect("reserved-transfer rejection");
+    assert_eq!(fail_when.field, "apStateRaw");
+    assert_eq!(fail_when.value, "0300");
+    assert_eq!(rejection_reason.as_deref(), Some("reserved_image_transfer"));
+    assert_eq!(*timeout_ms, 45_000);
+    assert_eq!(*interval_ms, 1_000);
 }
 
 #[test]

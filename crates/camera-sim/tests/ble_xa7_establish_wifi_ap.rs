@@ -185,6 +185,14 @@ fn ap_state_three_ends_the_launch_as_not_connectable() {
     };
     assert_eq!(error.kind, RetryFailureKind::ConditionRejected);
     assert_eq!(error.step, "steps[5].bleAwaitUntil");
+    assert_eq!(
+        error.context,
+        [(
+            "rejectionReason".to_string(),
+            "reserved_image_transfer".to_string()
+        )]
+        .into()
+    );
 }
 
 /// Characteristics the X-A7 registration plan touches, by GATT key, with the

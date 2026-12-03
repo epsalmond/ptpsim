@@ -988,6 +988,20 @@ infer the same disposition from `DeadlineExceeded`, `Other`, the step path, or
 the diagnostic text. A transport/link failure is not a refusal; release the
 failed BLE link before offering a scan/reconnect path.
 
+#### BLE await rejection reasons
+
+An await with a confirmed `failWhen` match can declare a semantic
+`rejectionReason` (Manifest Schema §11.15). The result has kind
+`ConditionRejected` and the manifest-authored value in
+`context["rejectionReason"]`. The reason is absent on timeouts and transport
+errors. The context keeps runtime captures private unless the plan explicitly
+exports them.
+
+The legacy AP-launch plan declares `reserved_image_transfer` when it
+observes AP state 3. Keep the resting BLE link and explain that automatic
+image transfer is active. The identifier lets the host select this guidance
+without decoding the value or reading the diagnostic string.
+
 #### PTP failure conditions
 
 PTP actions can now end with kind `ConditionRejected`. Before this, only BLE
@@ -1041,7 +1055,7 @@ called out above.
 | `acquire` | run inner step (`from[0]`, a `Vec<Step>` of length 1; uniffi 0.31 doesn't accept `Box<Step>` for recursive enums), bind result to `name`. |
 | `acquireFirmware` | read fw via `AcquireSource`, then call `refineEstablishment(...)`. Raw USB plans accept `userPrompt`; BLE-derived `bleRead` and `bleAdvert` sources are invalid there. |
 | `if` | evaluate `condition` (`Predicate{field, op, value}`) against scope; walk `thenBranch` or `elseBranch`. If `tolerant: true` and the predicate's `field` isn't in scope, evaluate `false` rather than erroring. |
-| `retry` | run `steps`; when a failure's stable kind equals `whenFailure`, run `onFailure` in the same scope and evaluate `retryWhen`. Retry only when it is true and `maxAttempts` is not exhausted, sleeping `retryDelayMs` first. Unselected failures escape unchanged. Terminal selected failures include only the named `failureContext` values. Repeated subscriptions to the same GATT characteristic and mode are reused within the walk. |
+| `retry` | run `steps`; when a failure's stable kind equals `whenFailure`, run `onFailure` in the same scope and evaluate `retryWhen`. Retry only when it is true and `maxAttempts` is not exhausted, sleeping `retryDelayMs` first. Unselected failures escape unchanged. A terminal selected failure retains its context and adds the named `failureContext` values. Repeated subscriptions to the same GATT characteristic and mode are reused within the walk. |
 | `nikonLssAuthenticate` | resolve `clientDeviceId` and fresh runtime `nonce` to exactly 8 bytes each; enable indications on `gatt`; perform the exact four 17-byte LSS stages. Retain the resulting opaque cipher session only inside the walk. Bind nothing to scope or FFI. Optional `timeoutMs` is the per-stage budget (default 10 seconds). |
 | `nikonLssReadConnectionConfiguration` | require the executor-private LSS session, read `gatt` once, decrypt/decode its fixed flags/Wi-Fi/security/optional-SPP layout, and bind only the declared `*CaptureAs` fields. Malformed lengths and calls before authentication fail the step. |
 

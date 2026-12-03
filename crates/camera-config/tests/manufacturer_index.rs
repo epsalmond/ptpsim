@@ -2044,6 +2044,38 @@ fn retry_validation_rejects_zero_max_attempts() {
 }
 
 #[test]
+fn rejection_reason_requires_a_terminal_condition() {
+    let yaml = await_fixture(
+        r#"                source: { read: statusChar }
+                capture: { at: 0, length: 1, encoding: u8, name: status }
+                until: { status: { eq: 1 } }
+                rejectionReason: reserved_image_transfer
+                timeoutMs: 5000"#,
+    );
+    let error = ResolvedManufacturerIndex::from_yaml(&yaml).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("rejectionReason requires failWhen"),
+        "got: {error}"
+    );
+}
+
+#[test]
+fn rejection_reason_cannot_be_exported_from_runtime_scope() {
+    let yaml = data("fuji/index.yaml").replacen(
+        "failureContext: [apState, stateErrorDetails]",
+        "failureContext: [apState, rejectionReason]",
+        1,
+    );
+    let error = ResolvedManufacturerIndex::from_yaml(&yaml).unwrap_err();
+    assert!(
+        error.to_string().contains("rejectionReason is reserved"),
+        "got: {error}"
+    );
+}
+
+#[test]
 fn seeded_notify_rejects_fail_when_at_validation() {
     let yaml = await_fixture(
         r#"                source: { notify: { gatt: statusChar, seedRead: true } }

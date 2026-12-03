@@ -29,6 +29,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use camera_config::index::eval;
+use camera_config::index::types::AWAIT_REJECTION_REASON_KEY;
 use camera_config::index::{
     AcquireSource, AwaitSource, BleAwaitUntilStep, BleNotifyStep, BleNotifyUntil,
     BleWriteChunkStep, Encoding, EstablishmentBlock, NotifyCapture, Predicate, PredicateOp, Step,
@@ -2444,7 +2445,7 @@ fn condition_rejected_err(here: &str, s: &BleAwaitUntilStep) -> StepError {
                 evidence.when.value
             )
         });
-    StepError::condition_rejected(
+    let mut error = StepError::condition_rejected(
         here,
         format!(
             "`failWhen` matched ({} {} {}){}",
@@ -2453,7 +2454,14 @@ fn condition_rejected_err(here: &str, s: &BleAwaitUntilStep) -> StepError {
             predicate.value,
             evidence
         ),
-    )
+    );
+    if let Some(reason) = &s.rejection_reason {
+        error.context.push(KeyValue {
+            key: AWAIT_REJECTION_REASON_KEY.to_string(),
+            value: reason.clone(),
+        });
+    }
+    error
 }
 
 fn await_timeout_err(
@@ -3129,6 +3137,7 @@ mod tests {
                 op: PredicateOp::Eq,
                 value: "32768".into(),
             }),
+            rejection_reason: None,
             failure_evidence: None,
             on_each: vec![],
             timeout_ms: 20_000,

@@ -1761,7 +1761,7 @@ enum Step
   case BlePeripheralName(capture_as: String, opts: StepOptions)
   case BleSubscribe(gatt: String, timeout_ms: u32, mode: CccdMode, opts: StepOptions)
   case BleNotify(gatt: String, until: BleNotifyUntil, capture_as: Option<String>, capture: Vec<NotifyCapture>, mode: CccdMode, timeout_ms: u32, opts: StepOptions)
-  case BleAwaitUntil(source: AwaitSource, capture: Vec<NotifyCapture>, capture_as: Option<String>, until: Predicate, fail_when: Option<Predicate>, failure_evidence: Option<BleAwaitFailureEvidence>, on_each: Vec<Step>, timeout_ms: u32, interval_ms: u32, opts: StepOptions)
+  case BleAwaitUntil(source: AwaitSource, capture: Vec<NotifyCapture>, capture_as: Option<String>, until: Predicate, fail_when: Option<Predicate>, rejection_reason: Option<String>, failure_evidence: Option<BleAwaitFailureEvidence>, on_each: Vec<Step>, timeout_ms: u32, interval_ms: u32, opts: StepOptions)
   case BleWriteChunk(source: String, index: String, size: u32, gatt: String, frame: Vec<ChunkFrameField>, sentinel_index: u32, checksum: Option<ChunkChecksum>, opts: StepOptions)
   case Acquire(name: String, from: Vec<Step>, opts: StepOptions)
   case AcquireFirmware(from: AcquireSource, opts: StepOptions)

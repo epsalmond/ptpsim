@@ -555,6 +555,8 @@ pub enum Step {
         /// Optional terminal rejection evaluated after `until`. Invalid with
         /// a seeded notify source; use an explicit pre-command read instead.
         fail_when: Option<Predicate>,
+        /// Manifest-authored identifier for a confirmed rejection.
+        rejection_reason: Option<String>,
         /// Additional evidence required before `fail_when` becomes terminal.
         failure_evidence: Option<BleAwaitFailureEvidence>,
         /// Steps run each iteration `until` is not yet met, before the next
@@ -1202,6 +1204,7 @@ fn step_from_ix(
             capture_as: inner.capture_as.clone(),
             until: (&inner.until).into(),
             fail_when: inner.fail_when.as_ref().map(Into::into),
+            rejection_reason: inner.rejection_reason.clone(),
             failure_evidence: inner
                 .failure_evidence
                 .as_ref()
