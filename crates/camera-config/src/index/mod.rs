@@ -42,5 +42,5 @@ pub use types::{
     PredicateOp, ReconnectDisposition, ReconnectSuggestion, RetryFailureKind, RetryStep,
     SessionOpenPolicy, Signature, SignatureKind, Step, StepConfirmation, StepOptions, StepValue,
     SuggestsBlock, Transform, UsbAwaitInterruptStep, UsbBulkInStep, UsbBulkOutStep, UsbClaimStep,
-    UsbInterfaceTriple, WifiHandoffPolicy, WifiJoinPolicy,
+    UsbInterfaceTriple, WifiHandoffPolicy, WifiJoinExpiryPolicy, WifiJoinPolicy,
 };
