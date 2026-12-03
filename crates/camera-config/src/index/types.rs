@@ -255,11 +255,29 @@ pub struct EstablishmentBlock {
     pub post_exit_readiness: Vec<Step>,
     #[serde(default)]
     pub steps: Vec<Step>,
+    /// Responses to notifications delivered over this plan's subscribed BLE link.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notification_responses: Vec<BleNotificationResponse>,
     /// Timing and retry values the consumer uses to join the Wi-Fi network
     /// this plan returns and open the PTP/IP session on it (schema §11.31).
     /// `None` means the plan declares no policy. USB plans reject it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wifi_handoff: Option<WifiHandoffPolicy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BleNotificationResponse {
+    pub notify_gatt: String,
+    pub match_payload: String,
+    pub write_gatt: String,
+    pub write_encoding: BleNotificationWriteEncoding,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BleNotificationWriteEncoding {
+    LocalDateTime,
 }
 
 /// Wi-Fi handoff policy (schema §11.31). One handoff attempt is one join

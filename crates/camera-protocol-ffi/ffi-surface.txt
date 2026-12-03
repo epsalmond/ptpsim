@@ -97,9 +97,21 @@ record BleLiteralWriteInfo
   field value: Bytes
   field required: bool
 
+record BleLocalDateTime
+  field year: u16
+  field month: u8
+  field day: u8
+  field hour: u8
+  field minute: u8
+  field second: u8
+
 record BleManufacturerData
   field company_id: u16
   field payload: Bytes
+
+record BleNotificationWrite
+  field characteristic: String
+  field value: Bytes
 
 record BleServiceData
   field uuid: String
@@ -1851,6 +1863,8 @@ object ConfigStore
   method action(connection: String, verb: ActionVerb) -> Option<Action>
   method action_catalog() -> ActionCatalog
   method ble_action(model: String, action: String) -> Option<BleActionPlan>
+  method ble_notification_response(plan_handle: String, characteristic: String, notification: Bytes, local_time: BleLocalDateTime) throws(CodecError) -> Option<BleNotificationWrite>
+  method ble_notification_response_sources(plan_handle: String) throws(CodecError) -> Vec<String>
   method build_pcss_callback_ack(connection: String) throws(CodecError) -> Bytes
   method build_pcss_discovery(connection: String, callback_ipv4: String) throws(CodecError) -> Bytes
   method build_pcss_init(connection: String, initiator_guid: Bytes, client_ipv4: String, friendly_name: String) throws(CodecError) -> Bytes

@@ -766,7 +766,7 @@ pub(crate) struct ResolvedPlanRef<'a> {
 
 pub(crate) fn resolve_plan_ref<'a, E>(
     store: &'a ConfigStore,
-    plan_handle: &'a str,
+    plan_handle: &str,
     unknown: impl Fn(String) -> E,
 ) -> Result<ResolvedPlanRef<'a>, E> {
     let (model, selector) = plan_handle

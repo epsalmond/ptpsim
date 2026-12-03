@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_yaml::Value;
 
 use super::types::{
-    AwaitSource, BleAdvertSignature, BleRequestMtuStep, EstablishmentBlock, FamilyBleBlock,
-    FamilyPcssBlock, FamilyUsbBlock, IndexedModel, ManufacturerIndex, ModelView,
+    AwaitSource, BleAdvertSignature, BleRequestMtuStep, CccdMode, EstablishmentBlock,
+    FamilyBleBlock, FamilyPcssBlock, FamilyUsbBlock, IndexedModel, ManufacturerIndex, ModelView,
     PcssNotifySignature, Predicate, PredicateOp, Signature, SignatureKind, Step, StepValue,
     WifiHandoffPolicy, MAX_PAD_RIGHT_LENGTH,
 };
@@ -319,6 +319,19 @@ fn build_ble_block(
                     ),
                 )?;
             }
+            if let Some(responses) = plan
+                .get_mut("notificationResponses")
+                .and_then(Value::as_sequence_mut)
+            {
+                for (i, response) in responses.iter_mut().enumerate() {
+                    let path = format!(
+                        "models.{}.establishments.{mech}.notificationResponses[{i}]",
+                        model.id
+                    );
+                    resolve_optional_gatt_field(response, "notifyGatt", &gatt_map, &path)?;
+                    resolve_optional_gatt_field(response, "writeGatt", &gatt_map, &path)?;
+                }
+            }
             if let Some(steps) = plan.get_mut("steps").and_then(|s| s.as_sequence_mut()) {
                 resolve_gatt_names_in_steps(
                     steps,
@@ -439,6 +452,15 @@ fn build_usb_block(
             return Err(ConfigError::Validation {
                 path: format!("models.{}.usb.establishments.{mech}.wifiHandoff", model.id),
                 message: "a USB establishment plan has no Wi-Fi handoff (schema §11.31)".into(),
+            });
+        }
+        if !est.notification_responses.is_empty() {
+            return Err(ConfigError::Validation {
+                path: format!(
+                    "models.{}.usb.establishments.{mech}.notificationResponses",
+                    model.id
+                ),
+                message: "notificationResponses requires a BLE link (schema §11.3a)".into(),
             });
         }
         validate_establishment(est, &BTreeMap::new(), &model.id, mech)?;
@@ -768,12 +790,13 @@ fn resolve_gatt_field(
     let Some(Value::String(name)) = m.get(&gatt_key).cloned() else {
         return Ok(());
     };
-    let resolved = resolve_one_gatt_name(&name, gatt, path_ctx)?;
+    let resolved = resolve_one_gatt_name(&name, gatt, &format!("{path_ctx}.gatt"))?;
     m.insert(gatt_key, Value::String(resolved));
     Ok(())
 }
 
-/// Resolve a single symbolic GATT name to its UUID (or accept an inline UUID).
+/// Resolve a symbolic GATT name or accept an inline UUID. Use the authored
+/// field's full path in a validation error.
 pub(crate) fn resolve_one_gatt_name(
     name: &str,
     gatt: &BTreeMap<String, String>,
@@ -786,7 +809,7 @@ pub(crate) fn resolve_one_gatt_name(
         Ok(name.to_string())
     } else {
         Err(ConfigError::Validation {
-            path: format!("{path_ctx}.gatt"),
+            path: path_ctx.to_string(),
             message: format!("undefined gatt symbolic name '{name}'"),
         })
     }
@@ -838,6 +861,7 @@ fn validate_establishment(
     mechanism: &str,
 ) -> Result<(), ConfigError> {
     validate_establishment_activities(est, model_id, mechanism)?;
+    validate_notification_responses(est, model_id, mechanism)?;
     if let Some(policy) = &est.wifi_handoff {
         validate_wifi_handoff(policy, model_id, mechanism)?;
     }
@@ -853,6 +877,43 @@ fn validate_establishment(
             &format!("models.{model_id}.establishments.{mechanism}.steps[{i}]"),
             &mut confirmation_path,
         )?;
+    }
+    Ok(())
+}
+
+fn validate_notification_responses(
+    est: &EstablishmentBlock,
+    model_id: &str,
+    mechanism: &str,
+) -> Result<(), ConfigError> {
+    let mut sources = BTreeSet::new();
+    for (i, rule) in est.notification_responses.iter().enumerate() {
+        let path =
+            format!("models.{model_id}.establishments.{mechanism}.notificationResponses[{i}]");
+        if crate::parse_hex_bytes(&rule.match_payload).is_none() {
+            return Err(ConfigError::Validation {
+                path: format!("{path}.matchPayload"),
+                message: "expected a nonempty hex byte string".into(),
+            });
+        }
+        if !sources.insert(rule.notify_gatt.to_ascii_lowercase()) {
+            return Err(ConfigError::Validation {
+                path: format!("{path}.notifyGatt"),
+                message: "duplicate notification response source".into(),
+            });
+        }
+        if !est.steps.iter().any(|step| {
+            matches!(step, Step::BleSubscribe(subscribe)
+                if subscribe.mode == CccdMode::Notify
+                && subscribe.gatt.eq_ignore_ascii_case(&rule.notify_gatt))
+        }) {
+            return Err(ConfigError::Validation {
+                path: format!("{path}.notifyGatt"),
+                message:
+                    "response requires a top-level notify subscription on the same characteristic"
+                        .into(),
+            });
+        }
     }
     Ok(())
 }
