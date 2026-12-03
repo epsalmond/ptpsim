@@ -140,9 +140,11 @@ AP-state and function-launch behavior (#621):
 - Launching before pairing finishes on the camera (while showing the
   post-pairing date prompt) returns a Write Response, keeps AP state at
   `00 00`, and starts no Wi-Fi network.
-- Not established on hardware: launch values `01 00`, `02 00`, and `03 00`;
-  AP-state values other than `00 00` and `01 00`; and behavior once a Wi-Fi
-  client joins.
+- Writing function launch `03 00` on an X-A7 (`DeviceInfo` version `1.32`)
+  yields AP-state `01 00` in 0.47 s, and the open Wi-Fi network becomes visible
+  within 4 to 5 s (#645).
+- Not established on hardware: launch values `01 00`, `02 00`, and `05 00`;
+  and AP-state values other than `00 00` and `01 00`.
 
 The app reads AP state as a `u16-le`:
 
@@ -327,3 +329,25 @@ step in the app.
 - Function mode and feature-version properties select photo receipt, GPS
   assist, photo viewing, remote shooting, remote photo viewing, reserved photo
   receipt, and firmware update.
+
+Live runs on an X-A7 (`DeviceInfo` version `1.32`) over `legacy-app`
+(`192.168.0.1:55740`) after BLE launch `03 00` and Wi-Fi join established the
+following PTP/IP behavior (#645):
+
+- `legacyApp82` initialization (82 bytes) succeeded with the expected 68-byte
+  acknowledgement (responder GUID `0870b0610a8b4593b2e79357dd36e050`, model
+  `"X-A7"`).
+- `OpenSession` (`0x1002`), `GetDeviceInfo` (`0x1001`, firmware version
+  `1.32`), `GetObjectHandles` (`0x1007`), `CloseSession` (`0x1003`), and the
+  `08000000ffffffff` close sentinel all returned `0x2001` (`OK`).
+- `GetDevicePropValue(0xd212)` (`0x1015 0xd212`) returned `0x2001` with a
+  38-byte record stream: a `u16-le` count (`6`) followed by
+  `(propId: u16-le, value: u32-le)` entries for `0xdf00`, `0xd220`, `0xd222`,
+  `0xd52f`, `0xd400`, and `0xd401`.
+- Direct `GetDevicePropValue(0xdf00)` (`0x1015 0xdf00`) returned `0x2007`
+  (`InvalidCodeFormat`), both immediately after `OpenSession` and after
+  `0x1001` plus `0x1015 0xd212`.
+- `GetDevicePropDesc` (`0x1014`) returned `0x200a` (`DevicePropNotSupported`)
+  for `0xdf00`, `0xdf01`, `0xdf22`, and `0xdf24`.
+- Direct `GetDevicePropValue` (`0x1015`) succeeded for `0xdf01` (2 bytes,
+  `u16`), `0xdf22` (4 bytes, `u32`), and `0xdf24` (4 bytes, `u32`).

@@ -74,6 +74,7 @@ pub mod resp {
     pub const GENERAL_ERROR: u16 = 0x2002;
     pub const SESSION_NOT_OPEN: u16 = 0x2003;
     pub const OPERATION_NOT_SUPPORTED: u16 = 0x2005;
+    pub const INVALID_CODE_FORMAT: u16 = 0x2007;
     pub const INVALID_OBJECT_HANDLE: u16 = 0x2009;
     pub const DEVICE_PROP_NOT_SUPPORTED: u16 = 0x200a;
     pub const INVALID_PARAMETER: u16 = 0x201d;

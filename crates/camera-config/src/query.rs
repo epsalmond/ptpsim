@@ -259,6 +259,48 @@ impl Property {
         })
     }
 
+    /// Whether `GetDevicePropDesc` is unsupported for this property in the given scope.
+    pub fn is_descriptor_unsupported(
+        &self,
+        connection: &str,
+        mode: Option<&str>,
+        observed: &PropView,
+    ) -> bool {
+        self.dispositions.iter().any(|d| {
+            d.disposition == crate::model::PropertyDispositionKind::DescriptorUnsupported
+                && disposition_scope_matches(
+                    &d.connections,
+                    &d.modes,
+                    &d.when,
+                    connection,
+                    mode,
+                    observed,
+                )
+        })
+    }
+
+    /// Non-OK response code when direct `GetDevicePropValue` is refused in the given scope.
+    pub fn direct_read_refusal_code(
+        &self,
+        connection: &str,
+        mode: Option<&str>,
+        observed: &PropView,
+    ) -> Option<u16> {
+        self.dispositions.iter().find_map(|d| {
+            (d.disposition == crate::model::PropertyDispositionKind::DirectReadRefused
+                && disposition_scope_matches(
+                    &d.connections,
+                    &d.modes,
+                    &d.when,
+                    connection,
+                    mode,
+                    observed,
+                ))
+            .then(|| d.response_code.as_deref().and_then(parse_hex_code))
+            .flatten()
+        })
+    }
+
     fn static_value_label(&self, value: i64) -> Option<&str> {
         self.value_rows
             .iter()

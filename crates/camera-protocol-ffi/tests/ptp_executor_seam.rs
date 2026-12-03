@@ -3549,3 +3549,291 @@ fn unclassified_activity_failure_keeps_kind_other() {
             if failure.kind == ExecutorStepFailureKind::Other && failure.context.is_empty()
     )));
 }
+
+impl EngineTransport {
+    fn from_manifest_yaml(
+        yaml: &str,
+        connection: &str,
+        framing: PtpFraming,
+        event_framing: PtpFraming,
+    ) -> Self {
+        let manifest = CameraManifest::from_yaml(yaml).expect("manifest loads");
+        let root = unique_temp_root("ptpsim-ffi-custom");
+        let dcim = root.join("DCIM/100_FUJI");
+        std::fs::create_dir_all(&dcim).expect("temp media root");
+        std::fs::write(dcim.join("DSCF0001.JPG"), b"\xff\xd8ffi-test\xff\xd9").expect("test jpeg");
+        let mut media = MediaStore::open(root).expect("media store");
+        media.scan().expect("scan media");
+        let first_handle = media
+            .handles(ObjectQuery {
+                format: Some(ptp_core::codes::format::EXIF_JPEG),
+                ..Default::default()
+            })
+            .into_iter()
+            .next()
+            .expect("jpeg handle");
+        let mut engine = Engine::new(manifest, media);
+        engine.bind_connection(connection);
+        let reply = engine.on_operation(
+            &OperationRequest {
+                data_phase_info: 1,
+                code: ptp_core::codes::op::OPEN_SESSION,
+                transaction_id: 1,
+                params: vec![1],
+            },
+            None,
+        );
+        assert!(matches!(reply, Reply::Response(response) if response.code == 0x2001));
+        Self {
+            framing,
+            event_framing,
+            state: Mutex::new(EngineState {
+                engine,
+                pending_data_out: None,
+                replies: VecDeque::new(),
+                operations: Vec::new(),
+                requests: Vec::new(),
+                data_writes: Vec::new(),
+                opened_channels: Vec::new(),
+                calls: Vec::new(),
+                operations_by_tid: BTreeMap::new(),
+                next_tid: 2,
+            }),
+            first_handle,
+            suppress_events: AtomicBool::new(false),
+            fire_deadlines: AtomicBool::new(false),
+            truncate_standard_data: AtomicBool::new(false),
+            standard_data_total_override: Mutex::new(None),
+            duplicate_single_frame_data: AtomicBool::new(false),
+            data_override: Mutex::new(None),
+            close_calls: AtomicUsize::new(0),
+            reopen_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn set_prop_u16(&self, prop: u16, value: u16) {
+        let mut state = self.state.lock().expect("state");
+        let tid = state.next_tid;
+        state.next_tid += 1;
+        let reply = state.engine.on_operation(
+            &OperationRequest {
+                data_phase_info: 2,
+                code: ptp_core::codes::op::SET_DEVICE_PROP_VALUE,
+                transaction_id: tid,
+                params: vec![u32::from(prop)],
+            },
+            Some(&value.to_le_bytes()),
+        );
+        assert!(matches!(reply, Reply::Response(response) if response.code == 0x2001));
+    }
+}
+
+#[test]
+fn xa7_legacy_app_entries_extract_df00_from_d212_and_select_expected_branch() {
+    let xa7_yaml = data("fuji/xa7/xa7.yaml");
+    let store = ConfigStore::from_bundle(xa7_yaml.clone(), Some(data("fuji/fuji.yaml")))
+        .expect("X-A7 bundle loads");
+
+    let cases = [
+        ("photo-receiver", 4u16, 8u16),
+        ("photo-receiver", 6u16, 8u16),
+        ("photo-receiver", 2u16, 1u16),
+        ("photo-viewer", 4u16, 9u16),
+        ("photo-viewer", 6u16, 9u16),
+        ("photo-viewer", 2u16, 2u16),
+        ("gps-assist", 4u16, 10u16),
+        ("gps-assist", 6u16, 10u16),
+        ("gps-assist", 2u16, 17u16),
+    ];
+
+    for (mode, df00_value, expected_df01) in cases {
+        let transport = Arc::new(EngineTransport::from_manifest_yaml(
+            &xa7_yaml,
+            "legacy-app",
+            PtpFraming::Usb,
+            PtpFraming::Usb,
+        ));
+        if df00_value != 4 {
+            transport.set_prop_u16(0xdf00, df00_value);
+        }
+        let outcome = block_on(run_mode_entry(
+            store.clone(),
+            "legacy-app".into(),
+            None,
+            mode.into(),
+            transport.clone(),
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ))
+        .unwrap_or_else(|error| panic!("{mode} with 0xdf00={df00_value} failed: {error}"));
+
+        assert_eq!(transport.request_count(0x1015, &[0xd212]), 1, "{mode}");
+        assert_eq!(
+            transport.request_count(0x1015, &[0xdf00]),
+            0,
+            "{mode} must not direct-read 0xdf00"
+        );
+        assert_eq!(
+            transport.data_writes(0x1016, &[0xdf01]),
+            [expected_df01.to_le_bytes().to_vec()],
+            "{mode} with 0xdf00={df00_value}"
+        );
+        assert!(outcome.scope.iter().any(|entry| {
+            entry.key == "cameraFunctionMode"
+                && matches!(entry.value, ActionValue::U64 { value } if value == u64::from(df00_value))
+        }));
+    }
+}
+
+#[test]
+fn record_member_capture_rejects_missing_member_without_reusing_stale_observed_state() {
+    let yaml = r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: RecordMember, firmware: "1" }
+operations:
+  "0x1002": { name: OpenSession, connections: [legacy-app] }
+  "0x1015": { name: GetDevicePropValue, connections: [legacy-app] }
+properties:
+  "0xdf00": { name: cameraFunctionMode, type: u16, access: readWrite, initialValue: 6 }
+  "0xd220": { name: receiverAvailability, type: u32, access: readOnly, initialValue: 68 }
+  "0xd212":
+    name: liveStatus
+    type: u8a
+    access: readOnly
+    payload:
+      form: recordStream
+      countWidth: 2
+      record: { codeWidth: 2, valueWidth: 4 }
+      members:
+        - { code: "0xdf00", encoding: { kind: fixed, width: 4 } }
+        - "0xd220"
+connections:
+  legacy-app:
+    commandFraming: usb
+    eventFraming: usb
+    modes: [viewer]
+    entries:
+      - to: viewer
+        steps:
+          - { getProp: "0xd212" }
+          - getProp: "0xd212"
+            captures: [{ bind: cameraFunctionMode, as: recordMember, member: "0xdf00" }]
+modes:
+  viewer: {}
+"#;
+    let store = ConfigStore::from_bundle(yaml.into(), None).expect("manifest loads");
+    let transport = Arc::new(EngineTransport::from_manifest_yaml(
+        yaml,
+        "legacy-app",
+        PtpFraming::Usb,
+        PtpFraming::Usb,
+    ));
+    // First 0xd212 read succeeds normally and populates self.observed with 0xdf00=6.
+    // Second 0xd212 read omits 0xdf00 (only 0xd220=0x44); recordMember must fail rather
+    // than reading stale 0xdf00=6 back from self.observed.
+    transport.install_fault(FaultSpec {
+        selector: FaultSelector {
+            operation: 0x1015,
+            params: Some(vec![0xd212]),
+            skip: 1,
+            count: Some(1),
+        },
+        mutation: FaultMutation::ReplaceData {
+            bytes: vec![
+                0x01, 0x00, // count = 1
+                0x20, 0xd2, 0x44, 0x00, 0x00, 0x00, // 0xd220 = 0x44
+            ],
+        },
+    });
+
+    let error = block_on(run_mode_entry(
+        store,
+        "legacy-app".into(),
+        None,
+        "viewer".into(),
+        transport,
+        Arc::new(Reports::default()),
+        Arc::new(Activities::default()),
+        Vec::new(),
+    ))
+    .expect_err("omitted recordMember must fail instead of reusing stale observed value");
+
+    assert!(
+        matches!(
+            error,
+            PtpExecutorError::StepFailed {
+                kind: ExecutorStepFailureKind::Other,
+                ref detail,
+                ..
+            } if detail.contains("omitted member 0xdf00")
+        ),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
+fn record_member_capture_rejects_negative_signed_member() {
+    let yaml = r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: NegativeMember, firmware: "1" }
+operations:
+  "0x1002": { name: OpenSession, connections: [legacy-app] }
+  "0x1015": { name: GetDevicePropValue, connections: [legacy-app] }
+properties:
+  "0x5010": { name: exposureBias, type: i16, access: readWrite, initialValue: -5 }
+  "0xd212":
+    name: liveStatus
+    type: u8a
+    access: readOnly
+    payload:
+      form: recordStream
+      countWidth: 2
+      record: { codeWidth: 2, valueWidth: 4 }
+      members:
+        - { code: "0x5010", encoding: { kind: signed, width: 4 } }
+connections:
+  legacy-app:
+    commandFraming: usb
+    eventFraming: usb
+    modes: [viewer]
+    entries:
+      - to: viewer
+        steps:
+          - getProp: "0xd212"
+            captures: [{ bind: bias, as: recordMember, member: "0x5010" }]
+modes:
+  viewer: {}
+"#;
+    let store = ConfigStore::from_bundle(yaml.into(), None).expect("manifest loads");
+    let transport = Arc::new(EngineTransport::from_manifest_yaml(
+        yaml,
+        "legacy-app",
+        PtpFraming::Usb,
+        PtpFraming::Usb,
+    ));
+
+    let error = block_on(run_mode_entry(
+        store,
+        "legacy-app".into(),
+        None,
+        "viewer".into(),
+        transport,
+        Arc::new(Reports::default()),
+        Arc::new(Activities::default()),
+        Vec::new(),
+    ))
+    .expect_err("negative signed recordMember value must fail decode");
+
+    assert!(
+        matches!(
+            error,
+            PtpExecutorError::StepFailed {
+                kind: ExecutorStepFailureKind::Other,
+                ref detail,
+                ..
+            } if detail.contains("non-numeric or negative")
+        ),
+        "unexpected error: {error:?}"
+    );
+}

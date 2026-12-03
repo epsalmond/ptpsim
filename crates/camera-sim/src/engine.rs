@@ -1337,7 +1337,8 @@ impl Engine {
                 if let Some(reply) = self.property_gate_reply(code) {
                     return reply;
                 }
-                if self.property_is_valueless(code) {
+                if self.property_is_valueless(code) || self.property_descriptor_is_unsupported(code)
+                {
                     return Self::err(tid, resp::DEVICE_PROP_NOT_SUPPORTED);
                 }
                 if self.operation_availability_error(code).is_some() {
@@ -1369,6 +1370,9 @@ impl Engine {
                 }
                 if self.property_is_valueless(code) {
                     return Self::err(tid, resp::DEVICE_PROP_NOT_SUPPORTED);
+                }
+                if let Some(response_code) = self.property_direct_read_refusal(code) {
+                    return Self::err(tid, response_code);
                 }
                 // A deferred op-effect transition settles on its scheduled poll.
                 self.state.resolve_pending(code);
@@ -2018,6 +2022,26 @@ impl Engine {
         }
         let observed = self.observed_view();
         prop.is_write_silent_refusal(&self.connection, self.disposition_mode(), &observed)
+    }
+
+    fn property_descriptor_is_unsupported(&self, code: u16) -> bool {
+        let Some(prop) = self.manifest.property(code) else {
+            return false;
+        };
+        if prop.dispositions.is_empty() {
+            return false;
+        }
+        let observed = self.observed_view();
+        prop.is_descriptor_unsupported(&self.connection, self.disposition_mode(), &observed)
+    }
+
+    fn property_direct_read_refusal(&self, code: u16) -> Option<u16> {
+        let prop = self.manifest.property(code)?;
+        if prop.dispositions.is_empty() {
+            return None;
+        }
+        let observed = self.observed_view();
+        prop.direct_read_refusal_code(&self.connection, self.disposition_mode(), &observed)
     }
 
     fn operation_is_silent(&self, code: u16) -> bool {

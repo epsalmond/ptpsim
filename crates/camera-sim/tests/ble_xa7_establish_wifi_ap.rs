@@ -6,8 +6,11 @@ use camera_config::index::{
 };
 use camera_config::CameraManifest;
 use camera_media_store::MediaStore;
-use camera_sim::{walk_establishment, BleError, BleEvent, BleResponder, Engine, Reply, WalkError};
-use ptp_core::{DeviceInfo, OperationRequest};
+use camera_sim::{
+    walk_establishment, walk_ptpip_in, BleError, BleEvent, BleResponder, Engine, Reply, WalkError,
+};
+use ptp_core::codes::{op, resp};
+use ptp_core::{DeviceInfo, OperationRequest, PropValue};
 
 const PAIRING_KEY_HEX: &str = "095ee904";
 const PAIRING_KEY_BYTES: &[u8] = &[0x09, 0x5e, 0xe9, 0x04];
@@ -105,10 +108,167 @@ fn device_info_advertises_property_operations_used_by_the_manifest() {
         engine.on_operation(&request(0x1001, 2, vec![]), None),
     ))
     .expect("decode X-A7 DeviceInfo");
-    for operation in [0x1014, 0x1015, 0x1016] {
+    for operation in [0x1001, 0x1014, 0x1015, 0x1016] {
         assert!(
             device_info.operations_supported.contains(&operation),
             "DeviceInfo omits 0x{operation:04x}"
+        );
+    }
+}
+
+#[test]
+fn xa7_legacy_app_d212_and_property_dispositions_match_hardware_evidence() {
+    use protocol_primitives::quirk::{
+        parse_typed_record_stream, RecordStreamDescriptor, RecordStreamLayout, RecordValueEncoding,
+    };
+
+    let (mut engine, _media_root) = engine();
+    engine.bind_connection("legacy-app");
+    let open = engine.on_operation(&request(op::OPEN_SESSION, 1, vec![1]), None);
+    assert!(matches!(open, Reply::Response(response) if response.code == resp::OK));
+
+    let device_info = DeviceInfo::decode(&data_reply(
+        engine.on_operation(&request(op::GET_DEVICE_INFO, 2, vec![]), None),
+    ))
+    .expect("decode X-A7 DeviceInfo");
+    assert!(device_info
+        .operations_supported
+        .contains(&op::GET_DEVICE_INFO));
+    assert!(device_info.device_properties_supported.contains(&0xdf00));
+    assert!(device_info.device_properties_supported.contains(&0xd212));
+
+    let descriptor = RecordStreamDescriptor::new(
+        RecordStreamLayout::D212,
+        [
+            (0xdf00, RecordValueEncoding::Fixed { width: 4 }),
+            (0xd220, RecordValueEncoding::Fixed { width: 4 }),
+            (0xd222, RecordValueEncoding::Fixed { width: 4 }),
+            (0xd52f, RecordValueEncoding::Fixed { width: 4 }),
+            (0xd400, RecordValueEncoding::Fixed { width: 4 }),
+            (0xd401, RecordValueEncoding::Fixed { width: 4 }),
+        ],
+    )
+    .expect("valid D212 descriptor");
+
+    let d212_initial =
+        data_reply(engine.on_operation(&request(op::GET_DEVICE_PROP_VALUE, 3, vec![0xd212]), None));
+    assert_eq!(d212_initial.len(), 38);
+    let parsed_initial = parse_typed_record_stream(&d212_initial, &descriptor).expect("decode");
+    assert!(parsed_initial.diagnostics.is_empty());
+    assert_eq!(
+        parsed_initial.records,
+        vec![
+            (0xdf00, PropValue::U32(4)),
+            (0xd220, PropValue::U32(0)),
+            (0xd222, PropValue::U32(0)),
+            (0xd52f, PropValue::U32(0)),
+            (0xd400, PropValue::U32(0)),
+            (0xd401, PropValue::U32(0)),
+        ]
+    );
+
+    // Direct GetDevicePropValue(0xdf00) returns 0x2007 (InvalidCodeFormat).
+    let df00_direct =
+        engine.on_operation(&request(op::GET_DEVICE_PROP_VALUE, 4, vec![0xdf00]), None);
+    assert!(
+        matches!(df00_direct, Reply::Response(ref r) if r.code == resp::INVALID_CODE_FORMAT),
+        "expected 0x2007 on direct 0xdf00 read, got {df00_direct:?}"
+    );
+
+    // GetDevicePropDesc returns 0x200a for 0xdf00, 0xdf01, 0xdf22, and 0xdf24.
+    for (offset, code) in [0xdf00u32, 0xdf01, 0xdf22, 0xdf24].into_iter().enumerate() {
+        let reply = engine.on_operation(
+            &request(op::GET_DEVICE_PROP_DESC, 10 + offset as u32, vec![code]),
+            None,
+        );
+        assert!(
+            matches!(reply, Reply::Response(ref r) if r.code == resp::DEVICE_PROP_NOT_SUPPORTED),
+            "expected 0x200a for GetDevicePropDesc(0x{code:04x}), got {reply:?}"
+        );
+    }
+
+    // Direct GetDevicePropValue succeeds for 0xdf01 (u16), 0xdf22 (u32), and 0xdf24 (u32).
+    for (offset, (code, expected_len)) in [(0xdf01u32, 2usize), (0xdf22, 4), (0xdf24, 4)]
+        .into_iter()
+        .enumerate()
+    {
+        let payload = data_reply(engine.on_operation(
+            &request(op::GET_DEVICE_PROP_VALUE, 20 + offset as u32, vec![code]),
+            None,
+        ));
+        assert_eq!(payload.len(), expected_len, "0x{code:04x}");
+    }
+
+    // SetDevicePropValue(0xdf00) still succeeds and updates subsequent 0xd212 reads.
+    let set_df00 = engine.on_operation(
+        &OperationRequest {
+            data_phase_info: 2,
+            code: op::SET_DEVICE_PROP_VALUE,
+            transaction_id: 30,
+            params: vec![0xdf00],
+        },
+        Some(&6u16.to_le_bytes()),
+    );
+    assert!(matches!(set_df00, Reply::Response(r) if r.code == resp::OK));
+    let d212_after = data_reply(
+        engine.on_operation(&request(op::GET_DEVICE_PROP_VALUE, 31, vec![0xd212]), None),
+    );
+    let parsed_after = parse_typed_record_stream(&d212_after, &descriptor).expect("decode");
+    assert_eq!(parsed_after.records[0], (0xdf00, PropValue::U32(6)));
+}
+
+#[test]
+fn xa7_legacy_app_mode_entries_walk_cleanly_via_d212() {
+    let manifest =
+        CameraManifest::from_yaml(&data("fuji/xa7/xa7.yaml")).expect("X-A7 manifest loads");
+    let cases = [
+        ("photo-receiver", 4u16, 8u16),
+        ("photo-receiver", 6u16, 8u16),
+        ("photo-receiver", 2u16, 1u16),
+        ("photo-viewer", 4u16, 9u16),
+        ("photo-viewer", 6u16, 9u16),
+        ("photo-viewer", 2u16, 2u16),
+        ("gps-assist", 4u16, 10u16),
+        ("gps-assist", 6u16, 10u16),
+        ("gps-assist", 2u16, 17u16),
+    ];
+
+    for (mode, df00_value, expected_df01) in cases {
+        let (mut engine, _media_root) = engine();
+        engine.bind_connection("legacy-app");
+        let open = engine.on_operation(&request(op::OPEN_SESSION, 1, vec![1]), None);
+        assert!(matches!(open, Reply::Response(response) if response.code == resp::OK));
+        if df00_value != 4 {
+            let set = engine.on_operation(
+                &OperationRequest {
+                    data_phase_info: 2,
+                    code: op::SET_DEVICE_PROP_VALUE,
+                    transaction_id: 2,
+                    params: vec![0xdf00],
+                },
+                Some(&df00_value.to_le_bytes()),
+            );
+            assert!(matches!(set, Reply::Response(response) if response.code == resp::OK));
+        }
+
+        let entry = manifest.connections["legacy-app"]
+            .entries
+            .iter()
+            .find(|entry| entry.to == mode)
+            .unwrap_or_else(|| panic!("missing {mode} entry"));
+        let steps = entry.ptp_steps().expect("PTP steps");
+        let outcome = walk_ptpip_in(&mut engine, steps, &BTreeMap::new(), Some("legacy-app"))
+            .unwrap_or_else(|error| panic!("{mode} with 0xdf00={df00_value} failed: {error}"));
+        assert_eq!(outcome.observed.get(0xdf00), Some(i64::from(df00_value)));
+        assert_eq!(
+            engine.state().props.get(&0xdf01),
+            Some(&PropValue::U16(expected_df01)),
+            "{mode} with 0xdf00={df00_value}"
+        );
+        assert_eq!(
+            engine.state().active_mode.as_deref(),
+            Some(mode),
+            "{mode} with 0xdf00={df00_value}"
         );
     }
 }

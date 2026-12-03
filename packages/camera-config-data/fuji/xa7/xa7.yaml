@@ -121,8 +121,8 @@ connections:
       # mode 4 or 6 selects the alternate value.
       - to: photo-receiver
         steps:
-          - getProp: "0xdf00"
-            captures: [{ bind: cameraFunctionMode, as: propValue }]
+          - getProp: "0xd212"
+            captures: [{ bind: cameraFunctionMode, as: recordMember, member: "0xdf00" }]
           - if:
               slot: cameraFunctionMode
               equals: 4
@@ -138,8 +138,8 @@ connections:
 
       - to: photo-viewer
         steps:
-          - getProp: "0xdf00"
-            captures: [{ bind: cameraFunctionMode, as: propValue }]
+          - getProp: "0xd212"
+            captures: [{ bind: cameraFunctionMode, as: recordMember, member: "0xdf00" }]
           - if:
               slot: cameraFunctionMode
               equals: 4
@@ -155,8 +155,8 @@ connections:
 
       - to: gps-assist
         steps:
-          - getProp: "0xdf00"
-            captures: [{ bind: cameraFunctionMode, as: propValue }]
+          - getProp: "0xd212"
+            captures: [{ bind: cameraFunctionMode, as: recordMember, member: "0xdf00" }]
           - if:
               slot: cameraFunctionMode
               equals: 4
@@ -275,6 +275,7 @@ modes:
     detect: { prop: "0xdf01", eq: 7 }
 
 operations:
+  "0x1001": { name: GetDeviceInfo, owner: standard-ptp, connections: [legacy-app], evidence: [legacyApp4102] }
   "0x1002": { name: OpenSession, owner: standard-ptp, connections: [legacy-app], evidence: [legacyApp4102] }
   "0x1003": { name: CloseSession, owner: standard-ptp, connections: [legacy-app], evidence: [legacyApp4102] }
   "0x1007": { name: GetObjectHandles, owner: standard-ptp, modes: [photo-viewer], connections: [legacy-app], evidence: [legacyApp4102] }
@@ -292,11 +293,67 @@ media:
     "0x3801": { name: exifJpeg, vendor: standard, isPhotosCompatible: true }
 
 properties:
-  "0xdf00": { name: cameraFunctionMode, type: u16, access: readWrite, initialValue: 4, evidence: [legacyApp4102] }
-  "0xdf01": { name: functionMode, type: u16, access: readWrite, initialValue: 0, evidence: [legacyApp4102] }
+  "0xd212":
+    name: liveStatus
+    type: u8a
+    access: readOnly
+    payload:
+      form: recordStream
+      countWidth: 2
+      record: { codeWidth: 2, valueWidth: 4 }
+      members:
+        - { code: "0xdf00", encoding: { kind: fixed, width: 4 } }
+        - "0xd220"
+        - "0xd222"
+        - "0xd52f"
+        - "0xd400"
+        - { code: "0xd401", encoding: { kind: fixed, width: 4 } }
+    evidence: [legacyApp4102]
+  "0xdf00":
+    name: cameraFunctionMode
+    type: u16
+    access: readWrite
+    initialValue: 4
+    dispositions:
+      - disposition: directReadRefused
+        responseCode: "0x2007"
+        connections: [legacy-app]
+        evidence: [legacyApp4102]
+      - disposition: descriptorUnsupported
+        connections: [legacy-app]
+        evidence: [legacyApp4102]
+    evidence: [legacyApp4102]
+  "0xdf01":
+    name: functionMode
+    type: u16
+    access: readWrite
+    initialValue: 0
+    dispositions:
+      - disposition: descriptorUnsupported
+        connections: [legacy-app]
+        evidence: [legacyApp4102]
+    evidence: [legacyApp4102]
   "0xdf21": { name: photoReceiverVersion, type: u32, access: readWrite, initialValue: 0, evidence: [legacyApp4102] }
-  "0xdf22": { name: photoViewerVersion, type: u32, access: readWrite, initialValue: 0, evidence: [legacyApp4102] }
-  "0xdf24": { name: remoteShootingVersion, type: u32, access: readWrite, initialValue: 0, evidence: [legacyApp4102] }
+  "0xdf22":
+    name: photoViewerVersion
+    type: u32
+    access: readWrite
+    initialValue: 0
+    dispositions:
+      - disposition: descriptorUnsupported
+        connections: [legacy-app]
+        evidence: [legacyApp4102]
+    evidence: [legacyApp4102]
+  "0xdf24":
+    name: remoteShootingVersion
+    type: u32
+    access: readWrite
+    initialValue: 0
+    dispositions:
+      - disposition: descriptorUnsupported
+        connections: [legacy-app]
+        evidence: [legacyApp4102]
+    evidence: [legacyApp4102]
   "0xdf25": { name: remotePhotoViewerVersion, type: u32, access: readWrite, initialValue: 0, evidence: [legacyApp4102] }
   "0xdf26": { name: reservedPhotoReceiverVersion, type: u32, access: readWrite, initialValue: 0, evidence: [legacyApp4102] }
   "0xdf27": { name: firmwareUpdateVersion, type: u32, access: readWrite, initialValue: 0, evidence: [legacyApp4102] }
