@@ -1,9 +1,10 @@
-//! #91 acceptance: warm-resume reconnect of an already-paired camera WITHOUT
-//! re-entering pairing mode. The host persisted what first-pair recognition
-//! captured (`pairingKeyBytes`, `style`) and re-seeds it; the `ble-reconnect`
-//! plan replays the cached key verbatim and re-enables notifications, but —
-//! unlike `ble-pair` — does NOT read the protected-serial bond trigger and does
-//! NOT run the RED id-number echo (the camera caches the bond + id).
+//! #91 acceptance: warm-resume reconnect of an already-paired camera without
+//! re-entering pairing mode. Legacy cameras replay the persisted
+//! `pairingKeyBytes` and `deviceNameString` without reading the bond trigger or
+//! touching `deviceIdentificationNumber`. RED cameras authenticate by reading
+//! and echoing `deviceIdentificationNumber` (`id | 0x20000000`), reading
+//! `protectedSerialString`, and writing a NUL-terminated `deviceNameString`
+//! without writing `pairingKey`.
 //!
 
 use std::collections::BTreeMap;
@@ -190,16 +191,23 @@ fn reconnect_replays_the_cached_key_and_skips_pairing_mode() {
 }
 
 #[test]
-fn reconnect_replays_a_red_cached_key_verbatim() {
-    // A RED-paired camera persists a 5-byte ASCII key; reconnect replays it with
-    // the same plan (no style-specific branch — the camera cached the id-number).
+fn red_reconnect_authenticates_with_id_number_echo_without_pairing_key() {
+    // RED warm reconnect does not write legacy pairingKey. It reads
+    // deviceIdentificationNumber, echoes (id | 0x20000000), reads
+    // protectedSerialString, writes NUL-terminated deviceNameString, and runs
+    // both CCCD rounds.
     let view = gfx100ii();
     let ble = view.ble.as_ref().unwrap();
     let (scope, encodings) = recognize(&view, &red_facts(ble));
 
     let mut responder = BleResponder::new(ble.gatt.values().cloned())
+        .serve_read(
+            &uuid(ble, "deviceIdentificationNumber"),
+            &0x1234_5678u32.to_le_bytes(),
+        )
+        .serve_read(&uuid(ble, "protectedSerialString"), b"FF123456")
         .serve_read(&uuid(ble, "transferState"), &[0x00]);
-    walk_establishment(
+    let outcome = walk_establishment(
         &mut responder,
         &ble.establishment("ble-reconnect").unwrap().steps,
         &scope,
@@ -208,5 +216,59 @@ fn reconnect_replays_a_red_cached_key_verbatim() {
     )
     .expect("the RED reconnect plan completes");
 
-    assert_reconnect_order(ble, responder.log(), b"ABCDE".to_vec());
+    assert!(
+        responder.written(&uuid(ble, "pairingKey")).is_empty(),
+        "RED reconnect must not write legacy pairingKey"
+    );
+    assert_eq!(
+        outcome.scope.get("idNumber").map(String::as_str),
+        Some("305419896")
+    );
+    assert_eq!(
+        outcome.scope.get("cameraSerial").map(String::as_str),
+        Some("4646313233343536")
+    );
+    assert_eq!(
+        outcome.scope.get("transferState").map(String::as_str),
+        Some("00")
+    );
+
+    let mut expected: Vec<BleEvent> = vec![
+        BleEvent::Connect,
+        BleEvent::DiscoverServices,
+        BleEvent::Read {
+            uuid: uuid(ble, "deviceIdentificationNumber"),
+        },
+        BleEvent::Write {
+            uuid: uuid(ble, "deviceIdentificationNumber"),
+            value: 0x3234_5678u32.to_le_bytes().to_vec(),
+        },
+        BleEvent::Read {
+            uuid: uuid(ble, "protectedSerialString"),
+        },
+        BleEvent::Write {
+            uuid: uuid(ble, "deviceNameString"),
+            value: b"iphone\0".to_vec(),
+        },
+    ];
+    for name in FIRST_ROUND {
+        expected.push(BleEvent::Subscribe {
+            uuid: uuid(ble, name),
+            mode: CccdMode::Notify,
+        });
+    }
+    expected.push(BleEvent::Read {
+        uuid: uuid(ble, "transferState"),
+    });
+    for name in SECOND_ROUND {
+        expected.push(BleEvent::Subscribe {
+            uuid: uuid(ble, name),
+            mode: CccdMode::Notify,
+        });
+    }
+    assert_eq!(
+        responder.log(),
+        expected,
+        "RED reconnect must read+echo deviceIdentificationNumber and write NUL-terminated name"
+    );
 }

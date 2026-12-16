@@ -782,32 +782,37 @@ const SECOND_ROUND: [&str; 9] = [
 ];
 
 fn assert_app_order(ble: &FamilyBleBlock, log: &[BleEvent], red_exchange: bool) {
-    let mut expected: Vec<BleEvent> = vec![
-        BleEvent::Connect,
-        BleEvent::DiscoverServices,
-        BleEvent::Read {
-            uuid: uuid(ble, "protectedSerialString"),
-        },
-        BleEvent::Write {
-            uuid: uuid(ble, "pairingKey"),
-            value: if red_exchange {
-                b"ABCDE".to_vec()
-            } else {
-                vec![0x44, 0x73, 0x2a, 0x80]
-            },
-        },
-        BleEvent::Write {
-            uuid: uuid(ble, "deviceNameString"),
-            value: b"iphone".to_vec(),
-        },
-    ];
+    let mut expected: Vec<BleEvent> = vec![BleEvent::Connect, BleEvent::DiscoverServices];
     if red_exchange {
+        expected.push(BleEvent::Write {
+            uuid: uuid(ble, "deviceNameString"),
+            value: b"iphone\0".to_vec(),
+        });
         expected.push(BleEvent::Read {
             uuid: uuid(ble, "deviceIdentificationNumber"),
         });
         expected.push(BleEvent::Write {
             uuid: uuid(ble, "deviceIdentificationNumber"),
             value: 0x3234_5678u32.to_le_bytes().to_vec(),
+        });
+        expected.push(BleEvent::Read {
+            uuid: uuid(ble, "protectedSerialString"),
+        });
+        expected.push(BleEvent::Write {
+            uuid: uuid(ble, "deviceNameString"),
+            value: b"iphone\0".to_vec(),
+        });
+    } else {
+        expected.push(BleEvent::Read {
+            uuid: uuid(ble, "protectedSerialString"),
+        });
+        expected.push(BleEvent::Write {
+            uuid: uuid(ble, "pairingKey"),
+            value: vec![0x44, 0x73, 0x2a, 0x80],
+        });
+        expected.push(BleEvent::Write {
+            uuid: uuid(ble, "deviceNameString"),
+            value: b"iphone".to_vec(),
         });
     }
     for name in FIRST_ROUND {
@@ -1086,7 +1091,7 @@ fn withheld_registration_anchor_completes_with_unsatisfied_ffi_summary() {
     assert_eq!(outcome.summary.tolerated_step_count, 2);
     assert_eq!(
         outcome.summary.tolerated_step_paths,
-        vec!["steps[7].bleSubscribe", "steps[10].bleRead"]
+        vec!["steps[5].bleSubscribe", "steps[8].bleRead"]
     );
     let tolerated_paths: Vec<String> = recorder
         .0
@@ -1128,20 +1133,151 @@ fn red_pair_plan_round_trips_with_id_number_echo() {
     ))
     .expect("every step of the RED plan completes");
 
-    // The idNumber echo (read u32, | 0x20000000, write back LE) proves the
-    // executor rebuilt the advert-capture encodings itself: `shortSerial`
-    // (ascii) wrote back as its bytes, `idNumber` (u32) re-encoded LE.
+    // RED pairing reads deviceIdentificationNumber, echoes (id | 0x20000000),
+    // reads protectedSerialString, and writes NUL-terminated deviceNameString
+    // without touching pairingKey.
     assert_eq!(scope_get(&outcome.scope, "idNumber"), Some("305419896"));
+    assert_eq!(
+        scope_get(&outcome.scope, "cameraSerial"),
+        Some("4646313233343536")
+    );
+    let reports = recorder.0.lock().unwrap();
     assert!(
-        recorder.0.lock().unwrap().iter().any(|report| {
+        reports.iter().any(|report| {
+            report.step_path.contains(".if.then[")
+                && report.activity_id.as_deref() == Some("camera.pair.confirm")
+        }),
+        "nested confirm steps inherit camera.pair.confirm"
+    );
+    assert!(
+        reports.iter().any(|report| {
             report.step_path.contains(".if.then[")
                 && report.activity_id.as_deref() == Some("camera.pair.configure")
         }),
-        "nested steps inherit their top-level activity"
+        "nested configure steps inherit camera.pair.configure"
+    );
+    drop(reports);
+
+    let transport = Arc::try_unwrap(transport).unwrap_or_else(|_| panic!("sole owner"));
+    let log = transport.into_log();
+    assert!(
+        !log.iter().any(|event| {
+            matches!(event, BleEvent::Write { uuid: u, .. } if *u == uuid(ble, "pairingKey"))
+        }),
+        "RED pairing must not write legacy pairingKey"
+    );
+    assert_app_order(ble, &log, true);
+}
+
+#[test]
+fn red_reconnect_runs_id_number_echo_without_pairing_key() {
+    let store = store();
+    let view = gfx100ii();
+    let ble = view.ble.as_ref().unwrap();
+    let persisted = vec![
+        KeyValue {
+            key: "style".into(),
+            value: "red".into(),
+        },
+        KeyValue {
+            key: "shortSerial".into(),
+            value: "ABCDE".into(),
+        },
+    ];
+    let advert = ScanObservation::BleAdvert {
+        service_uuids: vec![ble.advert.service_uuids["connectedDeviceInformationRed"].clone()],
+        manufacturer_data: Some(BleManufacturerData {
+            company_id: ble.advert.manufacturer_company_id.expect("company id"),
+            payload: vec![0x01, b'A', b'B', b'C', b'D', b'E'],
+        }),
+        service_data: vec![],
+        local_name: None,
+        tx_power: None,
+        ad_records: vec![],
+    };
+    let ReconnectDecision::Ready { plan, .. } =
+        store.reconnect_decision("gfx100ii".into(), advert, persisted.clone())
+    else {
+        panic!("RED awake advert must select Ready");
+    };
+    assert_eq!(plan.plan_handle, "gfx100ii:ble-reconnect");
+
+    let responder = responder_for(ble).serve_read(
+        &uuid(ble, "deviceIdentificationNumber"),
+        &0x1234_5678u32.to_le_bytes(),
+    );
+    let transport = Arc::new(ResponderTransport::new(responder));
+    let activities = Arc::new(ActivityRecorder::default());
+    let outcome = block_on(run_establishment(
+        store,
+        plan.plan_handle,
+        transport.clone(),
+        Arc::new(Recorder::default()),
+        activities.clone(),
+        persisted,
+        vec![],
+        runtime_params(),
+    ))
+    .expect("RED reconnect completes");
+
+    assert_eq!(scope_get(&outcome.scope, "idNumber"), Some("305419896"));
+    assert_eq!(
+        scope_get(&outcome.scope, "cameraSerial"),
+        Some("4646313233343536")
+    );
+    assert_eq!(
+        *activities.0.lock().unwrap(),
+        vec![
+            ConnectionActivityEvent::Started {
+                id: "camera.link.connect".into(),
+                version: 1,
+            },
+            ConnectionActivityEvent::Succeeded {
+                id: "camera.link.connect".into(),
+                version: 1,
+                summary: no_retry_summary(),
+            },
+            ConnectionActivityEvent::Started {
+                id: "camera.reconnect.restore".into(),
+                version: 1,
+            },
+            ConnectionActivityEvent::Succeeded {
+                id: "camera.reconnect.restore".into(),
+                version: 1,
+                summary: no_retry_summary(),
+            },
+        ]
     );
 
     let transport = Arc::try_unwrap(transport).unwrap_or_else(|_| panic!("sole owner"));
-    assert_app_order(ble, &transport.into_log(), true);
+    let log = transport.into_log();
+    assert!(
+        !log.iter().any(|event| {
+            matches!(event, BleEvent::Write { uuid: u, .. } if *u == uuid(ble, "pairingKey"))
+        }),
+        "RED reconnect must not write legacy pairingKey"
+    );
+    assert_eq!(
+        &log[..6],
+        &[
+            BleEvent::Connect,
+            BleEvent::DiscoverServices,
+            BleEvent::Read {
+                uuid: uuid(ble, "deviceIdentificationNumber"),
+            },
+            BleEvent::Write {
+                uuid: uuid(ble, "deviceIdentificationNumber"),
+                value: 0x3234_5678u32.to_le_bytes().to_vec(),
+            },
+            BleEvent::Read {
+                uuid: uuid(ble, "protectedSerialString"),
+            },
+            BleEvent::Write {
+                uuid: uuid(ble, "deviceNameString"),
+                value: b"iphone\0".to_vec(),
+            },
+        ]
+    );
 }
 
 #[test]

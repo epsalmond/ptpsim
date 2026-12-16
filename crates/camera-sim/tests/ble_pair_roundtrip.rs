@@ -114,30 +114,14 @@ fn runtime_params() -> BTreeMap<String, String> {
     BTreeMap::from([("terminalName".to_string(), "iphone".to_string())])
 }
 
-/// Assert the responder saw exactly the reference app pair sequence after the writes
-/// begin: pairing key, device name, optional RED id exchange, first-round
-/// CCCDs, transferState read, second-round CCCDs.
+/// Assert the responder saw the expected wire order for legacy or RED pairing.
 fn assert_app_order(ble: &FamilyBleBlock, log: &[BleEvent], red_exchange: bool) {
-    let mut expected: Vec<BleEvent> = vec![
-        BleEvent::Connect,
-        BleEvent::DiscoverServices,
-        BleEvent::Read {
-            uuid: uuid(ble, "protectedSerialString"),
-        },
-        BleEvent::Write {
-            uuid: uuid(ble, "pairingKey"),
-            value: if red_exchange {
-                b"ABCDE".to_vec()
-            } else {
-                vec![0x44, 0x73, 0x2a, 0x80]
-            },
-        },
-        BleEvent::Write {
-            uuid: uuid(ble, "deviceNameString"),
-            value: b"iphone".to_vec(),
-        },
-    ];
+    let mut expected: Vec<BleEvent> = vec![BleEvent::Connect, BleEvent::DiscoverServices];
     if red_exchange {
+        expected.push(BleEvent::Write {
+            uuid: uuid(ble, "deviceNameString"),
+            value: b"iphone\0".to_vec(),
+        });
         expected.push(BleEvent::Read {
             uuid: uuid(ble, "deviceIdentificationNumber"),
         });
@@ -145,6 +129,25 @@ fn assert_app_order(ble: &FamilyBleBlock, log: &[BleEvent], red_exchange: bool) 
         expected.push(BleEvent::Write {
             uuid: uuid(ble, "deviceIdentificationNumber"),
             value: 0x3234_5678u32.to_le_bytes().to_vec(),
+        });
+        expected.push(BleEvent::Read {
+            uuid: uuid(ble, "protectedSerialString"),
+        });
+        expected.push(BleEvent::Write {
+            uuid: uuid(ble, "deviceNameString"),
+            value: b"iphone\0".to_vec(),
+        });
+    } else {
+        expected.push(BleEvent::Read {
+            uuid: uuid(ble, "protectedSerialString"),
+        });
+        expected.push(BleEvent::Write {
+            uuid: uuid(ble, "pairingKey"),
+            value: vec![0x44, 0x73, 0x2a, 0x80],
+        });
+        expected.push(BleEvent::Write {
+            uuid: uuid(ble, "deviceNameString"),
+            value: b"iphone".to_vec(),
         });
     }
     for name in FIRST_ROUND {
@@ -234,7 +237,7 @@ fn pair_plan_completes_but_is_unsatisfied_when_anchor_is_withheld() {
     assert_eq!(outcome.summary.tolerated_step_count, 2);
     assert_eq!(
         outcome.summary.tolerated_step_paths,
-        vec!["steps[7].bleSubscribe", "steps[10].bleRead"]
+        vec!["steps[5].bleSubscribe", "steps[8].bleRead"]
     );
 
     let mut empty_responder = BleResponder::new(Vec::<String>::new());
@@ -275,11 +278,19 @@ fn red_pair_plan_round_trips_with_id_number_echo() {
     .expect("every step of the RED plan completes");
 
     assert_app_order(ble, responder.log(), true);
+    assert!(
+        responder.written(&uuid(ble, "pairingKey")).is_empty(),
+        "RED pairing must not write legacy pairingKey"
+    );
     // idNumber decoded per `encoding: u32` (decimal string in scope), and
-    // the echo write carried (id | 0x20000000) — asserted in the log above.
+    // the echo write carried (id | 0x20000000), asserted in the log above.
     assert_eq!(
         outcome.scope.get("idNumber").map(String::as_str),
         Some("305419896"), // 0x12345678
+    );
+    assert_eq!(
+        outcome.scope.get("cameraSerial").map(String::as_str),
+        Some("4646313233343536"), // hex of b"FF123456"
     );
 }
 
@@ -354,36 +365,41 @@ fn legacy_tolerant_bond_read_skips_when_characteristic_absent_from_catalog() {
 }
 
 #[test]
-fn red_body_without_id_characteristic_skips_the_echo_and_completes() {
-    // #38: a red-styled body that doesn't expose deviceIdentificationNumber
-    // must complete the plan with BOTH id steps skipped — the read is
-    // tolerant (gatt-not-found) and the echo write is tolerant (idNumber
-    // unbound). Before the fix the echo write hard-failed the walk.
+fn red_body_without_id_characteristic_fails_pairing() {
+    // On RED firmware, deviceIdentificationNumber is the required bond trigger
+    // and authentication challenge (legacy pairingKey is never written).
+    // Missing deviceIdentificationNumber must fail pairing rather than
+    // silently completing without authentication.
     let view = gfx100ii();
     let ble = view.ble.as_ref().unwrap();
     let (scope, encodings) = recognize(&view, &red_facts(ble));
     assert_eq!(scope.get("style").map(String::as_str), Some("red"));
 
-    // Catalog WITHOUT deviceIdentificationNumber at all.
     let id_uuid = uuid(ble, "deviceIdentificationNumber");
     let mut responder = BleResponder::new(ble.gatt.values().filter(|u| **u != id_uuid).cloned())
         .serve_read(&uuid(ble, "protectedSerialString"), b"FF123456")
         .serve_read(&uuid(ble, "transferState"), &[0x00]);
 
-    let outcome = walk_establishment(
+    let Err(err) = walk_establishment(
         &mut responder,
         &ble.establishment("ble-pair").unwrap().steps,
         &scope,
         &encodings,
         &runtime_params(),
-    )
-    .expect("plan completes despite the absent characteristic");
+    ) else {
+        panic!("RED pairing must fail without deviceIdentificationNumber");
+    };
 
-    assert!(!outcome.scope.contains_key("idNumber"));
     assert!(
-        responder.written(&id_uuid).is_empty(),
-        "no echo write reached the absent characteristic"
+        err.message.contains(&id_uuid),
+        "error should name missing deviceIdentificationNumber: {err:?}"
     );
-    // The CCCD rounds still ran in full after the skipped exchange.
-    assert_eq!(responder.subscribed().len(), 13);
+    assert!(
+        responder.written(&uuid(ble, "pairingKey")).is_empty(),
+        "RED pairing must not write legacy pairingKey"
+    );
+    assert!(
+        responder.subscribed().is_empty(),
+        "CCCD rounds must not run after failed RED authentication"
+    );
 }

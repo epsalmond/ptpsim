@@ -219,22 +219,34 @@ fn gatt_symbolic_names_in_steps_become_uuids() {
         .unwrap()
         .steps;
 
-    // Step 1 (after bleConnect): bleRead on protectedSerialString.
-    let read_serial = steps
+    fn collect_steps<'a>(steps: &'a [Step], out: &mut Vec<&'a Step>) {
+        for s in steps {
+            out.push(s);
+            if let Step::If(branch) = s {
+                collect_steps(&branch.then, out);
+                collect_steps(&branch.else_branch, out);
+            }
+        }
+    }
+    let mut all = Vec::new();
+    collect_steps(steps, &mut all);
+
+    // Legacy bond-trigger read on protectedSerialString inside step 2 else branch.
+    let read_serial = all
         .iter()
         .find_map(|s| match s {
-            Step::BleRead(r) if r.capture_as == "cameraSerial" => Some(r),
+            Step::BleRead(r) if r.capture_as == "cameraSerial" && r.opts.retries == 20 => Some(r),
             _ => None,
         })
-        .expect("bleRead on protectedSerialString");
+        .expect("legacy bleRead on protectedSerialString");
     assert_eq!(read_serial.gatt, "00002A25-0000-1000-8000-00805F9B34FB");
     assert_eq!(read_serial.encoding, Encoding::Bytes);
     assert!(read_serial.opts.tolerant);
     assert_eq!(read_serial.opts.retries, 20);
     assert_eq!(read_serial.opts.retry_delay_ms, 1000);
 
-    // bleWrite of pairing key → resolved to ABA356EB-... .
-    let write_pk = steps
+    // Legacy bleWrite of pairing key resolves to ABA356EB-... .
+    let write_pk = all
         .iter()
         .find_map(|s| match s {
             Step::BleWrite(w) if matches!(&w.value, StepValue::Captured { captured, .. } if captured == "pairingKeyBytes") => Some(w),
@@ -262,30 +274,62 @@ fn gatt_symbolic_names_inside_if_branches_also_resolve() {
             _ => None,
         })
         .collect();
-    assert_eq!(ifs.len(), 1, "exactly one if: block (the RED branch)");
-    let red = ifs[0];
-    assert_eq!(red.condition.field, "style");
-    assert_eq!(red.condition.op, PredicateOp::Eq);
-    assert_eq!(red.condition.value, "red");
-    assert!(red.tolerant, "the if-block tolerates absent fields (§11.6)");
+    assert_eq!(
+        ifs.len(),
+        2,
+        "two if: blocks (bond trigger and post-bond registration)"
+    );
+    for branch in &ifs {
+        assert_eq!(branch.condition.field, "style");
+        assert_eq!(branch.condition.op, PredicateOp::Eq);
+        assert_eq!(branch.condition.value, "red");
+        assert!(
+            branch.tolerant,
+            "the if-block tolerates absent fields (§11.6)"
+        );
+    }
 
-    // Both then-branch steps name deviceIdentificationNumber by symbol;
-    // both should resolve to F557D96B-... .
-    let then_uuids: Vec<&str> = red
-        .then
-        .iter()
-        .filter_map(|s| match s {
-            Step::BleRead(r) => Some(r.gatt.as_str()),
-            Step::BleWrite(w) => Some(w.gatt.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(then_uuids.len(), 2);
-    assert!(
-        then_uuids
+    fn gatt_uuids(branch_steps: &[Step]) -> Vec<&str> {
+        branch_steps
             .iter()
-            .all(|u| *u == "F557D96B-8284-4667-8793-B971C1DECA2A"),
-        "then-branch gatt references resolve through nested steps (§11.3 walks into if:.then)",
+            .filter_map(|s| match s {
+                Step::BleRead(r) => Some(r.gatt.as_str()),
+                Step::BleWrite(w) => Some(w.gatt.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // Bond-trigger if: RED writes deviceNameString then reads deviceIdentificationNumber;
+    // legacy reads protectedSerialString.
+    assert_eq!(
+        gatt_uuids(&ifs[0].then),
+        vec![
+            "85B9163E-62D1-49FF-A6F5-054B4630D4A1",
+            "F557D96B-8284-4667-8793-B971C1DECA2A",
+        ]
+    );
+    assert_eq!(
+        gatt_uuids(&ifs[0].else_branch),
+        vec!["00002A25-0000-1000-8000-00805F9B34FB"]
+    );
+
+    // Registration if: RED echoes deviceIdentificationNumber, reads protectedSerialString,
+    // and writes deviceNameString; legacy writes pairingKey and deviceNameString.
+    assert_eq!(
+        gatt_uuids(&ifs[1].then),
+        vec![
+            "F557D96B-8284-4667-8793-B971C1DECA2A",
+            "00002A25-0000-1000-8000-00805F9B34FB",
+            "85B9163E-62D1-49FF-A6F5-054B4630D4A1",
+        ]
+    );
+    assert_eq!(
+        gatt_uuids(&ifs[1].else_branch),
+        vec![
+            "ABA356EB-9633-4E60-B73F-F52516DBD671",
+            "85B9163E-62D1-49FF-A6F5-054B4630D4A1",
+        ]
     );
 }
 
@@ -1281,37 +1325,35 @@ fn red_echo_write_carries_app_identifier_bit_or_transform() {
     // `transform: { bitOr: 0x20000000 }` on the Captured StepValue.
     let idx = real_index();
     let gfx = idx.models.iter().find(|m| m.id == "gfx100ii").unwrap();
-    let steps = &gfx
-        .ble
-        .as_ref()
-        .unwrap()
-        .establishment("ble-pair")
-        .unwrap()
-        .steps;
-    let red_if = steps
-        .iter()
-        .find_map(|s| match s {
-            Step::If(i) if i.condition.value == "red" => Some(i),
-            _ => None,
-        })
-        .expect("red if-block");
-    let echo_write = red_if
-        .then
-        .iter()
-        .find_map(|s| match s {
-            Step::BleWrite(w) => Some(w),
-            _ => None,
-        })
-        .expect("echo bleWrite");
-    match &echo_write.value {
-        StepValue::Captured {
-            captured,
-            transform,
-        } => {
-            assert_eq!(captured, "idNumber");
-            assert_eq!(*transform, vec![Transform::BitOr(0x20000000)]);
+    let ble = gfx.ble.as_ref().unwrap();
+    for plan_name in ["ble-pair", "ble-reconnect"] {
+        let steps = &ble.establishment(plan_name).unwrap().steps;
+        let echo_write = steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::If(i) if i.condition.value == "red" => Some(i),
+                _ => None,
+            })
+            .flat_map(|i| i.then.iter())
+            .find_map(|s| match s {
+                Step::BleWrite(w)
+                    if matches!(&w.value, StepValue::Captured { captured, .. } if captured == "idNumber") =>
+                {
+                    Some(w)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("echo bleWrite in {plan_name}"));
+        match &echo_write.value {
+            StepValue::Captured {
+                captured,
+                transform,
+            } => {
+                assert_eq!(captured, "idNumber");
+                assert_eq!(*transform, vec![Transform::BitOr(0x20000000)]);
+            }
+            other => panic!("expected Captured with transform, got {other:?}"),
         }
-        other => panic!("expected Captured with transform, got {other:?}"),
     }
 }
 
@@ -1353,11 +1395,20 @@ fn captured_without_transform_still_parses() {
         .establishment("ble-pair")
         .unwrap()
         .steps;
-    // The pre-RED-branch bleWrite of pairingKey has no transform.
+    // The legacy else-branch bleWrite of pairingKey has no transform.
     let write_pk = steps
         .iter()
+        .filter_map(|s| match s {
+            Step::If(i) => Some(i),
+            _ => None,
+        })
+        .flat_map(|i| i.else_branch.iter())
         .find_map(|s| match s {
-            Step::BleWrite(w) => Some(w),
+            Step::BleWrite(w)
+                if matches!(&w.value, StepValue::Captured { captured, .. } if captured == "pairingKeyBytes") =>
+            {
+                Some(w)
+            }
             _ => None,
         })
         .expect("pairingKey write");
