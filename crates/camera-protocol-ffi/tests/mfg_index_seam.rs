@@ -1236,6 +1236,7 @@ fn establishment_returns_walkable_ble_plan() {
         vec![
             "pairingKeyBytes".to_string(),
             "style".to_string(),
+            "shortSerial".to_string(),
             "cameraSerial".to_string(),
         ],
     );

@@ -1281,6 +1281,91 @@ fn red_reconnect_runs_id_number_echo_without_pairing_key() {
 }
 
 #[test]
+fn red_reconnect_matches_using_only_ble_pair_persisted_keys() {
+    let store = store();
+    let view = gfx100ii();
+    let ble = view.ble.as_ref().unwrap();
+    let (handle, scope, encodings) = recognize(&store, red_advert(ble));
+    let pair_plan = store
+        .establishment("gfx100ii".into(), "ble".into(), scope.clone())
+        .expect("ble-pair plan present");
+
+    let pair_responder = responder_for(ble).serve_read(
+        &uuid(ble, "deviceIdentificationNumber"),
+        &0x1234_5678u32.to_le_bytes(),
+    );
+    let pair_outcome = block_on(run_establishment(
+        store.clone(),
+        handle,
+        Arc::new(ResponderTransport::new(pair_responder)),
+        Arc::new(Recorder::default()),
+        Arc::new(ActivityRecorder::default()),
+        scope,
+        encodings,
+        runtime_params(),
+    ))
+    .expect("RED ble-pair completes");
+
+    // Persist strictly the keys declared in ble-pair's persist: list (no
+    // hand-seeded shortSerial).
+    let persisted: Vec<KeyValue> = pair_outcome
+        .scope
+        .into_iter()
+        .filter(|kv| pair_plan.persist.contains(&kv.key))
+        .collect();
+    assert_eq!(scope_get(&persisted, "shortSerial"), Some("ABCDE"));
+    assert_eq!(scope_get(&persisted, "style"), Some("red"));
+    assert!(scope_get(&persisted, "idNumber").is_none());
+
+    let awake_advert = ScanObservation::BleAdvert {
+        service_uuids: vec![ble.advert.service_uuids["connectedDeviceInformationRed"].clone()],
+        manufacturer_data: Some(BleManufacturerData {
+            company_id: ble.advert.manufacturer_company_id.expect("company id"),
+            payload: vec![0x01, b'A', b'B', b'C', b'D', b'E'],
+        }),
+        service_data: vec![],
+        local_name: None,
+        tx_power: None,
+        ad_records: vec![],
+    };
+    let ReconnectDecision::Ready { plan, .. } =
+        store.reconnect_decision("gfx100ii".into(), awake_advert, persisted.clone())
+    else {
+        panic!("RED awake advert must select Ready using ble-pair persisted keys alone");
+    };
+    assert_eq!(plan.plan_handle, "gfx100ii:ble-reconnect");
+
+    let reconnect_responder = responder_for(ble).serve_read(
+        &uuid(ble, "deviceIdentificationNumber"),
+        &0x1234_5678u32.to_le_bytes(),
+    );
+    let reconnect_transport = Arc::new(ResponderTransport::new(reconnect_responder));
+    let reconnect_outcome = block_on(run_establishment(
+        store,
+        plan.plan_handle,
+        reconnect_transport.clone(),
+        Arc::new(Recorder::default()),
+        Arc::new(ActivityRecorder::default()),
+        persisted,
+        vec![],
+        runtime_params(),
+    ))
+    .expect("RED reconnect completes from ble-pair persisted keys");
+
+    assert_eq!(
+        scope_get(&reconnect_outcome.scope, "idNumber"),
+        Some("305419896")
+    );
+    let transport = Arc::try_unwrap(reconnect_transport).unwrap_or_else(|_| panic!("sole owner"));
+    assert!(
+        !transport.into_log().iter().any(|event| {
+            matches!(event, BleEvent::Write { uuid: u, .. } if *u == uuid(ble, "pairingKey"))
+        }),
+        "RED reconnect must not write legacy pairingKey"
+    );
+}
+
+#[test]
 fn missing_protected_serial_read_is_tolerated_not_fatal() {
     let store = store();
     let view = gfx100ii();

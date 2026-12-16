@@ -182,10 +182,10 @@ families:
           mechanism: ble-pair
           # Identity material the host caches after pairing, to replay on a later
           # ble-reconnect without re-entering pairing mode (#91). Legacy cameras
-          # replay pairingKeyBytes; RED cameras use style and cameraSerial
-          # alongside deviceIdentificationNumber. Wi-Fi creds are persisted by
-          # ble-establish-wifi-ap.
-          persist: [pairingKeyBytes, style, cameraSerial]
+          # replay pairingKeyBytes; RED reconnect routes match on shortSerial and
+          # re-read deviceIdentificationNumber on every connect (not persisted).
+          # Wi-Fi creds are persisted by ble-establish-wifi-ap.
+          persist: [pairingKeyBytes, style, shortSerial, cameraSerial]
           activities:
             - id: camera.link.connect
               version: 1
@@ -511,7 +511,7 @@ families:
         # verbatim alongside deviceNameString.
         ble-reconnect:
           mechanism: ble-reconnect
-          persist: [pairingKeyBytes, style, cameraSerial, ssid, passphrase]
+          persist: [pairingKeyBytes, style, shortSerial, cameraSerial, ssid, passphrase]
           activities:
             - id: camera.link.connect
               version: 1
