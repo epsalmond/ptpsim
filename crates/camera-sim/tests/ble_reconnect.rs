@@ -272,3 +272,38 @@ fn red_reconnect_authenticates_with_id_number_echo_without_pairing_key() {
         "RED reconnect must read+echo deviceIdentificationNumber and write NUL-terminated name"
     );
 }
+
+#[test]
+fn unbound_style_falls_back_to_legacy_reconnect_wire_order() {
+    // ble-reconnect's style check declares tolerant: true so an unbound style
+    // selects the legacy else: branch (pairingKey + un-terminated name) and
+    // never touches deviceIdentificationNumber.
+    let view = gfx100ii();
+    let ble = view.ble.as_ref().unwrap();
+    let (mut scope, encodings) = recognize(&view, &legacy_facts(ble));
+    assert_eq!(scope.remove("style").as_deref(), Some("legacy"));
+
+    let id_uuid = uuid(ble, "deviceIdentificationNumber");
+    let mut responder = BleResponder::new(ble.gatt.values().cloned())
+        .serve_read(&id_uuid, &0x1234_5678u32.to_le_bytes())
+        .serve_read(&uuid(ble, "protectedSerialString"), b"FF123456")
+        .serve_read(&uuid(ble, "transferState"), &[0x00]);
+    let outcome = walk_establishment(
+        &mut responder,
+        &ble.establishment("ble-reconnect").unwrap().steps,
+        &scope,
+        &encodings,
+        &runtime_params(),
+    )
+    .expect("unbound style falls back to legacy reconnect");
+
+    assert_reconnect_order(ble, responder.log(), vec![0x44, 0x73, 0x2a, 0x80]);
+    assert!(
+        !responder.log().iter().any(|e| matches!(
+            e,
+            BleEvent::Read { uuid: u } | BleEvent::Write { uuid: u, .. } if *u == id_uuid
+        )),
+        "deviceIdentificationNumber must never be read or written when style is unbound"
+    );
+    assert!(!outcome.scope.contains_key("idNumber"));
+}

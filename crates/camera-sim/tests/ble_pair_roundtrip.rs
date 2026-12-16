@@ -403,3 +403,35 @@ fn red_body_without_id_characteristic_fails_pairing() {
         "CCCD rounds must not run after failed RED authentication"
     );
 }
+
+#[test]
+fn unbound_style_falls_back_to_legacy_pair_wire_order() {
+    // Both ble-pair if: blocks declare tolerant: true so an unbound style
+    // selects the legacy else: branches without touching
+    // deviceIdentificationNumber.
+    let view = gfx100ii();
+    let ble = view.ble.as_ref().unwrap();
+    let (mut scope, encodings) = recognize(&view, &legacy_facts(ble));
+    assert_eq!(scope.remove("style").as_deref(), Some("legacy"));
+
+    let id_uuid = uuid(ble, "deviceIdentificationNumber");
+    let mut responder = responder_for(ble).serve_read(&id_uuid, &0x1234_5678u32.to_le_bytes());
+    let outcome = walk_establishment(
+        &mut responder,
+        &ble.establishment("ble-pair").unwrap().steps,
+        &scope,
+        &encodings,
+        &runtime_params(),
+    )
+    .expect("unbound style falls back to legacy pairing");
+
+    assert_app_order(ble, responder.log(), false);
+    assert!(
+        !responder.log().iter().any(|e| matches!(
+            e,
+            BleEvent::Read { uuid: u } | BleEvent::Write { uuid: u, .. } if *u == id_uuid
+        )),
+        "deviceIdentificationNumber must never be read or written when style is unbound"
+    );
+    assert!(!outcome.scope.contains_key("idNumber"));
+}
