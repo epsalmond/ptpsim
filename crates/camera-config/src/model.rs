@@ -1729,9 +1729,11 @@ fn default_pcss_connect_timeout_ms() -> u32 {
 pub struct PcssDiscoveryTargets {
     pub default: PcssDiscoveryTarget,
     pub supported: Vec<PcssDiscoveryTarget>,
-    /// After a broadcast callback's command endpoint or first Init transport
-    /// attempt is unavailable, perform one fresh rendezvous by unicast to the
-    /// callback's validated DSC.
+    /// After a callback's command endpoint or first Init transport attempt is
+    /// unavailable, perform one fresh rendezvous by unicast to the callback's
+    /// validated DSC. Currently requires both `subnetBroadcast` and
+    /// `explicitUnicast` in `supported` even when authorizing known-address
+    /// recovery.
     pub retry_discovered_unicast: bool,
 }
 

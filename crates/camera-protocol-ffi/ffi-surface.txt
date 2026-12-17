@@ -1819,6 +1819,7 @@ enum TransportError error
   case NotExposed(uuid: String)
   case Timeout(detail: String)
   case ConnectFailed(detail: String)
+  case Disconnected(detail: String)
   case Failed(detail: String)
 
 enum UsbExecutorError error

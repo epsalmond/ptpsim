@@ -3639,6 +3639,15 @@ connections:
             .unwrap_err()
             .to_string()
             .contains("retryDiscoveredUnicast requires subnetBroadcast and explicitUnicast"));
+
+        let recovery_without_broadcast = valid.replace(
+            "default: subnetBroadcast\n        supported: [subnetBroadcast, explicitUnicast]",
+            "default: explicitUnicast\n        supported: [explicitUnicast]",
+        );
+        assert!(CameraManifest::from_yaml(&recovery_without_broadcast)
+            .unwrap_err()
+            .to_string()
+            .contains("retryDiscoveredUnicast requires subnetBroadcast and explicitUnicast"));
     }
 
     #[test]
