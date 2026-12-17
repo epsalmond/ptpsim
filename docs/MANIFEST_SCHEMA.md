@@ -1499,8 +1499,10 @@ knock:
 ```
 
 `supported` is non-empty and duplicate-free, and `default` must be one of its
-members. `retryDiscoveredUnicast: true` requires both `subnetBroadcast` and
-`explicitUnicast` support. `subnetBroadcast` means IPv4 subnet-directed
+members. `retryDiscoveredUnicast: true` currently requires both
+`subnetBroadcast` and `explicitUnicast` in `supported`, even when it authorizes
+known-address recovery (#666 tracks supporting unicast-only bodies and clarifying
+the flag name). `subnetBroadcast` means IPv4 subnet-directed
 broadcast, not multicast or the limited broadcast address: the consumer selects
 an interface, derives that interface's directed broadcast from its address and
 netmask, enables UDP broadcast, binds the callback listener, and sends to the

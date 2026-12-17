@@ -110,9 +110,12 @@ pub enum PcssEstablishmentProgress {
 }
 
 /// Synchronous protocol progress for one known-address establishment.
-/// Attempt ordinals restart if manifest-authorized endpoint recovery begins a
-/// second rendezvous. Keep callbacks short. Cancellation is delivered when
-/// Rust drops an unfinished discovery attempt.
+/// When manifest-authorized endpoint recovery begins a second rendezvous,
+/// `acquire_explicit_callback` runs again starting at
+/// `DiscoveryAttemptStarted { ordinal: 1, .. }` after the failed connect or
+/// `CommandOpened`; that restart marks the recovery round for observers. Keep
+/// callbacks short. Cancellation is delivered when Rust drops an unfinished
+/// discovery attempt.
 #[uniffi::export(with_foreign)]
 pub trait PcssEstablishmentObserver: Send + Sync {
     fn record_pcss_establishment_progress(&self, event: PcssEstablishmentProgress);

@@ -1885,11 +1885,74 @@ fn known_address_failed_command_teardown_prevents_recovery() {
     ))
     .unwrap_err();
 
-    assert!(matches!(error, PcssExecutorError::Transport { .. }));
+    match &error {
+        PcssExecutorError::Transport { detail } => {
+            assert_eq!(detail, "transport failure: command socket did not close");
+        }
+        other => panic!("expected command teardown transport error, got {other:?}"),
+    }
     let state = transport.0.lock().unwrap();
     assert_eq!(state.command_closes, 1);
     assert_eq!(state.discoveries.len(), 1);
     assert_eq!(state.command_connects.len(), 1);
+}
+
+#[test]
+fn observed_known_address_recovers_after_connect_failure_without_premature_command_opened() {
+    use PcssDiscoveryAttemptOutcome::CallbackAccepted;
+    use PcssDiscoveryRetryDisposition::NotApplicable;
+
+    let observer = Arc::new(ProgressRecorder::default());
+    let transport = Arc::new(FakeTransport(Mutex::new(State {
+        callbacks: VecDeque::from([notify("192.0.2.44", 15740), notify("192.0.2.44", 15741)]),
+        connect_errors: VecDeque::from([TransportError::ConnectFailed {
+            detail: "endpoint unavailable".into(),
+        }]),
+        command_replies: VecDeque::from([Ok(init_ack())]),
+        ..State::default()
+    })));
+
+    let outcome = block_on(observe_known_address(
+        store(),
+        transport.clone(),
+        observer.clone(),
+    ))
+    .expect("recoverable connect failure succeeds on the recovery rendezvous");
+
+    assert_eq!(outcome.command_port, 15741);
+    assert_eq!(
+        *observer.0.lock().unwrap(),
+        [
+            started(1, 15),
+            PcssEstablishmentProgress::CallbackReceived {
+                ordinal: 1,
+                limit: 15,
+            },
+            finished(1, 15, CallbackAccepted, NotApplicable),
+            PcssEstablishmentProgress::CallbackAccepted {
+                command_port: 15740,
+            },
+            started(1, 15),
+            PcssEstablishmentProgress::CallbackReceived {
+                ordinal: 1,
+                limit: 15,
+            },
+            finished(1, 15, CallbackAccepted, NotApplicable),
+            PcssEstablishmentProgress::CallbackAccepted {
+                command_port: 15741,
+            },
+            PcssEstablishmentProgress::CommandOpened {
+                command_port: 15741,
+            },
+        ]
+    );
+    let state = transport.0.lock().unwrap();
+    assert_eq!(state.discoveries.len(), 2);
+    assert_eq!(
+        state.command_connects,
+        [("192.0.2.44".into(), 15740), ("192.0.2.44".into(), 15741)]
+    );
+    assert_eq!(state.command_closes, 1);
 }
 
 #[test]

@@ -276,7 +276,10 @@ canonical JSON leaves so foreign bindings do not invent a second value grammar.
    the advertised command port. In automatic discovery, acceptance also
    follows model recognition, and each event identifies its broadcast or
    recovery-unicast phase. Attempt counts start at one within each rendezvous
-   round.
+   round. On known-address establishment, a second
+   `DiscoveryAttemptStarted { ordinal: 1, .. }` after `CallbackAccepted` or
+   `CommandOpened` indicates that manifest-authorized endpoint recovery started
+   a fresh unicast rendezvous.
    The successful auto-establishment outcome supplies the camera address.
    Known-address callers already have the target used to correlate stages.
    The observer runs synchronously at each transition. Keep callbacks short
