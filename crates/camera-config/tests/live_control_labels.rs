@@ -37,6 +37,65 @@ fn aperture_labels_resolve_from_the_consolidated_manifest() {
 }
 
 #[test]
+fn algorithmic_aperture_decode_matches_all_static_labels_and_covers_unlisted_stops() {
+    let authored = authored();
+    let consolidated = consolidated();
+    let static_labels = &consolidated.properties["0x5007"].labels;
+    assert_eq!(static_labels.len(), 31, "expected 31 static 0x5007 labels");
+    for (raw_str, expected_label) in static_labels {
+        let raw: i64 = raw_str.parse().expect("numeric f-number raw key");
+        assert_eq!(
+            authored.decode_property_label(0x5007, raw).as_deref(),
+            Some(expected_label.as_str()),
+            "authored FNumber decoder must match consolidated label for raw {raw}"
+        );
+    }
+
+    for manifest in [&authored, &consolidated] {
+        for (raw, expected) in [
+            (95, "F0.95"),
+            (170, "F1.7"),
+            (200, "F2.0"),
+            (360, "F3.6"),
+            (900, "F9.0"),
+            (1000, "F10"),
+            (1050, "F10.5"),
+            (3200, "F32"),
+        ] {
+            assert_eq!(
+                manifest.decode_property_label(0x5007, raw).as_deref(),
+                Some(expected),
+                "raw {raw}"
+            );
+        }
+        assert_eq!(manifest.decode_property_label(0x5007, 0), None);
+    }
+}
+
+#[test]
+fn shutter_speed_ex_descriptor_is_empty_payload_only_on_app() {
+    let m = consolidated();
+    let shutter = m.property(0xd240).expect("0xd240 property exists");
+    let empty = camera_config::PropView::new();
+    for mode in [None, Some("shooting/stills"), Some("shooting/video")] {
+        assert_eq!(
+            shutter.descriptor_disposition("app", mode, &empty),
+            Some(camera_config::PropertyDispositionKind::DescriptorEmptyPayload)
+        );
+        assert!(shutter.is_descriptor_unsupported("app", mode, &empty));
+        assert!(shutter.is_descriptor_empty_payload("app", mode, &empty));
+    }
+    for conn in ["wireless-tether", "usb"] {
+        assert_eq!(
+            shutter.descriptor_disposition(conn, Some("shooting/stills"), &empty),
+            None
+        );
+        assert!(!shutter.is_descriptor_unsupported(conn, Some("shooting/stills"), &empty));
+        assert!(!shutter.is_descriptor_empty_payload(conn, Some("shooting/stills"), &empty));
+    }
+}
+
+#[test]
 fn iso_labels_resolve_as_u32_literals() {
     let m = consolidated();
     // 0xD02A is u32 (override): manual ISO is the literal value.

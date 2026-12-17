@@ -2573,6 +2573,166 @@ async fn native_transport_recovers_first_init_eof_with_learned_unicast() {
         .expect("join first command endpoint");
 }
 
+#[tokio::test]
+async fn native_transport_recovers_explicit_unicast_first_init_eof_once() {
+    let body = data("fuji/gfx100ii/gfx100ii.yaml");
+    let media = temp_media_root();
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    let callback_reservation =
+        std::net::TcpListener::bind(loopback).expect("reserve ephemeral PCSS callback port");
+    let callback_port = callback_reservation
+        .local_addr()
+        .expect("reserved callback address")
+        .port();
+    let server_body = replace_once(
+        body,
+        "callbackPort: 51560",
+        format!("callbackPort: {callback_port}"),
+    );
+    let knock = tokio::net::UdpSocket::bind(loopback)
+        .await
+        .expect("bind custom PCSS knock responder");
+    let knock_port = knock.local_addr().expect("PCSS knock address").port();
+    let first_command = tokio::net::TcpListener::bind(loopback)
+        .await
+        .expect("bind first command endpoint");
+    let first_command_port = first_command
+        .local_addr()
+        .expect("first command address")
+        .port();
+    let server = Server::bind(Config {
+        instance_id: "camera-initiator-pcss-unicast-init-eof-loopback".into(),
+        profile: "fuji/gfx100ii/fw0230".into(),
+        connection: "wireless-tether".into(),
+        manifest_yaml: server_body.clone(),
+        media_root: media.path().to_path_buf(),
+        command_bind: Some(loopback),
+        liveview_bind: None,
+        event_bind: None,
+        knock_bind: None,
+        pcss_init_fails: 0,
+        pcss_shutter_enqueue_count: 0,
+        control_bind: loopback,
+        liveview_dir: None,
+        state_callback: None,
+    })
+    .await
+    .expect("bind recovered PCSS simulator service");
+
+    let command = server.command_addr();
+    let store_body = replace_once(
+        replace_once(
+            server_body,
+            "knockPort: 51562",
+            format!("knockPort: {knock_port}"),
+        ),
+        "bindings: { command: 15740 }",
+        format!("bindings: {{ command: {} }}", command.port()),
+    );
+    let store = ConfigStore::from_tiers(
+        store_body,
+        Some(data("fuji/fuji.yaml")),
+        Vec::<String>::new(),
+    )
+    .expect("load explicit-unicast init-EOF PCSS loopback manifest tiers");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(server.run(shutdown_rx));
+    let responder_task = tokio::spawn(async move {
+        receive_discovery_and_notify(&knock, callback_port, first_command_port).await;
+        receive_discovery_and_notify(&knock, callback_port, command.port()).await;
+    });
+    let first_command_task = tokio::spawn(async move {
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), first_command.accept())
+            .await
+            .expect("wait for first command connection")
+            .expect("accept first command connection");
+        let mut init = [0u8; 82];
+        tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut init))
+            .await
+            .expect("wait for first init request")
+            .expect("read first init request");
+        assert_eq!(&init[..8], &[82, 0, 0, 0, 1, 0, 0, 0]);
+        // Drop the socket without an InitCommandAck so the explicit-unicast
+        // initiator recovers through one fresh unicast rendezvous.
+    });
+    let trace_buffer = TraceBuffer::default();
+    let trace = Arc::new(TraceWriter::new(
+        TraceFormat::Jsonl,
+        Box::new(trace_buffer.clone()),
+    ));
+    let transport = NativePtpTransport::new(
+        Arc::clone(&store),
+        TransportConfig {
+            camera: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            interface: None,
+            connection: "wireless-tether".into(),
+            runtime_scope: vec![("terminalName".into(), "ptpsim".into())],
+            connect_timeout: Duration::from_secs(2),
+            max_frame_bytes: 1024 * 1024,
+        },
+        trace,
+    )
+    .expect("construct explicit-unicast init-EOF PCSS transport");
+
+    drop(callback_reservation);
+    let opened = transport
+        .open_command_session()
+        .await
+        .expect("recover explicit-unicast first-init EOF through unicast rendezvous");
+    assert_eq!(opened.response_code, 0x2001);
+    transport
+        .close_session_if_open()
+        .await
+        .expect("close recovered explicit-unicast PCSS session cleanly");
+
+    let records = trace_buffer.records();
+    let discoveries: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|record| {
+            record.get("state").and_then(serde_json::Value::as_str) == Some("pcssDiscoverySent")
+        })
+        .collect();
+    assert_eq!(discoveries.len(), 2);
+    assert_eq!(
+        discoveries[0]
+            .pointer("/detail/mode")
+            .and_then(serde_json::Value::as_str),
+        Some("explicitUnicast")
+    );
+    assert_eq!(
+        discoveries[1]
+            .pointer("/detail/mode")
+            .and_then(serde_json::Value::as_str),
+        Some("explicitUnicast")
+    );
+    let rediscoveries: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|record| {
+            record.get("state").and_then(serde_json::Value::as_str) == Some("pcssRediscovery")
+        })
+        .collect();
+    assert_eq!(rediscoveries.len(), 1);
+    assert_eq!(
+        rediscoveries[0]
+            .pointer("/detail/reason")
+            .and_then(serde_json::Value::as_str),
+        Some("commandSessionUnavailable")
+    );
+
+    let _ = shutdown_tx.send(());
+    server_task
+        .await
+        .expect("join recovered PCSS simulator service");
+    responder_task
+        .await
+        .expect("join recovered PCSS knock responder");
+    first_command_task
+        .await
+        .expect("join first command endpoint");
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn native_transport_rejects_invalid_pcss_names_before_discovery() {

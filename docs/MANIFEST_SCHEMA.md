@@ -804,8 +804,9 @@ reference executor's `await_iterations` records the observation count on
 satisfaction (`1` = settled on the first read, `≥2` = re-polls absorbed settle
 latency) and `0` when a *tolerant* step bails on a missing event. A platform
 dispatcher must match this: await `code` on the connection's event socket
-(55740+1), then pace `thenPoll` reads by `intervalMs` (0 = dispatcher default)
-within `timeoutMs`.
+(55740+1) within `timeoutMs`, then pace `thenPoll` reads by `intervalMs`
+(0 = dispatcher default), letting any already in-flight poll finish under its
+per-op deadline before failing on outer expiry (§11.24).
 
 **Event delivery fallback (§11.29).** The single-shot event wait above
 assumes a `reliable` event channel: the push either arrives within the
@@ -1077,7 +1078,12 @@ separate:
 - `valueEncoding.decoder`: an optional numeric fallback after exact labels.
   `integer` formats a bounded integer directly. `shutterSpeed` formats a flagged
   scaled denominator as `1/N` and an unflagged scaled value as seconds followed
-  by `"`. Exact `valueRows` and `labels` remain authoritative.
+  by `"`. `fNumber` formats a positive scaled value with `scale` as `F` followed
+  by a decimal f-number: `scale` must be a power of ten (such as `10`, `100`, or
+  `1000`), and non-power-of-ten scales do not decode. Values below 10 keep at
+  least one decimal place (`F2.0`, `F3.6`, `F9.0`), values at or above 10 omit
+  `.0` (`F10`, `F11`, `F32`), and non-zero fractional digits drop trailing
+  zeros. Exact `valueRows` and `labels` remain authoritative.
 - `structuredText`: an optional grammar for a PTP `STR` property with a
   delimiter and ordered named fields. The first scalar kind is
   `signedInteger`; the FFI encoder validates field count and shape but does not
@@ -1494,8 +1500,10 @@ knock:
 ```
 
 `supported` is non-empty and duplicate-free, and `default` must be one of its
-members. `retryDiscoveredUnicast: true` requires both `subnetBroadcast` and
-`explicitUnicast` support. `subnetBroadcast` means IPv4 subnet-directed
+members. `retryDiscoveredUnicast: true` currently requires both
+`subnetBroadcast` and `explicitUnicast` in `supported`, even when it authorizes
+known-address recovery (#666 tracks supporting unicast-only bodies and clarifying
+the flag name). `subnetBroadcast` means IPv4 subnet-directed
 broadcast, not multicast or the limited broadcast address: the consumer selects
 an interface, derives that interface's directed broadcast from its address and
 netmask, enables UDP broadcast, binds the callback listener, and sends to the
@@ -1509,11 +1517,11 @@ selects the command port.
 `explicitUnicast` sends the byte-identical discovery datagram directly to a
 caller-supplied camera IPv4 address on `knockPort`. In this mode the callback's
 `DSC` and TCP peer must both match that address. When
-`retryDiscoveredUnicast` is true and a subnet-broadcast callback's command
-endpoint or first Init transport attempt is unavailable, the consumer performs
-one new rendezvous round: it sends the byte-identical discovery datagram by
-unicast to the learned `DSC`, waits for a fresh validated callback, and uses
-that callback's new `DSCPORT`. It does not merely retry the old command
+`retryDiscoveredUnicast` is true and a callback's command endpoint or first
+Init transport attempt is unavailable, the consumer performs one new rendezvous
+round: it sends the byte-identical discovery datagram by unicast to the
+callback's validated `DSC`, waits for a fresh validated callback, and uses that
+callback's new `DSCPORT`. It does not merely retry the old command
 endpoint; a failed recovery round escapes normally. Protocol rejection,
 malformed input, and local/clock failures do not authorize this recovery. In
 both modes the discovery payload's `HOST` field is the route-selected local
@@ -1543,7 +1551,11 @@ connection declares polled delivery and `startLiveView` ends with a literal
 arming write followed by a literal `0x101c` request. Any preceding steps in that
 recipe must be tolerant. The arming write must succeed in the current session.
 At capture time the stored property must match the arming literal, and the
-request must match the declared parameters. The queue and stale stream checks
+request must match the declared parameters. Across all connections, the
+simulator engine enforces the two required ISO 15740 parameters (`StorageID`,
+`ObjectFormatCode`) on `InitiateOpenCapture` (`0x101c`) and returns `0x2006`
+(`ParameterNotSupported`) when fewer than two parameters are provided. The
+queue and stale stream checks
 apply to both requests. Ending the session or accepting a terminate request
 clears the pending arm. A `SetDevicePropValue` that replaces the arming value
 also clears the pending arm.
@@ -1813,12 +1825,19 @@ multiplies its attempt body budget by `maxAttempts` and adds
 scales its body budget by the runtime iteration count, each with 60,000 ms as
 a floor; an outer composite wrapping a budgeted `loop` defers to the loop and
 inner step deadlines. Connection setup (`connect_timeout`),
-`awaitUntil.timeoutMs`, and `retry` delay budgets remain separate:
-`awaitUntil.timeoutMs` is its own aggregate budget and covers event receipt,
-post-event polling, `onEach`, and interval sleeps. The default 10-second
-per-call backstop applies where the manifest has no explicit budget. Losing or
-cancelling the race drops the foreign future, and an active semantic activity
-terminates exactly once as failed or cancelled.
+`awaitUntil.timeoutMs`, and `retry` delay budgets remain separate.
+`awaitUntil.timeoutMs` gates starting new poll iterations and `onEach` steps,
+and bounds event waits and inter-poll sleeps; an already in-flight
+command-channel poll or `onEach` step finishes under its own per-op or step
+deadline so no command reply is orphaned. If that final in-flight reply
+satisfies `until`, the step succeeds and runs captures; otherwise it fails with
+a deadline error before further work. Enclosing composite budgets add headroom
+for one in-flight poll or `onEach` step (`max(10_000 ms, max onEach step
+budget)`) on poll-capable `awaitUntil` steps. The default 10-second per-call
+backstop applies where the manifest has no explicit budget. When a deadline wins
+a race or the caller cancels the exported future, the losing foreign future is
+dropped, and an active semantic activity terminates exactly once as failed or
+cancelled.
 
 Standard PTP/IP data-out uses `StartData` followed by `EndData`; data-in must
 finish with `EndData` and match the declared total length. Scalar property
@@ -1858,7 +1877,8 @@ and acknowledges `NOTIFY`, and connects to the returned `DSC:DSCPORT`.
 Auto-discovery performs one family-level subnet-broadcast search, recognizes the
 callback, and uses its advertised endpoint directly. When the selected body
 permits `retryDiscoveredUnicast`, an unavailable command endpoint or first Init
-transport attempt authorizes one fresh unicast rendezvous to the learned `DSC`;
+transport attempt authorizes one fresh unicast rendezvous to the validated
+`DSC` (both after auto-discovery and after known-address establishment);
 protocol rejection and malformed input do not. A saved or manually supplied
 address never depends on broadcast support.
 
@@ -2436,6 +2456,18 @@ returns `DevicePropNotSupported` (`0x200a`) in that scope. Direct
 `GetDevicePropValue`, `SetDevicePropValue`, `GetDeviceInfo`, and record-stream
 membership remain unaffected.
 
+`descriptorEmptyPayload` on a property means `GetDevicePropDesc` (`0x1014`)
+returns `OK` (`0x2001`) with a 0-byte data phase instead of a parseable
+`DevicePropDesc` dataset in that scope. Direct `GetDevicePropValue`,
+`SetDevicePropValue`, `GetDeviceInfo`, and record-stream membership remain
+unaffected. FFI consumers that inspect `PropertyInfo.dispositions` directly
+should treat both `descriptorUnsupported` and `descriptorEmptyPayload` as
+signaling no usable direct descriptor and skip direct `GetDevicePropDesc`,
+obtaining descriptors from another declared source when available (such as
+`0x902B` for `0xD240`). When multiple descriptor dispositions
+(`descriptorUnsupported` or `descriptorEmptyPayload`) match the same scope,
+the first matching entry in declaration order applies.
+
 `directReadRefused` on a property requires a `responseCode` field carrying a
 valid non-OK PTP response code (standard `0x2000..=0x2FFF` or vendor
 `0xA000..=0xAFFF`, excluding `0x2001`). In that scope, direct
@@ -2443,8 +2475,8 @@ valid non-OK PTP response code (standard `0x2000..=0x2FFF` or vendor
 `SetDevicePropValue`, `GetDeviceInfo`, and record-stream membership remain
 unaffected. `responseCode` is forbidden on all other property disposition kinds.
 Unsatisfied `requiresGate`, active queue-scoped computed values, and `valueless`
-dispositions take precedence over `directReadRefused` and
-`descriptorUnsupported`.
+dispositions take precedence over `directReadRefused`, `descriptorUnsupported`,
+and `descriptorEmptyPayload`.
 
 Property and operation dispositions are exposed through
 `PropertyInfo.dispositions` (with `response_code: Option<u16>`) and

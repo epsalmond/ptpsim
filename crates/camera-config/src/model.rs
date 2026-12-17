@@ -475,6 +475,11 @@ pub enum PropertyDispositionKind {
     /// reads, writes, DeviceInfo, and record streams remain unaffected.
     #[serde(rename = "descriptorUnsupported")]
     DescriptorUnsupported,
+    /// GetDevicePropDesc returns OK (0x2001) with a 0-byte data payload in this
+    /// scope instead of a parseable DevicePropDesc dataset. Direct reads,
+    /// writes, DeviceInfo, and record streams remain unaffected.
+    #[serde(rename = "descriptorEmptyPayload")]
+    DescriptorEmptyPayload,
     /// Direct GetDevicePropValue returns the declared non-OK `responseCode` in
     /// this scope. Writes, DeviceInfo, and record streams remain unaffected.
     #[serde(rename = "directReadRefused")]
@@ -775,6 +780,9 @@ pub enum PropertyValueDecoder {
         fraction_mask: i64,
         scale: i64,
     },
+    /// Format a positive scaled f-number as `F2.0`, `F3.6`, `F9.0` below 10
+    /// and `F10`, `F11`, `F32` at or above 10.
+    FNumber { scale: i64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1721,9 +1729,11 @@ fn default_pcss_connect_timeout_ms() -> u32 {
 pub struct PcssDiscoveryTargets {
     pub default: PcssDiscoveryTarget,
     pub supported: Vec<PcssDiscoveryTarget>,
-    /// After a broadcast callback's command endpoint or first Init transport
-    /// attempt is unavailable, perform one fresh rendezvous by unicast to the
-    /// callback's validated DSC.
+    /// After a callback's command endpoint or first Init transport attempt is
+    /// unavailable, perform one fresh rendezvous by unicast to the callback's
+    /// validated DSC. Currently requires both `subnetBroadcast` and
+    /// `explicitUnicast` in `supported` even when authorizing known-address
+    /// recovery.
     pub retry_discovered_unicast: bool,
 }
 

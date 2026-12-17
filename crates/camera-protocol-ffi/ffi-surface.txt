@@ -1617,6 +1617,7 @@ enum PropertyDispositionKind
   case Valueless
   case SilentRefusal
   case DescriptorUnsupported
+  case DescriptorEmptyPayload
   case DirectReadRefused
 
 enum PropertyKind
@@ -1631,6 +1632,7 @@ enum PropertyTransitionTerminal
 enum PropertyValueDecoderInfo
   case Integer(min: Option<i64>, max: Option<i64>)
   case ShutterSpeed(fraction_mask: i64, scale: i64)
+  case FNumber(scale: i64)
 
 enum PtpDataOutputSinkError error
   case Failed(detail: String)
@@ -1817,6 +1819,7 @@ enum TransportError error
   case NotExposed(uuid: String)
   case Timeout(detail: String)
   case ConnectFailed(detail: String)
+  case Disconnected(detail: String)
   case Failed(detail: String)
 
 enum UsbExecutorError error

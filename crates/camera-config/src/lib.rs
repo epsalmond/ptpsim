@@ -1082,7 +1082,8 @@ fn require_valid_property_dispositions(
             }
             PropertyDispositionKind::Valueless
             | PropertyDispositionKind::SilentRefusal
-            | PropertyDispositionKind::DescriptorUnsupported => {
+            | PropertyDispositionKind::DescriptorUnsupported
+            | PropertyDispositionKind::DescriptorEmptyPayload => {
                 if disposition.response_code.is_some() {
                     return Err(ManifestError::Contract(format!(
                         "{path} responseCode is valid only for directReadRefused"
@@ -3635,6 +3636,15 @@ connections:
             "supported: [subnetBroadcast]",
         );
         assert!(CameraManifest::from_yaml(&recovery_without_unicast)
+            .unwrap_err()
+            .to_string()
+            .contains("retryDiscoveredUnicast requires subnetBroadcast and explicitUnicast"));
+
+        let recovery_without_broadcast = valid.replace(
+            "default: subnetBroadcast\n        supported: [subnetBroadcast, explicitUnicast]",
+            "default: explicitUnicast\n        supported: [explicitUnicast]",
+        );
+        assert!(CameraManifest::from_yaml(&recovery_without_broadcast)
             .unwrap_err()
             .to_string()
             .contains("retryDiscoveredUnicast requires subnetBroadcast and explicitUnicast"));

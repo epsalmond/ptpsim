@@ -259,24 +259,64 @@ impl Property {
         })
     }
 
-    /// Whether `GetDevicePropDesc` is unsupported for this property in the given scope.
+    /// Matching descriptor disposition (`DescriptorUnsupported` or
+    /// `DescriptorEmptyPayload`) for `GetDevicePropDesc` in the given scope.
+    ///
+    /// When multiple descriptor dispositions match the same scope, the first
+    /// matching entry in declaration order wins.
+    pub fn descriptor_disposition(
+        &self,
+        connection: &str,
+        mode: Option<&str>,
+        observed: &PropView,
+    ) -> Option<crate::model::PropertyDispositionKind> {
+        self.dispositions.iter().find_map(|d| {
+            (matches!(
+                d.disposition,
+                crate::model::PropertyDispositionKind::DescriptorUnsupported
+                    | crate::model::PropertyDispositionKind::DescriptorEmptyPayload
+            ) && disposition_scope_matches(
+                &d.connections,
+                &d.modes,
+                &d.when,
+                connection,
+                mode,
+                observed,
+            ))
+            .then_some(d.disposition)
+        })
+    }
+
+    /// Whether direct `GetDevicePropDesc` yields no usable descriptor for this
+    /// property in the given scope (either `DescriptorUnsupported` or
+    /// `DescriptorEmptyPayload`).
+    ///
+    /// Both variants mean direct `GetDevicePropDesc` cannot supply a parseable
+    /// `DevicePropDesc` dataset, so keeping this predicate true for both lets
+    /// skip-decision callers (including the FFI query tracked in #658) handle
+    /// both uniformly. Callers that distinguish the `0x200a` vs empty `0x2001`
+    /// wire replies use [`Property::descriptor_disposition`] or
+    /// [`Property::is_descriptor_empty_payload`].
     pub fn is_descriptor_unsupported(
         &self,
         connection: &str,
         mode: Option<&str>,
         observed: &PropView,
     ) -> bool {
-        self.dispositions.iter().any(|d| {
-            d.disposition == crate::model::PropertyDispositionKind::DescriptorUnsupported
-                && disposition_scope_matches(
-                    &d.connections,
-                    &d.modes,
-                    &d.when,
-                    connection,
-                    mode,
-                    observed,
-                )
-        })
+        self.descriptor_disposition(connection, mode, observed)
+            .is_some()
+    }
+
+    /// Whether `GetDevicePropDesc` returns OK (0x2001) with a 0-byte payload
+    /// for this property in the given scope.
+    pub fn is_descriptor_empty_payload(
+        &self,
+        connection: &str,
+        mode: Option<&str>,
+        observed: &PropView,
+    ) -> bool {
+        self.descriptor_disposition(connection, mode, observed)
+            == Some(crate::model::PropertyDispositionKind::DescriptorEmptyPayload)
     }
 
     /// Non-OK response code when direct `GetDevicePropValue` is refused in the given scope.
@@ -336,6 +376,12 @@ impl Property {
                     None
                 }
             }
+            PropertyValueDecoder::FNumber { scale } => {
+                if *scale <= 0 || raw <= 0 {
+                    return None;
+                }
+                format_fnumber(raw, *scale)
+            }
         }
     }
 
@@ -368,6 +414,27 @@ fn format_scaled_decimal(raw: i64, scale: i64) -> Option<String> {
         fraction.pop();
     }
     Some(format!("{whole}.{fraction}"))
+}
+
+fn format_fnumber(raw: i64, scale: i64) -> Option<String> {
+    let decimal_places = scale.checked_ilog10()? as usize;
+    if 10_i64.checked_pow(decimal_places as u32)? != scale {
+        return None;
+    }
+    let whole = raw / scale;
+    let remainder = raw % scale;
+    if remainder == 0 {
+        return if whole < 10 {
+            Some(format!("F{whole}.0"))
+        } else {
+            Some(format!("F{whole}"))
+        };
+    }
+    let mut fraction = format!("{remainder:0decimal_places$}");
+    while fraction.ends_with('0') {
+        fraction.pop();
+    }
+    Some(format!("F{whole}.{fraction}"))
 }
 
 /// Does a disposition's scope cover the current connection, mode, and observed

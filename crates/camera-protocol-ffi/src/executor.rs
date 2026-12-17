@@ -75,9 +75,9 @@ const MAX_AWAIT_OBSERVATION_LENGTH: usize = 64;
 /// Failure surface a transport implementation may raise. Every variant is an
 /// ordinary step failure to the BLE executor — retried per `StepOptions`, then
 /// tolerated or fatal without error-class discrimination (parity with the
-/// shipping dispatcher). The PCSS executor separately uses the connection and
-/// timeout variants to select its manifest-authorized endpoint recovery; its
-/// foreign trait documents the required socket-error mapping.
+/// shipping dispatcher). The PCSS executor separately uses the connection,
+/// disconnect, and timeout variants to select its manifest-authorized endpoint
+/// recovery; its foreign trait documents the required socket-error mapping.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum TransportError {
     #[error("peripheral not connected")]
@@ -88,6 +88,8 @@ pub enum TransportError {
     Timeout { detail: String },
     #[error("connect failed: {detail}")]
     ConnectFailed { detail: String },
+    #[error("transport disconnected: {detail}")]
+    Disconnected { detail: String },
     #[error("transport failure: {detail}")]
     Failed { detail: String },
 }

@@ -10,7 +10,8 @@ use camera_config::{
     parse_hex_bytes, parse_hex_code, ActionArgumentValue, ActionVerb, CameraInitiatedMetadataPhase,
     CameraManifest, ConnectionLifecycleSnapshot, ConnectionLifecycleTraceEvent,
     ConnectionLifecycleTracker, ConnectionLifecycleTransition, FeatureMode, FeatureState,
-    LifecycleEvidence, LiveViewDeliveryKind, PropertyTransitionTerminal, ResponderMutation,
+    LifecycleEvidence, LiveViewDeliveryKind, PropertyDispositionKind, PropertyTransitionTerminal,
+    ResponderMutation,
 };
 use camera_media_store::{ByteSource, MediaStore, ObjectQuery, SIZE_CEILING};
 use ptp_core::codes::{op, resp};
@@ -1337,9 +1338,17 @@ impl Engine {
                 if let Some(reply) = self.property_gate_reply(code) {
                     return reply;
                 }
-                if self.property_is_valueless(code) || self.property_descriptor_is_unsupported(code)
-                {
+                if self.property_is_valueless(code) {
                     return Self::err(tid, resp::DEVICE_PROP_NOT_SUPPORTED);
+                }
+                match self.property_descriptor_disposition(code) {
+                    Some(PropertyDispositionKind::DescriptorUnsupported) => {
+                        return Self::err(tid, resp::DEVICE_PROP_NOT_SUPPORTED);
+                    }
+                    Some(PropertyDispositionKind::DescriptorEmptyPayload) => {
+                        return Self::data(tid, Vec::new());
+                    }
+                    _ => {}
                 }
                 if self.operation_availability_error(code).is_some() {
                     return Self::err(tid, resp::DEVICE_PROP_NOT_SUPPORTED);
@@ -1459,7 +1468,13 @@ impl Engine {
                 }
             }
             op::INITIATE_OPEN_CAPTURE => {
-                if matches!(self.state.phase, Phase::LiveView | Phase::Streaming)
+                // ISO 15740 defines InitiateOpenCapture with two uint32 parameters
+                // (StorageID, ObjectFormatCode). Reject requests with fewer than
+                // two parameters before mutating phase or opening auxiliary
+                // channels (#653).
+                if req.params.len() < 2 {
+                    Self::err(tid, resp::PARAMETER_NOT_SUPPORTED)
+                } else if matches!(self.state.phase, Phase::LiveView | Phase::Streaming)
                     || self.accepts_armed_polled_capture(&req.params)
                 {
                     self.state.phase = Phase::Streaming;
@@ -2024,15 +2039,13 @@ impl Engine {
         prop.is_write_silent_refusal(&self.connection, self.disposition_mode(), &observed)
     }
 
-    fn property_descriptor_is_unsupported(&self, code: u16) -> bool {
-        let Some(prop) = self.manifest.property(code) else {
-            return false;
-        };
+    fn property_descriptor_disposition(&self, code: u16) -> Option<PropertyDispositionKind> {
+        let prop = self.manifest.property(code)?;
         if prop.dispositions.is_empty() {
-            return false;
+            return None;
         }
         let observed = self.observed_view();
-        prop.is_descriptor_unsupported(&self.connection, self.disposition_mode(), &observed)
+        prop.descriptor_disposition(&self.connection, self.disposition_mode(), &observed)
     }
 
     fn property_direct_read_refusal(&self, code: u16) -> Option<u16> {
@@ -3905,7 +3918,7 @@ connections:
       - to: shooting/stills
         steps:
           - { setProp: "0xdf01", value: 22 }
-          - { sendOp: "0x101c" }
+          - { sendOp: "0x101c", params: [0, 0] }
           - { openChannel: event }
           - { openChannel: liveView }
 modes:
@@ -3929,9 +3942,10 @@ properties:
             Some(&22u16.to_le_bytes()),
         );
         assert!(!engine.channel_ready(camera_config::SocketRole::Event));
-        assert!(reply_is_ok(
-            &engine.on_operation(&req(op::INITIATE_OPEN_CAPTURE, 3, vec![]), None)
-        ));
+        assert!(reply_is_ok(&engine.on_operation(
+            &req(op::INITIATE_OPEN_CAPTURE, 3, vec![0, 0]),
+            None
+        )));
         assert!(engine.channel_ready(camera_config::SocketRole::Event));
         assert!(engine.channel_ready(camera_config::SocketRole::LiveView));
     }
@@ -3966,9 +3980,10 @@ properties:
         assert_ok_open(&mut engine);
         assert_eq!(select(&mut engine, 2, 1), resp::OK);
         assert_eq!(engine.phase(), Phase::LiveView);
-        assert!(reply_is_ok(
-            &engine.on_operation(&req(op::INITIATE_OPEN_CAPTURE, 3, vec![]), None)
-        ));
+        assert!(reply_is_ok(&engine.on_operation(
+            &req(op::INITIATE_OPEN_CAPTURE, 3, vec![0, 0]),
+            None
+        )));
         assert_eq!(engine.phase(), Phase::Streaming);
         let lifecycle_events = engine.connection_lifecycle_trace().len();
 
@@ -4004,7 +4019,7 @@ connections:
         steps:
           - { setProp: "0xdf01", value: 22 }
           - { openChannel: event }
-          - { sendOp: "0x101c" }
+          - { sendOp: "0x101c", params: [0, 0] }
 modes:
   shooting/stills:
     detect: { prop: "0xdf01", eq: 22 }
@@ -4028,9 +4043,10 @@ properties:
             "the declared operation overrides the openChannel causal prefix"
         );
 
-        assert!(reply_is_ok(
-            &engine.on_operation(&req(op::INITIATE_OPEN_CAPTURE, 3, vec![]), None)
-        ));
+        assert!(reply_is_ok(&engine.on_operation(
+            &req(op::INITIATE_OPEN_CAPTURE, 3, vec![0, 0]),
+            None
+        )));
         assert!(engine.channel_ready(camera_config::SocketRole::Event));
     }
 
@@ -4135,9 +4151,10 @@ events:
         };
         assert_ok_open(&mut engine);
         assert_eq!(arm(&mut engine, 2), resp::OK);
-        assert!(reply_is_ok(
-            &engine.on_operation(&req(op::INITIATE_OPEN_CAPTURE, 3, vec![]), None)
-        ));
+        assert!(reply_is_ok(&engine.on_operation(
+            &req(op::INITIATE_OPEN_CAPTURE, 3, vec![0, 0]),
+            None
+        )));
         assert_eq!(arm(&mut engine, 4), LIVE_VIEW_ARMING_BLOCKED);
 
         assert!(reply_is_ok(&engine.on_operation(
@@ -4146,9 +4163,10 @@ events:
         )));
         assert_eq!(engine.phase(), Phase::LiveView);
         assert_eq!(arm(&mut engine, 6), resp::OK);
-        assert!(reply_is_ok(
-            &engine.on_operation(&req(op::INITIATE_OPEN_CAPTURE, 7, vec![]), None)
-        ));
+        assert!(reply_is_ok(&engine.on_operation(
+            &req(op::INITIATE_OPEN_CAPTURE, 7, vec![0, 0]),
+            None
+        )));
         assert_eq!(engine.phase(), Phase::Streaming);
     }
 
@@ -4369,9 +4387,10 @@ properties:
                 &req(op::SET_DEVICE_PROP_VALUE, 2, vec![0xdf01]),
                 Some(&22u16.to_le_bytes()),
             )));
-            assert!(reply_is_ok(
-                &engine.on_operation(&req(op::INITIATE_OPEN_CAPTURE, 3, vec![]), None)
-            ));
+            assert!(reply_is_ok(&engine.on_operation(
+                &req(op::INITIATE_OPEN_CAPTURE, 3, vec![0, 0]),
+                None
+            )));
             assert!(reply_is_ok(
                 &engine.on_operation(&req(op::INITIATE_CAPTURE, 4, vec![0, 0]), None)
             ));
@@ -4810,9 +4829,10 @@ operations:
         let mut engine = Engine::new(manifest, empty_store());
         assert_ok_open(&mut engine);
         engine.state.phase = Phase::LiveView;
-        assert!(reply_is_ok(
-            &engine.on_operation(&req(op::INITIATE_OPEN_CAPTURE, 2, vec![]), None)
-        ));
+        assert!(reply_is_ok(&engine.on_operation(
+            &req(op::INITIATE_OPEN_CAPTURE, 2, vec![0, 0]),
+            None
+        )));
         assert_eq!(
             engine.state.phase,
             Phase::LiveView,
@@ -4826,9 +4846,10 @@ operations:
             &req(op::SET_DEVICE_PROP_VALUE, 3, vec![0x500a]),
             Some(&payload)
         )));
-        assert!(reply_is_ok(
-            &engine.on_operation(&req(op::INITIATE_OPEN_CAPTURE, 4, vec![]), None)
-        ));
+        assert!(reply_is_ok(&engine.on_operation(
+            &req(op::INITIATE_OPEN_CAPTURE, 4, vec![0, 0]),
+            None
+        )));
         assert_eq!(engine.state.phase, Phase::Streaming);
     }
 
@@ -4890,5 +4911,158 @@ operations:
             &engine.on_operation(&req(0x9050, 7, vec![1]), None)
         ));
         assert_eq!(poll(&mut engine, 0x5007, 8), 5);
+    }
+
+    #[test]
+    fn descriptor_empty_payload_returns_ok_empty_data_and_respects_precedence() {
+        let manifest = CameraManifest::from_yaml(
+            r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: Test, firmware: "1" }
+connections:
+  app: {}
+  usb: {}
+gates:
+  bootstrap: {}
+properties:
+  "0x500e": { name: exposureProgram, type: u16, access: readWrite, initialValue: 1 }
+  "0xd240":
+    name: shutterSpeedEx
+    type: u32
+    access: readWrite
+    initialValue: 42
+    dispositions:
+      - disposition: descriptorEmptyPayload
+        connections: [app]
+      - disposition: valueless
+        connections: [app]
+        when: { prop: "0x500e", eq: 3 }
+  "0xd620":
+    name: gatedEmptyDesc
+    type: u32
+    access: readOnly
+    initialValue: 7
+    requiresGate: { name: bootstrap, failure: noResponse }
+    dispositions:
+      - disposition: descriptorEmptyPayload
+"#,
+        )
+        .unwrap();
+
+        let mut app_engine = Engine::new(manifest.clone(), empty_store());
+        app_engine.bind_connection("app");
+        assert_ok_open(&mut app_engine);
+
+        // Matching descriptorEmptyPayload returns 0x2001 OK with a 0-byte data phase.
+        match app_engine.on_operation(&req(op::GET_DEVICE_PROP_DESC, 2, vec![0xd240]), None) {
+            Reply::Data { data, response } => {
+                assert_eq!(response.code, resp::OK);
+                assert!(data.is_empty());
+            }
+            other => panic!("expected OK Reply::Data with empty payload, got {other:?}"),
+        }
+        // Direct value read remains unaffected.
+        assert_eq!(poll(&mut app_engine, 0xd240, 3), 42);
+
+        // Unsatisfied wire gate outranks descriptorEmptyPayload.
+        assert!(matches!(
+            app_engine.on_operation(&req(op::GET_DEVICE_PROP_DESC, 4, vec![0xd620]), None),
+            Reply::NoResponse
+        ));
+
+        // Valueless outranks descriptorEmptyPayload when its predicate matches.
+        let mut w = ptp_core::Writer::new();
+        ptp_core::dataset::PropValue::U16(3).encode(&mut w).unwrap();
+        let payload = w.into_vec();
+        assert!(reply_is_ok(&app_engine.on_operation(
+            &req(op::SET_DEVICE_PROP_VALUE, 5, vec![0x500e]),
+            Some(&payload)
+        )));
+        assert_eq!(
+            response_code_of(
+                app_engine.on_operation(&req(op::GET_DEVICE_PROP_DESC, 6, vec![0xd240]), None)
+            ),
+            resp::DEVICE_PROP_NOT_SUPPORTED
+        );
+
+        // Non-matching connection returns the normal descriptor.
+        let mut usb_engine = Engine::new(manifest, empty_store());
+        usb_engine.bind_connection("usb");
+        assert_ok_open(&mut usb_engine);
+        match usb_engine.on_operation(&req(op::GET_DEVICE_PROP_DESC, 2, vec![0xd240]), None) {
+            Reply::Data { data, response } => {
+                assert_eq!(response.code, resp::OK);
+                let mut reader = ptp_core::Reader::new(&data);
+                assert_eq!(reader.u16().unwrap(), 0xd240);
+            }
+            other => panic!("expected full DevicePropDesc on usb, got {other:?}"),
+        }
+    }
+
+    /// #653: ISO 15740 defines InitiateOpenCapture (0x101c) with two uint32
+    /// parameters (StorageID, ObjectFormatCode). Requests with fewer than two
+    /// parameters return 0x2006 (ParameterNotSupported) without mutating phase
+    /// or opening auxiliary channels.
+    #[test]
+    fn initiate_open_capture_enforces_two_parameters() {
+        let manifest = CameraManifest::from_yaml(
+            r#"
+schema: camera-config/v1
+camera: { manufacturer: TESTCO, model: TM1, firmware: "1" }
+connections:
+  app:
+    kind: ptpip
+    bindings:
+      command: 55740
+      event: { port: 55741, availableAfter: { operation: "0x101c" } }
+      liveView: { port: 55742, availableAfter: { operation: "0x101c" } }
+    entries:
+      - to: shooting/stills
+        steps:
+          - { setProp: "0xdf01", value: 22 }
+          - { sendOp: "0x101c", params: [0, 0] }
+          - { openChannel: event }
+          - { openChannel: liveView }
+modes:
+  shooting/stills:
+    detect: { prop: "0xdf01", eq: 22 }
+    phase: liveView
+operations:
+  "0x1002": { name: OpenSession, connections: [app] }
+  "0x101c": { name: InitiateOpenCapture, connections: [app] }
+properties:
+  "0xdf01": { name: functionMode, type: u16, access: readWrite }
+"#,
+        )
+        .unwrap();
+        let mut engine = Engine::new(manifest, empty_store());
+        assert_ok_open(&mut engine);
+        assert!(reply_is_ok(&engine.on_operation(
+            &req(op::SET_DEVICE_PROP_VALUE, 2, vec![0xdf01]),
+            Some(&22u16.to_le_bytes()),
+        )));
+        assert_eq!(engine.phase(), Phase::LiveView);
+
+        for (tid, params) in [(3, vec![]), (4, vec![0])] {
+            assert_eq!(
+                response_code_of(
+                    engine
+                        .on_operation(&req(op::INITIATE_OPEN_CAPTURE, tid, params.clone()), None,)
+                ),
+                resp::PARAMETER_NOT_SUPPORTED,
+                "0x101c with params {params:?} must return ParameterNotSupported",
+            );
+            assert_eq!(engine.phase(), Phase::LiveView);
+            assert!(!engine.channel_ready(camera_config::SocketRole::Event));
+            assert!(!engine.channel_ready(camera_config::SocketRole::LiveView));
+        }
+
+        assert!(reply_is_ok(&engine.on_operation(
+            &req(op::INITIATE_OPEN_CAPTURE, 5, vec![0, 0]),
+            None,
+        )));
+        assert_eq!(engine.phase(), Phase::Streaming);
+        assert!(engine.channel_ready(camera_config::SocketRole::Event));
+        assert!(engine.channel_ready(camera_config::SocketRole::LiveView));
     }
 }

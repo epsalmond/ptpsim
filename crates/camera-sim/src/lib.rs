@@ -321,7 +321,7 @@ properties:
         expect_ok(e.on_operation(&op(0x1002, 1, vec![1]), None)); // OpenSession
         expect_ok(e.on_operation(&op(0x1016, 2, vec![0xdf01]), Some(&u16_data(22)))); // df01=22 -> LiveView
         assert_eq!(e.state().phase, Phase::LiveView);
-        expect_ok(e.on_operation(&op(0x101c, 3, vec![]), None)); // InitiateOpenCapture
+        expect_ok(e.on_operation(&op(0x101c, 3, vec![0, 0]), None)); // InitiateOpenCapture
         assert_eq!(e.state().phase, Phase::Streaming);
 
         // Frames flow.

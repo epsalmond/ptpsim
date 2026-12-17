@@ -1056,7 +1056,20 @@ fn mode_entry_returns_the_ground_truth_wire_steps() {
             ..
         }
     ));
-    assert!(matches!(&steps[4], EntryStep::SendOp { op: 0x101c, .. }));
+    assert!(matches!(
+        &steps[4],
+        EntryStep::SendOp {
+            op: 0x101c,
+            params,
+            ..
+        } if matches!(
+            params.as_slice(),
+            [
+                EntryParam::Literal { value: 0 },
+                EntryParam::Literal { value: 0 }
+            ]
+        )
+    ));
     assert!(matches!(
         &steps[5..],
         [
@@ -1739,6 +1752,18 @@ fn property_value_codec_crosses_the_ffi_seam() {
         .iter()
         .any(|row| row.raw == 50 && !row.legal && row.write_store_raw == Some(80)));
 
+    let aperture = s
+        .properties()
+        .into_iter()
+        .find(|p| p.code == 0x5007)
+        .expect("aperture in catalog");
+    assert!(matches!(
+        aperture
+            .value_encoding
+            .and_then(|encoding| encoding.decoder),
+        Some(PropertyValueDecoderInfo::FNumber { scale: 100 })
+    ));
+
     let shutter = s
         .properties()
         .into_iter()
@@ -1751,17 +1776,30 @@ fn property_value_codec_crosses_the_ffi_seam() {
             scale: 1000
         })
     ));
+    assert!(
+        shutter.dispositions.iter().any(|d| {
+            d.disposition == PropertyDispositionKind::DescriptorEmptyPayload
+                && d.response_code.is_none()
+                && d.connections == ["app"]
+        }),
+        "0xd240 must surface DescriptorEmptyPayload on app across FFI"
+    );
 }
 
 #[test]
 fn algorithmic_value_decode_crosses_the_ffi_seam() {
     let s = store();
     assert_eq!(s.value_label(0xd02a, 0x4000_0028), None);
+    assert_eq!(s.value_label(0x5007, 360), None);
     for (prop, raw, expected) in [
         (0xd02a, 0x4000_0028, "EXT 40"),
         (0xd02a, 0x8000_00c8, "AUTO 200"),
         (0xd240, 0x8000_0000 | 250_000, "1/250"),
         (0xd240, 2_500, "2.5\""),
+        (0x5007, 170, "F1.7"),
+        (0x5007, 200, "F2.0"),
+        (0x5007, 360, "F3.6"),
+        (0x5007, 1000, "F10"),
     ] {
         let decoded = s
             .decode_property(prop, raw)
@@ -1769,6 +1807,7 @@ fn algorithmic_value_decode_crosses_the_ffi_seam() {
         assert_eq!(decoded.label, expected);
         assert_eq!(decoded.raw, raw);
     }
+    assert!(s.decode_property(0x5007, 0).is_none());
 
     assert_eq!(
         s.decode_property(0xd02a, 0x4000_6400)
@@ -1963,7 +2002,11 @@ fn get_to_take_entry_switches_in_session_then_starts_live_view() {
     assert!(matches!(
         &steps[steps.len() - 3..],
         [
-            EntryStep::SendOp { op: 0x101c, .. },
+            EntryStep::SendOp {
+                op: 0x101c,
+                params,
+                ..
+            },
             EntryStep::OpenChannel {
                 role: SocketRole::Event,
                 ..
@@ -1972,7 +2015,13 @@ fn get_to_take_entry_switches_in_session_then_starts_live_view() {
                 role: SocketRole::LiveView,
                 ..
             }
-        ]
+        ] if matches!(
+            params.as_slice(),
+            [
+                EntryParam::Literal { value: 0 },
+                EntryParam::Literal { value: 0 }
+            ]
+        )
     ));
     assert!(
         !steps
