@@ -518,15 +518,16 @@ async fn scan_and_connect(client: &mut Client) {
 }
 
 /// Walk an establishment plan's steps as socket operations. Covers the verbs
-/// the `ble-pair` plan uses; the RED-only `if:` block is skipped for the
-/// legacy-style scope this scenario's advert produces.
+/// the `ble-pair` plan uses, walking the `else` branch for the legacy-style
+/// scope this scenario's advert produces.
 async fn walk_over_socket(
     client: &mut Client,
     steps: &[Step],
     scope: &BTreeMap<String, String>,
     encodings: &BTreeMap<String, Encoding>,
 ) {
-    for step in steps {
+    let mut stack: Vec<&Step> = steps.iter().rev().collect();
+    while let Some(step) = stack.pop() {
         match step {
             Step::BleConnect(_) => {
                 client
@@ -563,8 +564,9 @@ async fn walk_over_socket(
                     .ok("subscribe", json!({"uuid": subscribe.gatt}))
                     .await;
             }
-            Step::If(_) => {
+            Step::If(branch) => {
                 assert_eq!(scope.get("style").map(String::as_str), Some("legacy"));
+                stack.extend(branch.else_branch.iter().rev());
             }
             other => panic!("verb not used by ble-pair: {}", other.verb_name()),
         }
