@@ -1778,11 +1778,11 @@ fn property_value_codec_crosses_the_ffi_seam() {
     ));
     assert!(
         shutter.dispositions.iter().any(|d| {
-            d.disposition == PropertyDispositionKind::DescriptorUnsupported
+            d.disposition == PropertyDispositionKind::DescriptorEmptyPayload
                 && d.response_code.is_none()
                 && d.connections == ["app"]
         }),
-        "0xd240 must surface DescriptorUnsupported on app across FFI"
+        "0xd240 must surface DescriptorEmptyPayload on app across FFI"
     );
 }
 

@@ -1,5 +1,6 @@
 use camera_config::{
-    CameraManifest, OperationDisposition, PropView, PropertyDisposition, Severity,
+    CameraManifest, OperationDisposition, PropView, PropertyDisposition, PropertyDispositionKind,
+    Severity,
 };
 
 fn manifest_with_scope(scope: &str) -> CameraManifest {
@@ -215,6 +216,76 @@ properties:
 }
 
 #[test]
+fn descriptor_empty_payload_validates_roundtrips_and_queries() {
+    let manifest = CameraManifest::from_yaml(
+        r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: Dispositions, firmware: "1" }
+connections:
+  app: {}
+  legacy-app: {}
+  usb: {}
+properties:
+  "0xd240":
+    name: shutterSpeedEx
+    type: u32
+    dispositions:
+      - disposition: descriptorEmptyPayload
+        connections: [app]
+      - disposition: descriptorUnsupported
+        connections: [legacy-app]
+  "0xd241":
+    name: orderedPrecedence
+    type: u32
+    dispositions:
+      - disposition: descriptorEmptyPayload
+        connections: [app]
+      - disposition: descriptorUnsupported
+"#,
+    )
+    .expect("descriptorEmptyPayload disposition loads");
+
+    let empty = PropView::new();
+    let prop = &manifest.properties["0xd240"];
+    assert_eq!(
+        prop.descriptor_disposition("app", None, &empty),
+        Some(PropertyDispositionKind::DescriptorEmptyPayload)
+    );
+    assert!(prop.is_descriptor_unsupported("app", None, &empty));
+    assert!(prop.is_descriptor_empty_payload("app", None, &empty));
+
+    assert_eq!(
+        prop.descriptor_disposition("legacy-app", None, &empty),
+        Some(PropertyDispositionKind::DescriptorUnsupported)
+    );
+    assert!(prop.is_descriptor_unsupported("legacy-app", None, &empty));
+    assert!(!prop.is_descriptor_empty_payload("legacy-app", None, &empty));
+
+    assert_eq!(prop.descriptor_disposition("usb", None, &empty), None);
+    assert!(!prop.is_descriptor_unsupported("usb", None, &empty));
+    assert!(!prop.is_descriptor_empty_payload("usb", None, &empty));
+
+    // When multiple descriptor dispositions match, declaration order wins.
+    let ordered = &manifest.properties["0xd241"];
+    assert_eq!(
+        ordered.descriptor_disposition("app", None, &empty),
+        Some(PropertyDispositionKind::DescriptorEmptyPayload)
+    );
+    assert!(ordered.is_descriptor_empty_payload("app", None, &empty));
+    assert_eq!(
+        ordered.descriptor_disposition("usb", None, &empty),
+        Some(PropertyDispositionKind::DescriptorUnsupported)
+    );
+    assert!(!ordered.is_descriptor_empty_payload("usb", None, &empty));
+
+    let reloaded = CameraManifest::from_yaml(&manifest.to_yaml().unwrap()).unwrap();
+    assert_eq!(
+        reloaded.properties["0xd240"].dispositions,
+        prop.dispositions
+    );
+}
+
+#[test]
 fn property_disposition_response_code_contract_is_enforced_at_load() {
     let cases = [
         (
@@ -243,6 +314,10 @@ fn property_disposition_response_code_contract_is_enforced_at_load() {
         ),
         (
             "disposition: descriptorUnsupported\n        responseCode: \"0x2007\"",
+            "valid only for directReadRefused",
+        ),
+        (
+            "disposition: descriptorEmptyPayload\n        responseCode: \"0x2007\"",
             "valid only for directReadRefused",
         ),
     ];

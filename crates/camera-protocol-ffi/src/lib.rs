@@ -1902,6 +1902,7 @@ pub enum PropertyDispositionKind {
     Valueless,
     SilentRefusal,
     DescriptorUnsupported,
+    DescriptorEmptyPayload,
     DirectReadRefused,
 }
 
@@ -1911,6 +1912,7 @@ impl From<cc::PropertyDispositionKind> for PropertyDispositionKind {
             cc::PropertyDispositionKind::Valueless => Self::Valueless,
             cc::PropertyDispositionKind::SilentRefusal => Self::SilentRefusal,
             cc::PropertyDispositionKind::DescriptorUnsupported => Self::DescriptorUnsupported,
+            cc::PropertyDispositionKind::DescriptorEmptyPayload => Self::DescriptorEmptyPayload,
             cc::PropertyDispositionKind::DirectReadRefused => Self::DirectReadRefused,
         }
     }

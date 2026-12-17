@@ -2456,6 +2456,18 @@ returns `DevicePropNotSupported` (`0x200a`) in that scope. Direct
 `GetDevicePropValue`, `SetDevicePropValue`, `GetDeviceInfo`, and record-stream
 membership remain unaffected.
 
+`descriptorEmptyPayload` on a property means `GetDevicePropDesc` (`0x1014`)
+returns `OK` (`0x2001`) with a 0-byte data phase instead of a parseable
+`DevicePropDesc` dataset in that scope. Direct `GetDevicePropValue`,
+`SetDevicePropValue`, `GetDeviceInfo`, and record-stream membership remain
+unaffected. FFI consumers that inspect `PropertyInfo.dispositions` directly
+should treat both `descriptorUnsupported` and `descriptorEmptyPayload` as
+signaling no usable direct descriptor and skip direct `GetDevicePropDesc`,
+obtaining descriptors from another declared source when available (such as
+`0x902B` for `0xD240`). When multiple descriptor dispositions
+(`descriptorUnsupported` or `descriptorEmptyPayload`) match the same scope,
+the first matching entry in declaration order applies.
+
 `directReadRefused` on a property requires a `responseCode` field carrying a
 valid non-OK PTP response code (standard `0x2000..=0x2FFF` or vendor
 `0xA000..=0xAFFF`, excluding `0x2001`). In that scope, direct
@@ -2463,8 +2475,8 @@ valid non-OK PTP response code (standard `0x2000..=0x2FFF` or vendor
 `SetDevicePropValue`, `GetDeviceInfo`, and record-stream membership remain
 unaffected. `responseCode` is forbidden on all other property disposition kinds.
 Unsatisfied `requiresGate`, active queue-scoped computed values, and `valueless`
-dispositions take precedence over `directReadRefused` and
-`descriptorUnsupported`.
+dispositions take precedence over `directReadRefused`, `descriptorUnsupported`,
+and `descriptorEmptyPayload`.
 
 Property and operation dispositions are exposed through
 `PropertyInfo.dispositions` (with `response_code: Option<u16>`) and

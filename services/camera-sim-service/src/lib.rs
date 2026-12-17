@@ -5852,4 +5852,56 @@ properties: {}
             "only the declared frame header was sent"
         );
     }
+
+    #[tokio::test]
+    async fn empty_data_reply_writes_zero_byte_data_phase_and_ok_response() {
+        let req = OperationRequest {
+            data_phase_info: 1,
+            code: op::GET_DEVICE_PROP_DESC,
+            transaction_id: 11,
+            params: vec![0xd240],
+        };
+        let reply = Reply::Data {
+            data: Vec::new(),
+            response: ptp_core::OperationResponse {
+                code: resp::OK,
+                transaction_id: 11,
+                params: Vec::new(),
+            },
+        };
+        let mut delivered = Vec::new();
+        let written = write_reply(
+            &mut delivered,
+            &req,
+            reply,
+            WireFraming::Compressed,
+            &WirePlan::None,
+            &Metrics::default(),
+        )
+        .await
+        .unwrap();
+
+        let resp_record = written.response.expect("response recorded");
+        assert_eq!(resp_record.code, "0x2001");
+        assert_eq!(
+            resp_record
+                .data
+                .expect("data phase recorded")
+                .payload
+                .length,
+            0
+        );
+
+        // Compressed framing: 12-byte Data frame (0-byte payload) followed by 12-byte OK response.
+        assert_eq!(delivered.len(), 24);
+        assert!(matches!(
+            fuji_framing::decode(&delivered[..12]).unwrap(),
+            PtpIpPacket::Data(block) if block.transaction_id == 11 && block.payload.is_empty()
+        ));
+        assert!(matches!(
+            fuji_framing::decode(&delivered[12..]).unwrap(),
+            PtpIpPacket::OperationResponse(response)
+                if response.code == resp::OK && response.transaction_id == 11
+        ));
+    }
 }
