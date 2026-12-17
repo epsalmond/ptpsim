@@ -86,11 +86,11 @@ both labels.
 
 ### SDLC: worktree → branch → PR, review, merge
 
-1. **One agent session per worktree**, so sessions don't collide:
-   `git worktree add ~/git/ptpsim-<slug> -b <branch>` off `main`. It's
-   yours alone. Multiple branches/PRs in it are fine, never a shared
-   checkout. `git worktree remove` when done. Do this **before your first
-   edit**, not at commit time. Never work in `~/git/ptpsim` itself.
+1. **One agent session per worktree**, so sessions don't collide. Create a
+   git worktree on a new branch off `main` **before your first edit**, not at
+   commit time; use your environment's worktree helper if it provides one.
+   It's yours alone. Multiple branches/PRs in it are fine, never a shared
+   checkout. Remove it when done. Never work in the primary checkout.
    Enforced by `scripts/git-hooks/pre-commit` (blocks commits on `main`
    and in the primary checkout) and `scripts/git-hooks/commit-msg` (checks the
    finalized commit message). Activate both once per clone with
@@ -255,8 +255,7 @@ When sources disagree about a protocol fact:
 
 ## Bootstrap on a clean start
 
-1. **Create a worktree before touching anything:**
-   `git worktree add ~/git/ptpsim-<slug> -b <branch>` (SDLC above). The
+1. **Create a worktree before touching anything** (SDLC above). The
    primary checkout is read-only for agents; the pre-commit hook rejects
    commits made there.
 2. **Evaluate the host you're on; don't assume it from a doc.**
