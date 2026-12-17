@@ -560,7 +560,7 @@ fn still_iso_setprop_uses_scoped_value_profile_for_camera_readback() {
     let mut e = engine();
     assert_ok(&e.on_operation(&req(0x1002, 1, vec![1]), None));
     write_u16(&mut e, 2, 0xdf01, 0x16);
-    assert_ok(&e.on_operation(&req(0x101c, 3, vec![]), None));
+    assert_ok(&e.on_operation(&req(0x101c, 3, vec![0, 0]), None));
 
     for (tid, sent, expected) in [
         (10, 6400, 6400),
@@ -1370,7 +1370,7 @@ fn gate4_live_view_choreography_runs_from_the_manifest() {
     assert_ok(&e.on_operation(&req(0x1002, 1, vec![1]), None)); // OpenSession
                                                                 // Live-view entry: select function mode, then start capture.
     assert_ok(&e.on_operation(&req(0x1016, 2, vec![0xdf01]), Some(&0x16u16.to_le_bytes())));
-    assert_ok(&e.on_operation(&req(0x101c, 3, vec![]), None));
+    assert_ok(&e.on_operation(&req(0x101c, 3, vec![0, 0]), None));
 }
 
 #[test]
@@ -1804,7 +1804,7 @@ fn app_live_view() -> Engine {
     let mut e = engine();
     assert_ok(&e.on_operation(&req(0x1002, 1, vec![1]), None));
     write_u16(&mut e, 2, 0xdf01, 0x16);
-    assert_ok(&e.on_operation(&req(0x101c, 3, vec![]), None));
+    assert_ok(&e.on_operation(&req(0x101c, 3, vec![0, 0]), None));
     assert_eq!(e.state().active_mode.as_deref(), Some("shooting/stills"));
     assert!(matches!(e.phase(), Phase::Streaming));
     e

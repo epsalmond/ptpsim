@@ -1236,6 +1236,7 @@ fn establishment_returns_walkable_ble_plan() {
         vec![
             "pairingKeyBytes".to_string(),
             "style".to_string(),
+            "shortSerial".to_string(),
             "cameraSerial".to_string(),
         ],
     );
@@ -1254,61 +1255,43 @@ fn establishment_returns_walkable_ble_plan() {
         } if id == "camera.link.connect"
     ));
 
+    assert!(matches!(
+        &plan.activities[1],
+        ConnectionActivityDescriptor {
+            id,
+            version: 1,
+            display_role: ConnectionActivityDisplayRole::ConfirmingPairing,
+            binding: ConnectionActivityBinding::ExecutorSpan {
+                sequence: ConnectionActivitySequence::Steps,
+                start_step: 2,
+                end_step_exclusive: 3,
+            },
+            ..
+        } if id == "camera.pair.confirm"
+    ));
+    assert!(matches!(
+        &plan.activities[2],
+        ConnectionActivityDescriptor {
+            id,
+            version: 1,
+            display_role: ConnectionActivityDisplayRole::PreparingConnection,
+            binding: ConnectionActivityBinding::ExecutorSpan {
+                sequence: ConnectionActivitySequence::Steps,
+                start_step: 3,
+                end_step_exclusive: 18,
+            },
+            ..
+        } if id == "camera.pair.configure"
+    ));
+
     // Step 0: bleConnect with no fields.
     assert!(matches!(plan.steps[0], Step::BleConnect { .. }));
 
     // Step 1: explicit service discovery; bleConnect is connection-only.
     assert!(matches!(plan.steps[1], Step::BleDiscoverServices { .. }));
 
-    // Step 2: bleRead protectedSerialString tolerant retries=20.
+    // Step 2: if style == red (bond trigger).
     match &plan.steps[2] {
-        Step::BleRead {
-            gatt,
-            encoding,
-            capture_as,
-            transform,
-            opts,
-        } => {
-            assert_eq!(gatt, "00002A25-0000-1000-8000-00805F9B34FB");
-            assert_eq!(encoding, "bytes");
-            assert_eq!(capture_as, "cameraSerial");
-            assert!(transform.is_empty(), "raw read, no transform chain");
-            assert!(opts.tolerant);
-            assert_eq!(opts.retries, 20);
-            assert_eq!(opts.retry_delay_ms, 1000);
-        }
-        other => panic!("expected BleRead, got {other:?}"),
-    }
-
-    // Step 3: bleWrite pairingKey ← captured pairingKeyBytes.
-    match &plan.steps[3] {
-        Step::BleWrite { gatt, value, .. } => {
-            assert_eq!(gatt, "ABA356EB-9633-4E60-B73F-F52516DBD671");
-            match value {
-                StepValue::Captured { name, .. } => assert_eq!(name, "pairingKeyBytes"),
-                other => panic!("expected Captured, got {other:?}"),
-            }
-        }
-        other => panic!("expected BleWrite, got {other:?}"),
-    }
-
-    // Step 4: bleWrite deviceNameString ← runtime terminalName utf8.
-    match &plan.steps[4] {
-        Step::BleWrite { gatt, value, .. } => {
-            assert_eq!(gatt, "85B9163E-62D1-49FF-A6F5-054B4630D4A1");
-            match value {
-                StepValue::Runtime { slot, encoding, .. } => {
-                    assert_eq!(slot, "terminalName");
-                    assert_eq!(encoding.as_deref(), Some("utf8"));
-                }
-                other => panic!("expected Runtime, got {other:?}"),
-            }
-        }
-        other => panic!("expected BleWrite, got {other:?}"),
-    }
-
-    // Step 5: if style == red — RED identification number exchange.
-    match &plan.steps[5] {
         Step::If {
             condition,
             then_branch,
@@ -1319,10 +1302,29 @@ fn establishment_returns_walkable_ble_plan() {
             assert!(matches!(condition.op, PredicateOp::Eq));
             assert_eq!(condition.value, "red");
             assert!(*tolerant);
-            assert_eq!(then_branch.len(), 2, "read + echo write");
-            assert!(else_branch.is_empty());
-            // then[0] = bleRead deviceIdentificationNumber u32 retries 20.
+            assert_eq!(then_branch.len(), 2, "deviceNameString + idNumber read");
             match &then_branch[0] {
+                Step::BleWrite {
+                    gatt, value, opts, ..
+                } => {
+                    assert_eq!(gatt, "85B9163E-62D1-49FF-A6F5-054B4630D4A1");
+                    assert!(opts.tolerant);
+                    match value {
+                        StepValue::Runtime {
+                            slot,
+                            encoding,
+                            transform,
+                        } => {
+                            assert_eq!(slot, "terminalName");
+                            assert_eq!(encoding.as_deref(), Some("utf8"));
+                            assert!(matches!(transform.as_slice(), [Transform::AppendNul]));
+                        }
+                        other => panic!("expected Runtime, got {other:?}"),
+                    }
+                }
+                other => panic!("expected BleWrite inside confirm.then[0], got {other:?}"),
+            }
+            match &then_branch[1] {
                 Step::BleRead {
                     gatt,
                     encoding,
@@ -1334,13 +1336,141 @@ fn establishment_returns_walkable_ble_plan() {
                     assert_eq!(encoding, "u32");
                     assert_eq!(capture_as, "idNumber");
                     assert!(transform.is_empty(), "raw read, no transform chain");
+                    assert!(!opts.tolerant);
+                    assert_eq!(opts.retries, 20);
+                    assert_eq!(opts.retry_delay_ms, 1000);
+                }
+                other => panic!("expected BleRead inside confirm.then[1], got {other:?}"),
+            }
+            assert_eq!(else_branch.len(), 1, "legacy protectedSerialString read");
+            match &else_branch[0] {
+                Step::BleRead {
+                    gatt,
+                    encoding,
+                    capture_as,
+                    transform,
+                    opts,
+                } => {
+                    assert_eq!(gatt, "00002A25-0000-1000-8000-00805F9B34FB");
+                    assert_eq!(encoding, "bytes");
+                    assert_eq!(capture_as, "cameraSerial");
+                    assert!(transform.is_empty(), "raw read, no transform chain");
                     assert!(opts.tolerant);
                     assert_eq!(opts.retries, 20);
+                    assert_eq!(opts.retry_delay_ms, 1000);
                 }
-                other => panic!("expected BleRead inside then, got {other:?}"),
+                other => panic!("expected BleRead inside confirm.else[0], got {other:?}"),
             }
         }
-        other => panic!("expected If, got {other:?}"),
+        other => panic!("expected If at step 2, got {other:?}"),
+    }
+
+    // Step 3: if style == red (post-bond registration).
+    match &plan.steps[3] {
+        Step::If {
+            condition,
+            then_branch,
+            else_branch,
+            tolerant,
+        } => {
+            assert_eq!(condition.field, "style");
+            assert!(matches!(condition.op, PredicateOp::Eq));
+            assert_eq!(condition.value, "red");
+            assert!(*tolerant);
+            assert_eq!(
+                then_branch.len(),
+                3,
+                "idNumber echo + protectedSerialString + NUL-terminated name"
+            );
+            match &then_branch[0] {
+                Step::BleWrite {
+                    gatt, value, opts, ..
+                } => {
+                    assert_eq!(gatt, "F557D96B-8284-4667-8793-B971C1DECA2A");
+                    assert!(!opts.tolerant);
+                    match value {
+                        StepValue::Captured { name, transform } => {
+                            assert_eq!(name, "idNumber");
+                            assert!(matches!(
+                                transform.as_slice(),
+                                [Transform::BitOr {
+                                    operand: 0x20000000
+                                }]
+                            ));
+                        }
+                        other => panic!("expected Captured, got {other:?}"),
+                    }
+                }
+                other => panic!("expected BleWrite inside configure.then[0], got {other:?}"),
+            }
+            match &then_branch[1] {
+                Step::BleRead {
+                    gatt,
+                    encoding,
+                    capture_as,
+                    opts,
+                    ..
+                } => {
+                    assert_eq!(gatt, "00002A25-0000-1000-8000-00805F9B34FB");
+                    assert_eq!(encoding, "bytes");
+                    assert_eq!(capture_as, "cameraSerial");
+                    assert!(opts.tolerant);
+                }
+                other => panic!("expected BleRead inside configure.then[1], got {other:?}"),
+            }
+            match &then_branch[2] {
+                Step::BleWrite {
+                    gatt, value, opts, ..
+                } => {
+                    assert_eq!(gatt, "85B9163E-62D1-49FF-A6F5-054B4630D4A1");
+                    assert!(!opts.tolerant);
+                    match value {
+                        StepValue::Runtime {
+                            slot,
+                            encoding,
+                            transform,
+                        } => {
+                            assert_eq!(slot, "terminalName");
+                            assert_eq!(encoding.as_deref(), Some("utf8"));
+                            assert!(matches!(transform.as_slice(), [Transform::AppendNul]));
+                        }
+                        other => panic!("expected Runtime, got {other:?}"),
+                    }
+                }
+                other => panic!("expected BleWrite inside configure.then[2], got {other:?}"),
+            }
+
+            assert_eq!(else_branch.len(), 2, "legacy pairingKey + deviceNameString");
+            match &else_branch[0] {
+                Step::BleWrite { gatt, value, .. } => {
+                    assert_eq!(gatt, "ABA356EB-9633-4E60-B73F-F52516DBD671");
+                    match value {
+                        StepValue::Captured { name, .. } => assert_eq!(name, "pairingKeyBytes"),
+                        other => panic!("expected Captured, got {other:?}"),
+                    }
+                }
+                other => panic!("expected BleWrite inside configure.else[0], got {other:?}"),
+            }
+            match &else_branch[1] {
+                Step::BleWrite { gatt, value, .. } => {
+                    assert_eq!(gatt, "85B9163E-62D1-49FF-A6F5-054B4630D4A1");
+                    match value {
+                        StepValue::Runtime {
+                            slot,
+                            encoding,
+                            transform,
+                        } => {
+                            assert_eq!(slot, "terminalName");
+                            assert_eq!(encoding.as_deref(), Some("utf8"));
+                            assert!(transform.is_empty());
+                        }
+                        other => panic!("expected Runtime, got {other:?}"),
+                    }
+                }
+                other => panic!("expected BleWrite inside configure.else[1], got {other:?}"),
+            }
+        }
+        other => panic!("expected If at step 3, got {other:?}"),
     }
 
     let confirmation = plan.steps.iter().find_map(|step| match step {
@@ -1754,10 +1884,10 @@ fn red_echo_write_value_carries_bit_or_transform_through_ffi() {
     let plan = s
         .establishment("gfx100ii".into(), "ble".into(), vec![])
         .expect("plan present");
-    let red_if = plan
+    let echo_write = plan
         .steps
         .iter()
-        .find_map(|s| match s {
+        .filter_map(|s| match s {
             Step::If {
                 condition,
                 then_branch,
@@ -1765,14 +1895,15 @@ fn red_echo_write_value_carries_bit_or_transform_through_ffi() {
             } if condition.value == "red" => Some(then_branch),
             _ => None,
         })
-        .expect("red if-block in FFI plan");
-    let echo_write = red_if
-        .iter()
+        .flat_map(|branch| branch.iter())
         .find_map(|s| match s {
-            Step::BleWrite { value, .. } => Some(value),
+            Step::BleWrite {
+                value: value @ StepValue::Captured { name, .. },
+                ..
+            } if name == "idNumber" => Some(value),
             _ => None,
         })
-        .expect("echo bleWrite");
+        .expect("echo bleWrite in red if-block");
     match echo_write {
         StepValue::Captured { name, transform } => {
             assert_eq!(name, "idNumber");
