@@ -1548,7 +1548,11 @@ connection declares polled delivery and `startLiveView` ends with a literal
 arming write followed by a literal `0x101c` request. Any preceding steps in that
 recipe must be tolerant. The arming write must succeed in the current session.
 At capture time the stored property must match the arming literal, and the
-request must match the declared parameters. The queue and stale stream checks
+request must match the declared parameters. Across all connections, the
+simulator engine enforces the two required ISO 15740 parameters (`StorageID`,
+`ObjectFormatCode`) on `InitiateOpenCapture` (`0x101c`) and returns `0x2006`
+(`ParameterNotSupported`) when fewer than two parameters are provided. The
+queue and stale stream checks
 apply to both requests. Ending the session or accepting a terminate request
 clears the pending arm. A `SetDevicePropValue` that replaces the arming value
 also clears the pending arm.

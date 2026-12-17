@@ -1488,6 +1488,7 @@ media:
             },
             Step {
                 send_op: Some("0x101c".into()),
+                params: vec![StepParam::Literal(0), StepParam::Literal(0)],
                 tolerant: true, // 0x101c needs a live-view phase; tolerate the reject here
                 ..Default::default()
             },
