@@ -1056,7 +1056,20 @@ fn mode_entry_returns_the_ground_truth_wire_steps() {
             ..
         }
     ));
-    assert!(matches!(&steps[4], EntryStep::SendOp { op: 0x101c, .. }));
+    assert!(matches!(
+        &steps[4],
+        EntryStep::SendOp {
+            op: 0x101c,
+            params,
+            ..
+        } if matches!(
+            params.as_slice(),
+            [
+                EntryParam::Literal { value: 0 },
+                EntryParam::Literal { value: 0 }
+            ]
+        )
+    ));
     assert!(matches!(
         &steps[5..],
         [
@@ -1963,7 +1976,11 @@ fn get_to_take_entry_switches_in_session_then_starts_live_view() {
     assert!(matches!(
         &steps[steps.len() - 3..],
         [
-            EntryStep::SendOp { op: 0x101c, .. },
+            EntryStep::SendOp {
+                op: 0x101c,
+                params,
+                ..
+            },
             EntryStep::OpenChannel {
                 role: SocketRole::Event,
                 ..
@@ -1972,7 +1989,13 @@ fn get_to_take_entry_switches_in_session_then_starts_live_view() {
                 role: SocketRole::LiveView,
                 ..
             }
-        ]
+        ] if matches!(
+            params.as_slice(),
+            [
+                EntryParam::Literal { value: 0 },
+                EntryParam::Literal { value: 0 }
+            ]
+        )
     ));
     assert!(
         !steps
