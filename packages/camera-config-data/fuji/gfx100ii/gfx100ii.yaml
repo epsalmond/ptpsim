@@ -41,6 +41,7 @@ evidence:
   sdkPcssAutofocus20260718: { kind: vendor-sdk, path: "evidence/PCSS_PARITY_20260714.md", date: "2026-07-18" }
   wireD212Heterogeneous20260719: { kind: wire-capture, path: "evidence/D212_HETEROGENEOUS_RECORDS_20260719.md", date: "2026-07-19" }
   fieldImageImportSlot1Empty20260718: { kind: doc, path: "evidence/IMAGE_IMPORT_EMPTY_SLOT_20260718.md" }
+  fieldAppShutterDescriptorEmpty20261216: { kind: doc, path: "evidence/APP_SHUTTER_DESCRIPTOR_EMPTY_20261216.md", date: "2026-12-16" }
   docXlv: { kind: doc, path: "docs/TRANSPORTS.md#xlv" }
   captureXlv: { kind: wire-capture, path: "docs/TRANSPORTS.md#xlv" }
 
@@ -1265,12 +1266,16 @@ properties:
     # specific and must not choose the review camera's initial live value.
     initialValue: 400
     controls: { app: { setMethod: vendorStep, operation: "0x902d", readback: "0xd212" }, wireless-tether: { setMethod: absolute, operation: "0x1016" } }
+    valueEncoding: { decoder: { kind: fNumber, scale: 100 } }
     evidence: [docLiveControls, wireTether]
   "0x500a": { name: focusMode, ptpName: FocusMode, type: u16, access: readWrite, evidence: [docLiveControls] }
   "0x500c": { name: flashMode, ptpName: FlashMode, type: u16, access: readWrite,
               controls: { app: { setMethod: absolute, operation: "0x1016" } }, evidence: [docLiveControls] }
   # Exposure bias is SIGNED: probe GetDevicePropDesc declares i16, descriptor enum
-  # runs -5000..5000 milliEV (negative EV writes two's-complement, e.g. -0.3 → 0xFEB3) (#88).
+  # runs -5000..5000 milliEV (negative EV writes two's-complement, e.g. -0.3 -> 0xFEB3) (#88).
+  # On `app`, firmware 2.30 was observed emitting a 4-byte `0x5010` member with
+  # value 0 in `0xd212` (wireD212Heterogeneous20260719); a negative value in
+  # `0xd212` has not been observed.
   "0x5010":
     name: exposureBias
     ptpName: ExposureBiasCompensation
@@ -1278,7 +1283,7 @@ properties:
     access: readWrite
     initialValue: 0
     controls: { app: { setMethod: vendorStep, operation: "0x902e", readback: "0xd212" }, wireless-tether: { setMethod: absolute, operation: "0x1016" } }
-    evidence: [docLiveControls, wireTether]
+    evidence: [docLiveControls, wireTether, wireD212Heterogeneous20260719]
   "0x5012": { name: selfTimer, ptpName: SelfTimer, type: u16, access: readWrite,
               controls: { app: { setMethod: absolute, operation: "0x1016" } }, evidence: [docLiveControls] }
   "0xd001": { name: filmSimulation, type: u16, access: readWrite,
@@ -1304,13 +1309,28 @@ properties:
               evidence: [docLiveControls, docIsoModel20260707] }
   # Shutter readback is u32, NOT the u16 stub the degenerate descriptor reports.
   # Encoding: 0x80000000|(denom*1000) for fractions (1/60 = 0x8000EA60), or
-  # seconds*1000 for slow speeds — confirmed by client application's UINT32 DevicePropDesc
-  # parser + the [live] 0xD212 readback. Set via the 0x902c step (not a value
-  # write). Width override documented in the #53 property-width-audit OVERRIDES.
-  "0xd240": { name: shutterSpeedEx, ptpName: ShutterSpeedEx, type: u32, access: readWrite, initialValue: 0x8001e848,
-              controls: { app: { setMethod: vendorStep, operation: "0x902c", readback: "0xd212" } },
-              valueEncoding: { decoder: { kind: shutterSpeed, fractionMask: 2147483648, scale: 1000 } },
-              evidence: [docLiveControls] }
+  # seconds*1000 for slow speeds: confirmed by client application's UINT32
+  # DevicePropDesc parser plus the [live] 0xD212 readback. Set via the 0x902c
+  # step (not a value write). Width override documented in the #53
+  # property-width-audit OVERRIDES. On `app`, real hardware returns 0x2001 with
+  # a 0-byte payload to direct GetDevicePropDesc(0xd240) (#654); descriptors
+  # arrive via 0x902B and live readback arrives via 0xd212. Using
+  # `descriptorUnsupported` (`0x200a` in camera-sim) is a deliberate simulator
+  # approximation so FFI consumers skip the request until #656 models 0x2001
+  # empty-payload descriptor responses.
+  "0xd240":
+    name: shutterSpeedEx
+    ptpName: ShutterSpeedEx
+    type: u32
+    access: readWrite
+    initialValue: 0x8001e848
+    controls: { app: { setMethod: vendorStep, operation: "0x902c", readback: "0xd212" } }
+    valueEncoding: { decoder: { kind: shutterSpeed, fractionMask: 2147483648, scale: 1000 } }
+    dispositions:
+      - disposition: descriptorUnsupported
+        connections: [app]
+        evidence: [fieldAppShutterDescriptorEmpty20261216]
+    evidence: [docLiveControls]
   # PCSS ISO is the standard PTP ExposureIndex, NOT the reference-app 0xD02A path. Encoding is
   # SIGNED: positive = literal ISO; `-1`/`-2`/`-3` map to the camera AUTO1/AUTO2/AUTO3 slots and
   # `-10` is generic AUTO (SDK header definitions; the Hyper-Utility wire trace shows -1/-2 live).

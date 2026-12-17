@@ -336,6 +336,12 @@ impl Property {
                     None
                 }
             }
+            PropertyValueDecoder::FNumber { scale } => {
+                if *scale <= 0 || raw <= 0 {
+                    return None;
+                }
+                format_fnumber(raw, *scale)
+            }
         }
     }
 
@@ -368,6 +374,27 @@ fn format_scaled_decimal(raw: i64, scale: i64) -> Option<String> {
         fraction.pop();
     }
     Some(format!("{whole}.{fraction}"))
+}
+
+fn format_fnumber(raw: i64, scale: i64) -> Option<String> {
+    let decimal_places = scale.checked_ilog10()? as usize;
+    if 10_i64.checked_pow(decimal_places as u32)? != scale {
+        return None;
+    }
+    let whole = raw / scale;
+    let remainder = raw % scale;
+    if remainder == 0 {
+        return if whole < 10 {
+            Some(format!("F{whole}.0"))
+        } else {
+            Some(format!("F{whole}"))
+        };
+    }
+    let mut fraction = format!("{remainder:0decimal_places$}");
+    while fraction.ends_with('0') {
+        fraction.pop();
+    }
+    Some(format!("F{whole}.{fraction}"))
 }
 
 /// Does a disposition's scope cover the current connection, mode, and observed
