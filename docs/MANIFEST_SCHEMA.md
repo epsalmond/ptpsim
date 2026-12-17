@@ -804,8 +804,9 @@ reference executor's `await_iterations` records the observation count on
 satisfaction (`1` = settled on the first read, `≥2` = re-polls absorbed settle
 latency) and `0` when a *tolerant* step bails on a missing event. A platform
 dispatcher must match this: await `code` on the connection's event socket
-(55740+1), then pace `thenPoll` reads by `intervalMs` (0 = dispatcher default)
-within `timeoutMs`.
+(55740+1) within `timeoutMs`, then pace `thenPoll` reads by `intervalMs`
+(0 = dispatcher default), letting any already in-flight poll finish under its
+per-op deadline before failing on outer expiry (§11.24).
 
 **Event delivery fallback (§11.29).** The single-shot event wait above
 assumes a `reliable` event channel: the push either arrives within the
@@ -1548,7 +1549,11 @@ connection declares polled delivery and `startLiveView` ends with a literal
 arming write followed by a literal `0x101c` request. Any preceding steps in that
 recipe must be tolerant. The arming write must succeed in the current session.
 At capture time the stored property must match the arming literal, and the
-request must match the declared parameters. The queue and stale stream checks
+request must match the declared parameters. Across all connections, the
+simulator engine enforces the two required ISO 15740 parameters (`StorageID`,
+`ObjectFormatCode`) on `InitiateOpenCapture` (`0x101c`) and returns `0x2006`
+(`ParameterNotSupported`) when fewer than two parameters are provided. The
+queue and stale stream checks
 apply to both requests. Ending the session or accepting a terminate request
 clears the pending arm. A `SetDevicePropValue` that replaces the arming value
 also clears the pending arm.
@@ -1818,12 +1823,19 @@ multiplies its attempt body budget by `maxAttempts` and adds
 scales its body budget by the runtime iteration count, each with 60,000 ms as
 a floor; an outer composite wrapping a budgeted `loop` defers to the loop and
 inner step deadlines. Connection setup (`connect_timeout`),
-`awaitUntil.timeoutMs`, and `retry` delay budgets remain separate:
-`awaitUntil.timeoutMs` is its own aggregate budget and covers event receipt,
-post-event polling, `onEach`, and interval sleeps. The default 10-second
-per-call backstop applies where the manifest has no explicit budget. Losing or
-cancelling the race drops the foreign future, and an active semantic activity
-terminates exactly once as failed or cancelled.
+`awaitUntil.timeoutMs`, and `retry` delay budgets remain separate.
+`awaitUntil.timeoutMs` gates starting new poll iterations and `onEach` steps,
+and bounds event waits and inter-poll sleeps; an already in-flight
+command-channel poll or `onEach` step finishes under its own per-op or step
+deadline so no command reply is orphaned. If that final in-flight reply
+satisfies `until`, the step succeeds and runs captures; otherwise it fails with
+a deadline error before further work. Enclosing composite budgets add headroom
+for one in-flight poll or `onEach` step (`max(10_000 ms, max onEach step
+budget)`) on poll-capable `awaitUntil` steps. The default 10-second per-call
+backstop applies where the manifest has no explicit budget. When a deadline wins
+a race or the caller cancels the exported future, the losing foreign future is
+dropped, and an active semantic activity terminates exactly once as failed or
+cancelled.
 
 Standard PTP/IP data-out uses `StartData` followed by `EndData`; data-in must
 finish with `EndData` and match the declared total length. Scalar property
