@@ -1023,14 +1023,12 @@ impl NativePtpTransport {
                 identity.friendly_name.clone(),
             )
             .map_err(|error| failed(error.to_string()))?;
-        let recovery = (mode == PcssDiscoveryTarget::SubnetBroadcast
-            && rendezvous.retry_discovered_unicast)
-            .then(|| PcssRecovery {
-                callback,
-                camera_ip: first.camera_ip,
-                identity_guid: identity.guid,
-                friendly_name: identity.friendly_name,
-            });
+        let recovery = rendezvous.retry_discovered_unicast.then(|| PcssRecovery {
+            callback,
+            camera_ip: first.camera_ip,
+            identity_guid: identity.guid,
+            friendly_name: identity.friendly_name,
+        });
         match self
             .connect_pcss_endpoint(
                 first_endpoint,
@@ -1435,7 +1433,7 @@ impl NativePtpTransport {
 
     /// Establishment I/O keeps local trace failures terminal while allowing
     /// exactly the first init's socket timeout/EOF/write failure to select the
-    /// manifest's learned-unicast recovery path.
+    /// manifest's unicast recovery path.
     async fn establishment_write(
         &self,
         channel: &CommandChannel,
