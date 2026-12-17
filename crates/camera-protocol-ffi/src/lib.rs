@@ -4034,11 +4034,31 @@ impl ConfigStore {
             .map(PayloadInfo::from)
     }
 
+    /// Whether `GetDevicePropDesc` is unsupported for `prop` in the given
+    /// `(connection, mode, observed)` scope, matching `camera-config`
+    /// disposition semantics: empty `connections` or `modes` act as wildcards,
+    /// declared `modes` match by path prefix (for example `shooting` covers
+    /// `shooting/stills`), `mode: None` matches only dispositions with no
+    /// declared modes, and any `when` predicate is evaluated against `observed`
+    /// (unobserved properties evaluate leaf predicates to `false`). Returns
+    /// `false` for unknown properties.
+    pub fn descriptor_unsupported(
+        &self,
+        prop: u16,
+        connection: String,
+        mode: Option<String>,
+        observed: Vec<PropObservation>,
+    ) -> bool {
+        self.inner.manifest.property(prop).is_some_and(|property| {
+            property.is_descriptor_unsupported(&connection, mode.as_deref(), &prop_view(&observed))
+        })
+    }
+
     /// Enumerate the full property catalog (#50) — every declared property's
     /// code, name, type, access, allowed value set, and value labels — so the
     /// app presents settings without hardcoding a per-vendor catalog. The point
-    /// lookups (property_value_width, value_label, control_for, property_payload)
-    /// remain for targeted queries.
+    /// lookups (property_value_width, value_label, control_for, property_payload,
+    /// descriptor_unsupported) remain for targeted queries.
     pub fn properties(&self) -> Vec<PropertyInfo> {
         self.inner
             .manifest

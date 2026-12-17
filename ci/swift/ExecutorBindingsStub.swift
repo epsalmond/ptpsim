@@ -140,3 +140,12 @@ func observeAutoPcssBindingShape(
         progressObserver: PcssAutoEstablishmentObserverStub()
     )
 }
+
+func descriptorUnsupportedBindingShape(_ store: ConfigStore) -> Bool {
+    store.descriptorUnsupported(
+        prop: 0xdf00,
+        connection: "legacy-app",
+        mode: "shooting/stills",
+        observed: [PropObservation(code: 0x500e, value: 1)]
+    )
+}
