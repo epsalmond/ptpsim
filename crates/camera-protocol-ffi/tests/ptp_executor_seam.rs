@@ -5075,3 +5075,561 @@ modes:
         vec![(0x1016, vec![0xdf01], 5_000)]
     );
 }
+
+struct PendingReadGuard<'a> {
+    counter: &'a AtomicUsize,
+    completed: bool,
+}
+
+impl<'a> PendingReadGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        Self {
+            counter,
+            completed: false,
+        }
+    }
+
+    fn complete(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for PendingReadGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.counter.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+struct ReplyTrackingClockTransport {
+    clock: Arc<Mutex<VirtualClockState>>,
+    replies: Mutex<VecDeque<ScriptedFrameReply>>,
+    pending_frames: Mutex<VecDeque<Vec<u8>>>,
+    event_delay_ms: Option<u64>,
+    next_txn: AtomicUsize,
+    last_txn: AtomicUsize,
+    last_op: AtomicUsize,
+    commands_sent: AtomicUsize,
+    responses_completed: AtomicUsize,
+    dropped_command_reads: AtomicUsize,
+    dropped_event_reads: AtomicUsize,
+}
+
+impl ReplyTrackingClockTransport {
+    fn new(
+        clock: Arc<Mutex<VirtualClockState>>,
+        replies: Vec<ScriptedFrameReply>,
+        event_delay_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            clock,
+            replies: Mutex::new(replies.into()),
+            pending_frames: Mutex::new(VecDeque::new()),
+            event_delay_ms,
+            next_txn: AtomicUsize::new(1),
+            last_txn: AtomicUsize::new(0),
+            last_op: AtomicUsize::new(0),
+            commands_sent: AtomicUsize::new(0),
+            responses_completed: AtomicUsize::new(0),
+            dropped_command_reads: AtomicUsize::new(0),
+            dropped_event_reads: AtomicUsize::new(0),
+        }
+    }
+
+    fn commands_sent(&self) -> usize {
+        self.commands_sent.load(Ordering::SeqCst)
+    }
+
+    fn responses_completed(&self) -> usize {
+        self.responses_completed.load(Ordering::SeqCst)
+    }
+
+    fn dropped_command_reads(&self) -> usize {
+        self.dropped_command_reads.load(Ordering::SeqCst)
+    }
+
+    fn dropped_event_reads(&self) -> usize {
+        self.dropped_event_reads.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl PtpExecutorTransport for ReplyTrackingClockTransport {
+    async fn open_channel(&self, _role: SocketRole) -> Result<(), PtpTransportError> {
+        Ok(())
+    }
+
+    async fn reserve_transaction_id(&self) -> Result<u32, PtpTransportError> {
+        let txn = self.next_txn.fetch_add(1, Ordering::SeqCst);
+        self.last_txn.store(txn, Ordering::SeqCst);
+        Ok(txn as u32)
+    }
+
+    async fn send_command_frame(&self, frame: Vec<u8>) -> Result<(), PtpTransportError> {
+        if let Ok(PtpIpPacket::OperationRequest(req)) = protocol_primitives::usb_ptp::decode(&frame)
+        {
+            self.last_op.store(req.code as usize, Ordering::SeqCst);
+            self.commands_sent.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    async fn next_command_frame(&self) -> Result<Vec<u8>, PtpTransportError> {
+        let guard = PendingReadGuard::new(&self.dropped_command_reads);
+        if let Some(frame) = self.pending_frames.lock().unwrap().pop_front() {
+            if matches!(
+                protocol_primitives::usb_ptp::decode(&frame),
+                Ok(PtpIpPacket::OperationResponse(_))
+            ) {
+                self.responses_completed.fetch_add(1, Ordering::SeqCst);
+            }
+            guard.complete();
+            return Ok(frame);
+        }
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(ScriptedFrameReply::Hang);
+        let txn = self.last_txn.load(Ordering::SeqCst) as u32;
+        let op = self.last_op.load(Ordering::SeqCst) as u16;
+        let frame = match reply {
+            ScriptedFrameReply::Ok { delay_ms, payload } => {
+                if delay_ms > 0 {
+                    VirtualClockTimer::schedule(Arc::clone(&self.clock), delay_ms, false).await;
+                }
+                let ok_frame = protocol_primitives::usb_ptp::encode(
+                    &PtpIpPacket::OperationResponse(ptp_core::OperationResponse {
+                        code: ptp_core::codes::resp::OK,
+                        transaction_id: txn,
+                        params: Vec::new(),
+                    }),
+                )
+                .expect("encode OK");
+                if let Some(bytes) = payload {
+                    let data_frame = protocol_primitives::usb_ptp::encode_data(op, txn, &bytes);
+                    self.pending_frames.lock().unwrap().push_back(ok_frame);
+                    data_frame
+                } else {
+                    self.responses_completed.fetch_add(1, Ordering::SeqCst);
+                    ok_frame
+                }
+            }
+            ScriptedFrameReply::Response { delay_ms, code } => {
+                if delay_ms > 0 {
+                    VirtualClockTimer::schedule(Arc::clone(&self.clock), delay_ms, false).await;
+                }
+                self.responses_completed.fetch_add(1, Ordering::SeqCst);
+                protocol_primitives::usb_ptp::encode(&PtpIpPacket::OperationResponse(
+                    ptp_core::OperationResponse {
+                        code,
+                        transaction_id: txn,
+                        params: Vec::new(),
+                    },
+                ))
+                .expect("encode response")
+            }
+            ScriptedFrameReply::Hang => futures::future::pending().await,
+        };
+        guard.complete();
+        Ok(frame)
+    }
+
+    async fn next_event_frame(&self, event_code: u16) -> Result<Vec<u8>, PtpTransportError> {
+        let guard = PendingReadGuard::new(&self.dropped_event_reads);
+        let delay_ms = match self.event_delay_ms {
+            Some(ms) => ms,
+            None => futures::future::pending().await,
+        };
+        if delay_ms > 0 {
+            VirtualClockTimer::schedule(Arc::clone(&self.clock), delay_ms, false).await;
+        }
+        let frame =
+            protocol_primitives::usb_ptp::encode(&PtpIpPacket::Event(ptp_core::EventPacket {
+                code: event_code,
+                transaction_id: 0,
+                params: Vec::new(),
+            }))
+            .expect("encode event");
+        guard.complete();
+        Ok(frame)
+    }
+
+    async fn close_command_channel(
+        &self,
+        _transport_close_frame: Option<Vec<u8>>,
+    ) -> Result<(), PtpTransportError> {
+        unreachable!()
+    }
+
+    async fn reopen_command_session(&self) -> Result<PtpSessionOpenResult, PtpTransportError> {
+        unreachable!()
+    }
+
+    async fn sleep(&self, ms: u32) -> Result<(), PtpTransportError> {
+        VirtualClockTimer::schedule(Arc::clone(&self.clock), u64::from(ms), true).await;
+        Ok(())
+    }
+}
+
+fn await_poll_timing_store() -> Arc<ConfigStore> {
+    let yaml = r#"schema: camera-config/v1
+camera: { manufacturer: Test, model: AwaitPollTiming }
+properties:
+  "0xd209": { name: autofocusResult, type: u16, access: readOnly, initialValue: 0 }
+operations:
+  "0x1015": { name: GetDevicePropValue, connections: [legacy-app, best-effort-app] }
+connections:
+  legacy-app:
+    commandFraming: usb
+    eventFraming: usb
+    modes: [poll-mode, event-mode]
+    entries:
+      - to: poll-mode
+        steps:
+          - awaitUntil:
+              source: { poll: "0xd209" }
+              until: { prop: "0xd209", eq: 1 }
+              timeoutMs: 250
+              intervalMs: 100
+            captures: [{ bind: autofocusResult, as: propValue }]
+      - to: event-mode
+        steps:
+          - awaitUntil:
+              source: { event: { code: "0xc005", thenPoll: "0xd209" } }
+              until: { prop: "0xd209", eq: 1 }
+              timeoutMs: 250
+              intervalMs: 100
+  best-effort-app:
+    commandFraming: usb
+    eventFraming: usb
+    eventDelivery: bestEffort
+    modes: [event-mode]
+    entries:
+      - to: event-mode
+        steps:
+          - awaitUntil:
+              source: { event: { code: "0xc005", thenPoll: "0xd209" } }
+              until: { prop: "0xd209", eq: 1 }
+              timeoutMs: 250
+              intervalMs: 100
+modes:
+  poll-mode: {}
+  event-mode: {}
+"#;
+    ConfigStore::from_bundle(yaml.into(), None).expect("manifest loads")
+}
+
+#[test]
+fn await_until_poll_drains_in_flight_reply_before_returning_deadline() {
+    let store = await_poll_timing_store();
+
+    // Poll 1: t=0..80 (non-matching), sleep: t=80..180, Poll 2: t=180..300 (non-matching).
+    // Outer timeoutMs=250 expires mid-reply on Poll 2; executor must finish draining Poll 2
+    // before returning Deadline, leaving zero orphaned replies on the command stream.
+    let clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let transport = Arc::new(ReplyTrackingClockTransport::new(
+        Arc::clone(&clock),
+        vec![
+            ScriptedFrameReply::Ok {
+                delay_ms: 80,
+                payload: Some(0u16.to_le_bytes().to_vec()),
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 120,
+                payload: Some(0u16.to_le_bytes().to_vec()),
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 10,
+                payload: Some(1u16.to_le_bytes().to_vec()),
+            },
+        ],
+        None,
+    ));
+    let error = drive_virtual_clock(
+        &clock,
+        run_mode_entry(
+            Arc::clone(&store),
+            "legacy-app".into(),
+            None,
+            "poll-mode".into(),
+            transport.clone(),
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect_err("non-matching reply past outer budget must return Deadline");
+    assert!(
+        matches!(
+            error,
+            PtpExecutorError::StepFailed {
+                kind: ExecutorStepFailureKind::DeadlineExceeded,
+                ref detail,
+                ..
+            } if detail.contains("await deadline exceeded after 250ms")
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(clock.lock().unwrap().now_ms, 300);
+    assert_eq!(transport.commands_sent(), 2);
+    assert_eq!(transport.responses_completed(), 2);
+    assert_eq!(transport.dropped_command_reads(), 0);
+
+    // If the final in-flight reply satisfies the predicate, succeed cleanly instead of
+    // discarding a valid matching reply.
+    let match_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let match_transport = Arc::new(ReplyTrackingClockTransport::new(
+        Arc::clone(&match_clock),
+        vec![
+            ScriptedFrameReply::Ok {
+                delay_ms: 80,
+                payload: Some(0u16.to_le_bytes().to_vec()),
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 120,
+                payload: Some(1u16.to_le_bytes().to_vec()),
+            },
+        ],
+        None,
+    ));
+    let outcome = drive_virtual_clock(
+        &match_clock,
+        run_mode_entry(
+            store,
+            "legacy-app".into(),
+            None,
+            "poll-mode".into(),
+            match_transport.clone(),
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect("matching in-flight reply must succeed");
+    assert_eq!(match_clock.lock().unwrap().now_ms, 300);
+    assert_eq!(match_transport.commands_sent(), 2);
+    assert_eq!(match_transport.responses_completed(), 2);
+    assert_eq!(match_transport.dropped_command_reads(), 0);
+    assert!(outcome.scope.iter().any(|value| {
+        value.key == "autofocusResult" && matches!(value.value, ActionValue::U64 { value: 1 })
+    }));
+}
+
+#[test]
+fn await_until_hung_leaf_poll_fails_at_per_op_deadline() {
+    let store = await_poll_timing_store();
+    let clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let transport = Arc::new(ReplyTrackingClockTransport::new(
+        Arc::clone(&clock),
+        vec![ScriptedFrameReply::Hang],
+        None,
+    ));
+    let error = drive_virtual_clock(
+        &clock,
+        run_mode_entry(
+            store,
+            "legacy-app".into(),
+            None,
+            "poll-mode".into(),
+            transport.clone(),
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect_err("hung leaf poll must fail at its per-op deadline");
+    assert!(
+        matches!(
+            error,
+            PtpExecutorError::StepFailed {
+                kind: ExecutorStepFailureKind::DeadlineExceeded,
+                ref detail,
+                ..
+            } if detail.contains("10000ms")
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(clock.lock().unwrap().now_ms, 10_000);
+    assert_eq!(transport.commands_sent(), 1);
+    assert_eq!(transport.responses_completed(), 0);
+    assert_eq!(transport.dropped_command_reads(), 1);
+}
+
+#[test]
+fn await_until_inter_poll_sleep_and_event_wait_stop_promptly_at_outer_budget() {
+    let store = await_poll_timing_store();
+
+    // 1. Inter-poll sleep bounded by outer timeoutMs=250:
+    // Poll 1: 0..80, sleep: 80..180, Poll 2: 180..220, next 100ms sleep stops at t=250.
+    let sleep_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let sleep_transport = Arc::new(ReplyTrackingClockTransport::new(
+        Arc::clone(&sleep_clock),
+        vec![
+            ScriptedFrameReply::Ok {
+                delay_ms: 80,
+                payload: Some(0u16.to_le_bytes().to_vec()),
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 40,
+                payload: Some(0u16.to_le_bytes().to_vec()),
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 10,
+                payload: Some(1u16.to_le_bytes().to_vec()),
+            },
+        ],
+        None,
+    ));
+    let sleep_err = drive_virtual_clock(
+        &sleep_clock,
+        run_mode_entry(
+            Arc::clone(&store),
+            "legacy-app".into(),
+            None,
+            "poll-mode".into(),
+            sleep_transport.clone(),
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect_err("inter-poll sleep must stop at outer budget");
+    assert!(
+        matches!(
+            sleep_err,
+            PtpExecutorError::StepFailed {
+                kind: ExecutorStepFailureKind::DeadlineExceeded,
+                ref detail,
+                ..
+            } if detail.contains("await deadline exceeded after 250ms")
+        ),
+        "unexpected error: {sleep_err:?}"
+    );
+    assert_eq!(sleep_clock.lock().unwrap().now_ms, 250);
+    assert_eq!(sleep_transport.commands_sent(), 2);
+    assert_eq!(sleep_transport.responses_completed(), 2);
+    assert_eq!(sleep_transport.dropped_command_reads(), 0);
+
+    // 2. Reliable event-source awaitUntil stops promptly at outer timeoutMs=250.
+    let event_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let event_transport = Arc::new(ReplyTrackingClockTransport::new(
+        Arc::clone(&event_clock),
+        Vec::new(),
+        None,
+    ));
+    let event_err = drive_virtual_clock(
+        &event_clock,
+        run_mode_entry(
+            Arc::clone(&store),
+            "legacy-app".into(),
+            None,
+            "event-mode".into(),
+            event_transport.clone(),
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect_err("event-source await must stop at outer budget");
+    assert!(
+        matches!(
+            event_err,
+            PtpExecutorError::StepFailed {
+                kind: ExecutorStepFailureKind::DeadlineExceeded,
+                ref detail,
+                ..
+            } if detail.contains("await deadline exceeded after 250ms")
+        ),
+        "unexpected error: {event_err:?}"
+    );
+    assert_eq!(event_clock.lock().unwrap().now_ms, 250);
+    assert_eq!(event_transport.dropped_event_reads(), 1);
+    assert_eq!(event_transport.commands_sent(), 0);
+
+    // 3. Best-effort event-source awaitUntil whose outer budget (< 10s per-op event wait)
+    // expires stops at outer budget instead of falling through to thenPoll.
+    let best_effort_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let best_effort_transport = Arc::new(ReplyTrackingClockTransport::new(
+        Arc::clone(&best_effort_clock),
+        Vec::new(),
+        None,
+    ));
+    let best_effort_err = drive_virtual_clock(
+        &best_effort_clock,
+        run_mode_entry(
+            store,
+            "best-effort-app".into(),
+            None,
+            "event-mode".into(),
+            best_effort_transport.clone(),
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect_err("outer budget expiry on bestEffort event wait must not fall through to thenPoll");
+    assert!(
+        matches!(
+            best_effort_err,
+            PtpExecutorError::StepFailed {
+                kind: ExecutorStepFailureKind::DeadlineExceeded,
+                ref detail,
+                ..
+            } if detail.contains("await deadline exceeded after 250ms")
+        ),
+        "unexpected error: {best_effort_err:?}"
+    );
+    assert_eq!(best_effort_clock.lock().unwrap().now_ms, 250);
+    assert_eq!(best_effort_transport.dropped_event_reads(), 1);
+    assert_eq!(best_effort_transport.commands_sent(), 0);
+}
+
+#[test]
+fn await_until_event_then_poll_drains_in_flight_poll_reply_before_deadline() {
+    let store = await_poll_timing_store();
+
+    // Event arrives at t=180, thenPoll sends GetDevicePropValue at t=180 whose
+    // non-matching reply arrives at t=300 (past outer timeoutMs=250).
+    let clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let transport = Arc::new(ReplyTrackingClockTransport::new(
+        Arc::clone(&clock),
+        vec![ScriptedFrameReply::Ok {
+            delay_ms: 120,
+            payload: Some(0u16.to_le_bytes().to_vec()),
+        }],
+        Some(180),
+    ));
+    let error = drive_virtual_clock(
+        &clock,
+        run_mode_entry(
+            store,
+            "legacy-app".into(),
+            None,
+            "event-mode".into(),
+            transport.clone(),
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect_err("non-matching thenPoll reply past outer budget must return Deadline");
+    assert!(
+        matches!(
+            error,
+            PtpExecutorError::StepFailed {
+                kind: ExecutorStepFailureKind::DeadlineExceeded,
+                ref detail,
+                ..
+            } if detail.contains("await deadline exceeded after 250ms")
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(clock.lock().unwrap().now_ms, 300);
+    assert_eq!(transport.commands_sent(), 1);
+    assert_eq!(transport.responses_completed(), 1);
+    assert_eq!(transport.dropped_command_reads(), 0);
+    assert_eq!(transport.dropped_event_reads(), 0);
+}

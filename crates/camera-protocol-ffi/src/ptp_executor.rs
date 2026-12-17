@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use camera_config as cc;
-use futures_util::future::{select, Either};
+use futures_util::future::{poll_fn, select, Either};
 use ptp_core::codes::{op, resp};
 
 use crate::executor::ActiveActivity;
@@ -987,6 +988,127 @@ impl TxnBackend {
     }
 }
 
+enum AwaitBudgetState<'a> {
+    Pending(Pin<Box<dyn Future<Output = Result<(), PtpTransportError>> + Send + 'a>>),
+    Expired(Option<Result<(), PtpTransportError>>),
+}
+
+/// Tracks the outer `timeoutMs` clock of an `awaitUntil` step without dropping
+/// an in-flight command-channel leaf transaction.
+///
+/// The single `sleep(budget_ms)` future is armed on the first pending poll and
+/// continues advancing across uninterruptible leaf polls so expiration is
+/// recorded promptly without abandoning a mid-transaction command read.
+struct AwaitBudget<'a> {
+    budget_ms: u32,
+    armed: bool,
+    state: AwaitBudgetState<'a>,
+}
+
+impl<'a> AwaitBudget<'a> {
+    fn new(backend: &'a TxnBackend, budget_ms: u32) -> Self {
+        Self {
+            budget_ms,
+            armed: false,
+            state: AwaitBudgetState::Pending(backend.sleep(budget_ms)),
+        }
+    }
+
+    fn is_expired(&self) -> bool {
+        matches!(self.state, AwaitBudgetState::Expired(_))
+    }
+
+    fn poll_clock(&mut self, cx: &mut Context<'_>) {
+        if let AwaitBudgetState::Pending(clock) = &mut self.state {
+            self.armed = true;
+            if let Poll::Ready(outcome) = clock.as_mut().poll(cx) {
+                self.state = AwaitBudgetState::Expired(Some(outcome));
+            }
+        }
+    }
+
+    fn take_expired_error(&mut self, here: &str) -> StepError {
+        let outcome = match &mut self.state {
+            AwaitBudgetState::Expired(slot) => slot.take().unwrap_or(Ok(())),
+            AwaitBudgetState::Pending(_) => {
+                unreachable!("take_expired_error called before budget expired")
+            }
+        };
+        match outcome {
+            Ok(()) => StepError {
+                step: here.to_string(),
+                detail: format!("await deadline exceeded after {}ms", self.budget_ms),
+                class: FailureClass::Deadline,
+                meta: None,
+            },
+            Err(error) => transport_step_error(here, error),
+        }
+    }
+
+    /// Return `Deadline` (or the clock's transport error) if the outer budget
+    /// has expired. When the clock was armed on an earlier pending poll, probe
+    /// it once without suspending so exact-boundary completions do not start
+    /// another iteration.
+    async fn check_expired(&mut self, here: &str) -> Result<(), StepError> {
+        if self.is_expired() {
+            return Err(self.take_expired_error(here));
+        }
+        if self.armed {
+            poll_fn(|cx| {
+                self.poll_clock(cx);
+                Poll::Ready(())
+            })
+            .await;
+            if self.is_expired() {
+                return Err(self.take_expired_error(here));
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `future` to completion without dropping it if the outer budget
+    /// expires mid-flight, while advancing the outer clock on every pending
+    /// poll so expiration is recorded promptly.
+    async fn run_uninterruptible<T, F>(&mut self, future: F) -> T
+    where
+        F: Future<Output = T> + Send,
+    {
+        let mut future = Box::pin(future);
+        poll_fn(|cx| {
+            if let Poll::Ready(output) = future.as_mut().poll(cx) {
+                return Poll::Ready(output);
+            }
+            self.poll_clock(cx);
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Race `future` against the outer budget, dropping `future` immediately
+    /// when the outer budget expires. Used for event waits and inter-poll
+    /// sleeps that do not hold an in-flight command-channel reply.
+    async fn race<T, F>(&mut self, future: F, here: &str) -> Result<T, StepError>
+    where
+        F: Future<Output = Result<T, StepError>> + Send,
+    {
+        if self.is_expired() {
+            return Err(self.take_expired_error(here));
+        }
+        let mut future = Box::pin(future);
+        poll_fn(|cx| {
+            if let Poll::Ready(output) = future.as_mut().poll(cx) {
+                return Poll::Ready(output);
+            }
+            self.poll_clock(cx);
+            if self.is_expired() {
+                return Poll::Ready(Err(self.take_expired_error(here)));
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
 struct PtpCtx {
     store: Arc<ConfigStore>,
     connection: String,
@@ -1549,29 +1671,17 @@ impl PtpCtx {
                     interval_ms,
                     ..
                 } => {
-                    let backend = self.backend.clone();
-                    let budget = (*timeout_ms).max(1);
-                    let walk =
-                        self.run_await_body(source, until, on_each, captures, *interval_ms, here);
-                    let selected = select(Box::pin(walk), backend.sleep(budget)).await;
-                    match selected {
-                        Either::Left((result, pending_clock)) => {
-                            drop(pending_clock);
-                            result
-                        }
-                        Either::Right((clock, pending_walk)) => {
-                            drop(pending_walk);
-                            match clock {
-                                Ok(()) => Err(StepError {
-                                    step: here.to_string(),
-                                    detail: format!("await deadline exceeded after {budget}ms"),
-                                    class: FailureClass::Deadline,
-                                    meta: None,
-                                }),
-                                Err(error) => Err(transport_step_error(here, error)),
-                            }
-                        }
-                    }
+                    let budget_ms = (*timeout_ms).max(1);
+                    self.run_await_body(
+                        source,
+                        until,
+                        on_each,
+                        captures,
+                        *interval_ms,
+                        budget_ms,
+                        here,
+                    )
+                    .await
                 }
                 EntryStep::Retry {
                     steps,
@@ -1726,6 +1836,7 @@ impl PtpCtx {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_await_body<'a>(
         &'a mut self,
         source: &'a FfiAwaitSource,
@@ -1733,14 +1844,20 @@ impl PtpCtx {
         on_each: &'a [EntryStep],
         captures: &'a [CaptureInfo],
         interval_ms: u32,
+        budget_ms: u32,
         here: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Option<TxMeta>, StepError>> + Send + 'a>> {
         Box::pin(async move {
+            let backend = self.backend.clone();
+            let mut budget = AwaitBudget::new(&backend, budget_ms);
             let predicate = cc::Predicate::from(until);
             let mut last = None;
             let mut final_property = None;
             if let FfiAwaitSource::Event { code, then_poll } = source {
-                if let Err(error) = self.await_event(*code, here).await {
+                if let Err(error) = budget.race(self.await_event(*code, here), here).await {
+                    if budget.is_expired() {
+                        return Err(error);
+                    }
                     // On a bestEffort connection any single event may be lost,
                     // so an exhausted event-wait budget proves nothing
                     // (§11.29): fall through to the declared thenPoll loop.
@@ -1768,17 +1885,22 @@ impl PtpCtx {
                 FfiAwaitSource::Poll { prop } => Some(*prop),
                 FfiAwaitSource::Event { then_poll, .. } => *then_poll,
             };
+            let on_each_path = format!("{here}.onEach");
             loop {
                 if let Some(prop) = poll {
-                    let reply = self
-                        .issue(
+                    budget.check_expired(here).await?;
+                    // Let an in-flight command-channel poll finish (still
+                    // bounded by its per-op timeout) before returning Deadline
+                    // so the command stream never retains an orphaned reply.
+                    let reply = budget
+                        .run_uninterruptible(self.issue(
                             here,
                             op::GET_DEVICE_PROP_VALUE,
                             vec![prop as u32],
                             None,
                             Some(prop),
                             DEFAULT_OP_TIMEOUT_MS,
-                        )
+                        ))
                         .await?;
                     let reply = self.require_ok_reply(here, reply)?;
                     self.observe_property(here, prop, &reply.payload)?;
@@ -1798,19 +1920,34 @@ impl PtpCtx {
                 if poll.is_none() {
                     return Err(self.other(here, "await predicate rejected event".into()));
                 }
-                self.walk_steps(on_each, &format!("{here}.onEach"), false)
-                    .await?;
+                budget.check_expired(here).await?;
+                for (index, step) in on_each.iter().enumerate() {
+                    if index > 0 {
+                        budget.check_expired(here).await?;
+                    }
+                    let step_here = format!("{on_each_path}[{index}].{}", step_verb(step));
+                    budget
+                        .run_uninterruptible(self.run_step(step, &step_here))
+                        .await?;
+                }
+                if !on_each.is_empty() {
+                    budget.check_expired(here).await?;
+                }
                 let cadence = if interval_ms == 0 {
                     DEFAULT_POLL_INTERVAL_MS
                 } else {
                     interval_ms
                 };
-                self.transport_deadline(
-                    self.backend.sleep(cadence),
-                    cadence.saturating_add(DEFAULT_OP_TIMEOUT_MS),
-                    here,
-                )
-                .await?;
+                budget
+                    .race(
+                        self.transport_deadline(
+                            self.backend.sleep(cadence),
+                            cadence.saturating_add(DEFAULT_OP_TIMEOUT_MS),
+                            here,
+                        ),
+                        here,
+                    )
+                    .await?;
             }
         })
     }
@@ -3048,7 +3185,20 @@ fn step_budget_ms(step: &EntryStep) -> u32 {
         EntryStep::OpenChannel { .. } => DEFAULT_OP_TIMEOUT_MS,
         EntryStep::CloseSession { .. } => DEFAULT_OP_TIMEOUT_MS.saturating_mul(2),
         EntryStep::ReopenSession { .. } => DEFAULT_OP_TIMEOUT_MS.saturating_mul(3),
-        EntryStep::AwaitUntil { timeout_ms, .. } => (*timeout_ms).max(1),
+        EntryStep::AwaitUntil {
+            source, timeout_ms, ..
+        } => {
+            let base = (*timeout_ms).max(1);
+            match source {
+                FfiAwaitSource::Poll { .. }
+                | FfiAwaitSource::Event {
+                    then_poll: Some(_), ..
+                } => base.saturating_add(DEFAULT_OP_TIMEOUT_MS),
+                FfiAwaitSource::Event {
+                    then_poll: None, ..
+                } => base,
+            }
+        }
         EntryStep::If { then_steps, .. } => sum_step_budgets(then_steps),
         EntryStep::IfElse {
             then_steps,
