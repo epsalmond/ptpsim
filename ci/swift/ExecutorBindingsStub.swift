@@ -141,11 +141,11 @@ func observeAutoPcssBindingShape(
     )
 }
 
-func descriptorUnsupportedBindingShape(_ store: ConfigStore) -> Bool {
+func descriptorUnsupportedBindingShape(_ store: ConfigStore, mode: String?) -> Bool {
     store.descriptorUnsupported(
-        prop: 0xdf00,
         connection: "legacy-app",
-        mode: "shooting/stills",
+        mode: mode,
+        prop: 0xdf00,
         observed: [PropObservation(code: 0x500e, value: 1)]
     )
 }

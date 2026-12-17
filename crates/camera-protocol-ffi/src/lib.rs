@@ -4038,9 +4038,11 @@ impl ConfigStore {
             .map(PayloadInfo::from)
     }
 
-    /// Whether `GetDevicePropDesc` is unsupported for `prop` in the given
-    /// `(connection, mode, observed)` scope, matching `camera-config`
-    /// disposition semantics: empty `connections` or `modes` act as wildcards,
+    /// Whether direct `GetDevicePropDesc` yields no usable descriptor for
+    /// `prop` in the given `(connection, mode, observed)` scope, delegating to
+    /// `camera-config` disposition matching (`descriptorUnsupported` and
+    /// `descriptorEmptyPayload`, or any disposition indicating no usable direct
+    /// descriptor response): empty `connections` or `modes` act as wildcards,
     /// declared `modes` match by path prefix (for example `shooting` covers
     /// `shooting/stills`), `mode: None` matches only dispositions with no
     /// declared modes, and any `when` predicate is evaluated against `observed`
@@ -4048,9 +4050,9 @@ impl ConfigStore {
     /// `false` for unknown properties.
     pub fn descriptor_unsupported(
         &self,
-        prop: u16,
         connection: String,
         mode: Option<String>,
+        prop: u16,
         observed: Vec<PropObservation>,
     ) -> bool {
         self.inner.manifest.property(prop).is_some_and(|property| {
