@@ -1890,6 +1890,7 @@ object ConfigStore
   method control_for(connection: String, mode: String, prop: u16) -> Option<ControlInfo>
   method control_surface(connection: String, mode: String) -> Vec<ControlSurfaceInfo>
   method decode_property(prop: u16, raw: i64) -> Option<PropertyValueInfo>
+  method descriptor_unsupported(connection: String, mode: Option<String>, prop: u16, observed: Vec<PropObservation>) -> bool
   method detect_mode(_connection: String, observed: Vec<PropObservation>) -> Option<String>
   method encode_property(prop: u16, label: String) throws(CodecError) -> Bytes
   method encode_property_text(prop: u16, value: String) throws(CodecError) -> Bytes

@@ -14,6 +14,7 @@ import dev.ptpsim.cameraprotocol.ExecutorException
 import dev.ptpsim.cameraprotocol.ExecutorStepFailureKind
 import dev.ptpsim.cameraprotocol.Predicate
 import dev.ptpsim.cameraprotocol.PredicateOp
+import dev.ptpsim.cameraprotocol.PropObservation
 import dev.ptpsim.cameraprotocol.PtpIpFrameLengthException
 import dev.ptpsim.cameraprotocol.PtpIpFramePrefix
 import dev.ptpsim.cameraprotocol.PtpFraming
@@ -54,6 +55,14 @@ fun readyReconnectBindingShape(
     is ReadyReconnectRecognition.Disambiguate ->
         result.candidates.map { it.model to it.isFallback }
 }
+
+fun descriptorUnsupportedBindingShape(store: ConfigStore, mode: String?): Boolean =
+    store.descriptorUnsupported(
+        "legacy-app",
+        mode,
+        0xdf00u.toUShort(),
+        listOf(PropObservation(0x500eu.toUShort(), 1L)),
+    )
 
 class ExecutorBindingsStub : BleExecutorTransport {
     override suspend fun connect() = Unit

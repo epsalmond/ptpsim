@@ -3446,6 +3446,266 @@ operations:
     assert!(op.dispositions.is_empty());
 }
 
+#[test]
+fn descriptor_unsupported_delegates_scope_prefix_and_predicate_matching() {
+    let body = r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: DescriptorScope, firmware: "1" }
+properties:
+  "0x5001":
+    name: exactScoped
+    type: u16
+    dispositions:
+      - disposition: descriptorUnsupported
+        connections: [app]
+        modes: [shooting/stills]
+  "0x5002":
+    name: prefixScoped
+    type: u16
+    dispositions:
+      - disposition: descriptorUnsupported
+        connections: [app]
+        modes: [shooting]
+  "0x5003":
+    name: connectionWildcard
+    type: u16
+    dispositions:
+      - disposition: descriptorUnsupported
+        modes: [shooting]
+  "0x5004":
+    name: modeWildcard
+    type: u16
+    dispositions:
+      - disposition: descriptorUnsupported
+        connections: [legacy-app]
+  "0x5005":
+    name: fullWildcard
+    type: u16
+    dispositions:
+      - disposition: descriptorUnsupported
+  "0x5006":
+    name: predicateScoped
+    type: u16
+    dispositions:
+      - disposition: descriptorUnsupported
+        connections: [app]
+        modes: [shooting]
+        when: { prop: "0x500e", eq: 1 }
+  "0x5007":
+    name: negatedPredicateScoped
+    type: u16
+    dispositions:
+      - disposition: descriptorUnsupported
+        when: { not: { prop: "0x500e", eq: 1 } }
+  "0x5008":
+    name: otherDispositionsOnly
+    type: u16
+    dispositions:
+      - disposition: valueless
+      - disposition: silentRefusal
+      - disposition: directReadRefused
+        responseCode: "0x2007"
+  "0x5009":
+    name: multiDisposition
+    type: u16
+    dispositions:
+      - disposition: descriptorUnsupported
+        connections: [usb]
+        modes: [tether]
+      - disposition: descriptorUnsupported
+        connections: [app]
+        modes: [shooting/video]
+        when: { prop: "0x500e", eq: 2 }
+  "0x500a":
+    name: emptyPayloadScoped
+    type: u32
+    dispositions:
+      - disposition: descriptorEmptyPayload
+        connections: [app]
+        modes: [shooting]
+"#;
+    let store = ConfigStore::from_bundle(body.into(), None).expect("manifest loads");
+    let obs = |value| {
+        vec![PropObservation {
+            code: 0x500e,
+            value,
+        }]
+    };
+
+    // Exact connection + mode match.
+    assert!(store.descriptor_unsupported(
+        "app".into(),
+        Some("shooting/stills".into()),
+        0x5001,
+        vec![]
+    ));
+    assert!(!store.descriptor_unsupported(
+        "usb".into(),
+        Some("shooting/stills".into()),
+        0x5001,
+        vec![]
+    ));
+    assert!(!store.descriptor_unsupported(
+        "app".into(),
+        Some("shooting/video".into()),
+        0x5001,
+        vec![]
+    ));
+    assert!(!store.descriptor_unsupported("app".into(), Some("shooting".into()), 0x5001, vec![]));
+    assert!(!store.descriptor_unsupported("app".into(), None, 0x5001, vec![]));
+
+    // Mode-prefix matching: `shooting` covers exact and slash-delimited descendants only.
+    assert!(store.descriptor_unsupported("app".into(), Some("shooting".into()), 0x5002, vec![]));
+    assert!(store.descriptor_unsupported(
+        "app".into(),
+        Some("shooting/stills".into()),
+        0x5002,
+        vec![]
+    ));
+    assert!(store.descriptor_unsupported(
+        "app".into(),
+        Some("shooting/stills/manual".into()),
+        0x5002,
+        vec![]
+    ));
+    assert!(!store.descriptor_unsupported("app".into(), Some("shooting2".into()), 0x5002, vec![]));
+    assert!(!store.descriptor_unsupported(
+        "app".into(),
+        Some("image-transfer".into()),
+        0x5002,
+        vec![]
+    ));
+    assert!(!store.descriptor_unsupported("app".into(), None, 0x5002, vec![]));
+
+    // Empty connections wildcard matches any connection when mode matches.
+    assert!(store.descriptor_unsupported(
+        "usb".into(),
+        Some("shooting/stills".into()),
+        0x5003,
+        vec![]
+    ));
+    assert!(store.descriptor_unsupported(
+        "legacy-app".into(),
+        Some("shooting".into()),
+        0x5003,
+        vec![]
+    ));
+    assert!(!store.descriptor_unsupported("usb".into(), None, 0x5003, vec![]));
+
+    // Empty modes wildcard matches any mode including None on the declared connection.
+    assert!(store.descriptor_unsupported("legacy-app".into(), None, 0x5004, vec![]));
+    assert!(store.descriptor_unsupported(
+        "legacy-app".into(),
+        Some("photo-viewer".into()),
+        0x5004,
+        vec![]
+    ));
+    assert!(!store.descriptor_unsupported("usb".into(), None, 0x5004, vec![]));
+
+    // Both connections and modes empty act as full wildcards.
+    assert!(store.descriptor_unsupported("any".into(), None, 0x5005, vec![]));
+    assert!(store.descriptor_unsupported("any".into(), Some("anything".into()), 0x5005, vec![]));
+
+    // `when`-predicated disposition evaluates against caller-supplied observed props.
+    assert!(!store.descriptor_unsupported(
+        "app".into(),
+        Some("shooting/stills".into()),
+        0x5006,
+        vec![]
+    ));
+    assert!(!store.descriptor_unsupported(
+        "app".into(),
+        Some("shooting/stills".into()),
+        0x5006,
+        obs(2)
+    ));
+    assert!(store.descriptor_unsupported(
+        "app".into(),
+        Some("shooting/stills".into()),
+        0x5006,
+        obs(1)
+    ));
+    assert!(!store.descriptor_unsupported(
+        "usb".into(),
+        Some("shooting/stills".into()),
+        0x5006,
+        obs(1)
+    ));
+    assert!(!store.descriptor_unsupported("app".into(), None, 0x5006, obs(1)));
+
+    // Negated `when` matches canonical `camera-config` predicate evaluation.
+    assert!(store.descriptor_unsupported("app".into(), None, 0x5007, vec![]));
+    assert!(store.descriptor_unsupported("app".into(), None, 0x5007, obs(2)));
+    assert!(!store.descriptor_unsupported("app".into(), None, 0x5007, obs(1)));
+
+    // Non-descriptorUnsupported dispositions do not trigger descriptor_unsupported.
+    assert!(!store.descriptor_unsupported("app".into(), None, 0x5008, vec![]));
+    assert!(!store.descriptor_unsupported(
+        "app".into(),
+        Some("shooting/stills".into()),
+        0x5008,
+        vec![]
+    ));
+
+    // Multiple dispositions: matching any entry returns true.
+    assert!(store.descriptor_unsupported("usb".into(), Some("tether".into()), 0x5009, vec![]));
+    assert!(!store.descriptor_unsupported(
+        "app".into(),
+        Some("shooting/video".into()),
+        0x5009,
+        vec![]
+    ));
+    assert!(store.descriptor_unsupported(
+        "app".into(),
+        Some("shooting/video".into()),
+        0x5009,
+        obs(2)
+    ));
+
+    // `descriptorEmptyPayload` yields no usable descriptor and returns true in scope.
+    assert!(store.descriptor_unsupported(
+        "app".into(),
+        Some("shooting/stills".into()),
+        0x500a,
+        vec![]
+    ));
+    assert!(!store.descriptor_unsupported(
+        "usb".into(),
+        Some("shooting/stills".into()),
+        0x500a,
+        vec![]
+    ));
+    assert!(!store.descriptor_unsupported("app".into(), None, 0x500a, vec![]));
+
+    // Unknown property code returns false.
+    assert!(!store.descriptor_unsupported(
+        "app".into(),
+        Some("shooting/stills".into()),
+        0xdead,
+        vec![]
+    ));
+    assert!(!store.descriptor_unsupported("legacy-app".into(), None, 0xdead, vec![]));
+}
+
+#[test]
+fn gfx100ii_descriptor_empty_payload_reports_descriptor_unsupported() {
+    let s = store();
+    assert!(s.descriptor_unsupported("app".into(), None, 0xd240, vec![]));
+    assert!(s.descriptor_unsupported("app".into(), Some("shooting/stills".into()), 0xd240, vec![]));
+    assert!(!s.descriptor_unsupported(
+        "usb".into(),
+        Some("shooting/stills".into()),
+        0xd240,
+        vec![]
+    ));
+    assert!(!s.descriptor_unsupported(
+        "app".into(),
+        Some("shooting/stills".into()),
+        0x5007,
+        vec![]
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // G3 codec seam (#133) — PTP/IP framing + dataset codecs. Fixtures are built
 // with the same ptp-core / protocol-primitives primitives the FFI wraps, so
@@ -4193,7 +4453,16 @@ fn xa7_record_member_captures_and_dispositions_cross_the_ffi_boundary() {
             }),
             "missing DescriptorUnsupported on 0x{code:04x}"
         );
+        assert!(
+            store.descriptor_unsupported("legacy-app".into(), None, code, vec![]),
+            "descriptor_unsupported should match legacy-app on 0x{code:04x}"
+        );
+        assert!(
+            !store.descriptor_unsupported("usb".into(), None, code, vec![]),
+            "descriptor_unsupported should not match usb on 0x{code:04x}"
+        );
     }
+    assert!(!store.descriptor_unsupported("legacy-app".into(), None, 0xffff, vec![]));
 }
 
 #[test]
