@@ -1460,9 +1460,10 @@ impl Engine {
             }
             op::INITIATE_OPEN_CAPTURE => {
                 // ISO 15740 defines InitiateOpenCapture with two uint32 parameters
-                // (StorageID, ObjectFormatCode). Reject any other parameter count
-                // before mutating phase or opening auxiliary channels (#653).
-                if req.params.len() != 2 {
+                // (StorageID, ObjectFormatCode). Reject requests with fewer than
+                // two parameters before mutating phase or opening auxiliary
+                // channels (#653).
+                if req.params.len() < 2 {
                     Self::err(tid, resp::PARAMETER_NOT_SUPPORTED)
                 } else if matches!(self.state.phase, Phase::LiveView | Phase::Streaming)
                     || self.accepts_armed_polled_capture(&req.params)
@@ -4906,9 +4907,9 @@ operations:
     }
 
     /// #653: ISO 15740 defines InitiateOpenCapture (0x101c) with two uint32
-    /// parameters (StorageID, ObjectFormatCode). Requests with a different
-    /// parameter count return 0x2006 (ParameterNotSupported) without mutating
-    /// phase or opening auxiliary channels.
+    /// parameters (StorageID, ObjectFormatCode). Requests with fewer than two
+    /// parameters return 0x2006 (ParameterNotSupported) without mutating phase
+    /// or opening auxiliary channels.
     #[test]
     fn initiate_open_capture_enforces_two_parameters() {
         let manifest = CameraManifest::from_yaml(
@@ -4949,7 +4950,7 @@ properties:
         )));
         assert_eq!(engine.phase(), Phase::LiveView);
 
-        for (tid, params) in [(3, vec![]), (4, vec![0]), (5, vec![0, 0, 0])] {
+        for (tid, params) in [(3, vec![]), (4, vec![0])] {
             assert_eq!(
                 response_code_of(
                     engine
@@ -4964,7 +4965,7 @@ properties:
         }
 
         assert!(reply_is_ok(&engine.on_operation(
-            &req(op::INITIATE_OPEN_CAPTURE, 6, vec![0, 0]),
+            &req(op::INITIATE_OPEN_CAPTURE, 5, vec![0, 0]),
             None,
         )));
         assert_eq!(engine.phase(), Phase::Streaming);

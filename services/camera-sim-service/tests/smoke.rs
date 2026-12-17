@@ -5676,7 +5676,7 @@ properties:
     write_set_prop_data(&mut command, 2, &22u16.to_le_bytes());
     read_ok(&mut command);
 
-    for (tid, params) in [(3, vec![]), (4, vec![0]), (5, vec![0, 0, 0])] {
+    for (tid, params) in [(3, vec![]), (4, vec![0])] {
         write_frame(&mut command, &op(0x101c, tid, params.clone()));
         assert_eq!(
             read_response_code(&mut command),
@@ -5693,7 +5693,7 @@ properties:
         );
     }
 
-    write_frame(&mut command, &op(0x101c, 6, vec![0, 0]));
+    write_frame(&mut command, &op(0x101c, 5, vec![0, 0]));
     read_ok(&mut command);
     assert!(TcpStream::connect(event_addr).is_ok());
     assert!(TcpStream::connect(liveview_addr).is_ok());

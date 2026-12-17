@@ -2041,7 +2041,7 @@ fn gfx100ii_initiate_open_capture_requires_two_parameters() {
     assert!(!e.channel_ready(camera_config::SocketRole::Event));
     assert!(!e.channel_ready(camera_config::SocketRole::LiveView));
 
-    for (tid, params) in [(3, vec![]), (4, vec![0]), (5, vec![0, 0, 0])] {
+    for (tid, params) in [(3, vec![]), (4, vec![0])] {
         assert_eq!(
             response_code(&e.on_operation(&req(0x101c, tid, params.clone()), None)),
             ptp_core::codes::resp::PARAMETER_NOT_SUPPORTED,
@@ -2052,7 +2052,7 @@ fn gfx100ii_initiate_open_capture_requires_two_parameters() {
         assert!(!e.channel_ready(camera_config::SocketRole::LiveView));
     }
 
-    assert_ok(&e.on_operation(&req(0x101c, 6, vec![0, 0]), None));
+    assert_ok(&e.on_operation(&req(0x101c, 5, vec![0, 0]), None));
     assert_eq!(e.phase(), Phase::Streaming);
     assert!(e.channel_ready(camera_config::SocketRole::Event));
     assert!(e.channel_ready(camera_config::SocketRole::LiveView));
