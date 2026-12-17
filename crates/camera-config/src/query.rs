@@ -290,6 +290,13 @@ impl Property {
     /// Whether direct `GetDevicePropDesc` yields no usable descriptor for this
     /// property in the given scope (either `DescriptorUnsupported` or
     /// `DescriptorEmptyPayload`).
+    ///
+    /// Both variants mean direct `GetDevicePropDesc` cannot supply a parseable
+    /// `DevicePropDesc` dataset, so keeping this predicate true for both lets
+    /// skip-decision callers (including the FFI query tracked in #658) handle
+    /// both uniformly. Callers that distinguish the `0x200a` vs empty `0x2001`
+    /// wire replies use [`Property::descriptor_disposition`] or
+    /// [`Property::is_descriptor_empty_payload`].
     pub fn is_descriptor_unsupported(
         &self,
         connection: &str,

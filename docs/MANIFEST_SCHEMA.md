@@ -2445,9 +2445,13 @@ membership remain unaffected.
 returns `OK` (`0x2001`) with a 0-byte data phase instead of a parseable
 `DevicePropDesc` dataset in that scope. Direct `GetDevicePropValue`,
 `SetDevicePropValue`, `GetDeviceInfo`, and record-stream membership remain
-unaffected. When multiple descriptor dispositions (`descriptorUnsupported` or
-`descriptorEmptyPayload`) match the same scope, the first matching entry in
-declaration order applies.
+unaffected. FFI consumers that inspect `PropertyInfo.dispositions` directly
+should treat both `descriptorUnsupported` and `descriptorEmptyPayload` as
+signaling no usable direct descriptor and skip direct `GetDevicePropDesc`,
+obtaining descriptors from another declared source when available (such as
+`0x902B` for `0xD240`). When multiple descriptor dispositions
+(`descriptorUnsupported` or `descriptorEmptyPayload`) match the same scope,
+the first matching entry in declaration order applies.
 
 `directReadRefused` on a property requires a `responseCode` field carrying a
 valid non-OK PTP response code (standard `0x2000..=0x2FFF` or vendor
