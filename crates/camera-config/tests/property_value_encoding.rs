@@ -105,3 +105,50 @@ properties:
         .expect("alias resolves to flagged canonical row");
     assert_eq!(extended.raw, 0x4000_6400);
 }
+
+#[test]
+fn fnumber_decoder_formats_scaled_apertures_and_rejects_invalid_inputs() {
+    let yaml = r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: Body, firmware: "1.0" }
+properties:
+  "0x5007":
+    name: aperture
+    type: u16
+    access: readWrite
+    valueRows:
+      - { label: "F2.8", raw: 280 }
+    valueEncoding:
+      decoder: { kind: fNumber, scale: 100 }
+  "0x5008":
+    name: invalidScaleAperture
+    type: u16
+    access: readOnly
+    valueEncoding:
+      decoder: { kind: fNumber, scale: 50 }
+"#;
+    let m = CameraManifest::from_yaml(yaml).expect("manifest loads");
+    for (raw, expected) in [
+        (95, "F0.95"),
+        (100, "F1.0"),
+        (125, "F1.25"),
+        (170, "F1.7"),
+        (200, "F2.0"),
+        (280, "F2.8"),
+        (360, "F3.6"),
+        (900, "F9.0"),
+        (1000, "F10"),
+        (1050, "F10.5"),
+        (1100, "F11"),
+        (3200, "F32"),
+    ] {
+        assert_eq!(
+            m.decode_property_label(0x5007, raw).as_deref(),
+            Some(expected),
+            "raw {raw}"
+        );
+    }
+    assert_eq!(m.decode_property_label(0x5007, 0), None);
+    assert_eq!(m.decode_property_label(0x5007, -100), None);
+    assert_eq!(m.decode_property_label(0x5008, 280), None);
+}
