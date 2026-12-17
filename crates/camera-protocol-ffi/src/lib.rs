@@ -1518,6 +1518,7 @@ pub struct PropertyValueEncodingInfo {
 pub enum PropertyValueDecoderInfo {
     Integer { min: Option<i64>, max: Option<i64> },
     ShutterSpeed { fraction_mask: i64, scale: i64 },
+    FNumber { scale: i64 },
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -1702,6 +1703,7 @@ impl From<&cc::PropertyValueDecoder> for PropertyValueDecoderInfo {
                 fraction_mask: *fraction_mask,
                 scale: *scale,
             },
+            cc::PropertyValueDecoder::FNumber { scale } => Self::FNumber { scale: *scale },
         }
     }
 }

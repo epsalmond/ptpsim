@@ -314,6 +314,10 @@ fn live_view_entry_is_the_ground_truth_sequence() {
     assert_eq!(steps[3].send_op.as_deref(), Some("0x902b"));
     assert_eq!(steps[3].repeat, 4);
     assert_eq!(steps[4].send_op.as_deref(), Some("0x101c"));
+    assert_eq!(
+        steps[4].params,
+        vec![StepParam::Literal(0), StepParam::Literal(0)]
+    );
     assert_eq!(steps[4].captures.len(), 1);
     assert_eq!(steps[4].captures[0].bind, "openCaptureTxId");
     assert_eq!(
@@ -347,6 +351,10 @@ fn live_view_entry_is_the_ground_truth_sequence() {
     let reverse_tail = &reverse_steps[reverse_steps.len() - 3..];
     let reverse_open = &reverse_tail[0];
     assert_eq!(reverse_open.send_op.as_deref(), Some("0x101c"));
+    assert_eq!(
+        reverse_open.params,
+        vec![StepParam::Literal(0), StepParam::Literal(0)]
+    );
     assert_eq!(reverse_open.captures.len(), 1);
     assert_eq!(reverse_open.captures[0].bind, "openCaptureTxId");
     assert_eq!(

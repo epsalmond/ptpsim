@@ -775,6 +775,9 @@ pub enum PropertyValueDecoder {
         fraction_mask: i64,
         scale: i64,
     },
+    /// Format a positive scaled f-number as `F2.0`, `F3.6`, `F9.0` below 10
+    /// and `F10`, `F11`, `F32` at or above 10.
+    FNumber { scale: i64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

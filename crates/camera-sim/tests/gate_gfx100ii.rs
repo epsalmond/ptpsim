@@ -560,7 +560,7 @@ fn still_iso_setprop_uses_scoped_value_profile_for_camera_readback() {
     let mut e = engine();
     assert_ok(&e.on_operation(&req(0x1002, 1, vec![1]), None));
     write_u16(&mut e, 2, 0xdf01, 0x16);
-    assert_ok(&e.on_operation(&req(0x101c, 3, vec![]), None));
+    assert_ok(&e.on_operation(&req(0x101c, 3, vec![0, 0]), None));
 
     for (tid, sent, expected) in [
         (10, 6400, 6400),
@@ -934,6 +934,41 @@ fn believable_enumeration_from_the_rich_manifest() {
         r.u16().unwrap(),
         0x5007,
         "DevicePropDesc echoes the prop code"
+    );
+}
+
+#[test]
+fn app_shutter_speed_ex_descriptor_is_unsupported_while_readback_works() {
+    let mut e = engine();
+    assert_ok(&e.on_operation(&req(0x1002, 1, vec![1]), None));
+
+    match e.on_operation(&req(0x1014, 2, vec![0xd240]), None) {
+        Reply::Response(response) => assert_eq!(
+            response.code,
+            ptp_core::codes::resp::DEVICE_PROP_NOT_SUPPORTED,
+            "0xd240 GetDevicePropDesc must return DevicePropNotSupported on app"
+        ),
+        other => panic!("expected DevicePropNotSupported response, got {other:?}"),
+    }
+
+    assert_eq!(read_u32(&mut e, 3, 0xd240), 0x8001_e848);
+    let d212 = data_of(e.on_operation(&req(0x1015, 4, vec![0xd212]), None));
+    let records = decode_record_stream(&d212);
+    assert_eq!(
+        records.iter().find(|(member, _)| *member == 0xd240),
+        Some(&(0xd240, 0x8001_e848)),
+        "0xd212 still carries 0xd240 live readback on app"
+    );
+
+    let mut tether = engine();
+    tether.bind_connection("wireless-tether");
+    assert_ok(&tether.on_operation(&req(0x1002, 1, vec![1]), None));
+    let desc = data_of(tether.on_operation(&req(0x1014, 2, vec![0xd240]), None));
+    let mut r = Reader::new(&desc);
+    assert_eq!(
+        r.u16().unwrap(),
+        0xd240,
+        "GetDevicePropDesc(0xd240) remains available on wireless-tether"
     );
 }
 
@@ -1335,7 +1370,7 @@ fn gate4_live_view_choreography_runs_from_the_manifest() {
     assert_ok(&e.on_operation(&req(0x1002, 1, vec![1]), None)); // OpenSession
                                                                 // Live-view entry: select function mode, then start capture.
     assert_ok(&e.on_operation(&req(0x1016, 2, vec![0xdf01]), Some(&0x16u16.to_le_bytes())));
-    assert_ok(&e.on_operation(&req(0x101c, 3, vec![]), None));
+    assert_ok(&e.on_operation(&req(0x101c, 3, vec![0, 0]), None));
 }
 
 #[test]
@@ -1769,7 +1804,7 @@ fn app_live_view() -> Engine {
     let mut e = engine();
     assert_ok(&e.on_operation(&req(0x1002, 1, vec![1]), None));
     write_u16(&mut e, 2, 0xdf01, 0x16);
-    assert_ok(&e.on_operation(&req(0x101c, 3, vec![]), None));
+    assert_ok(&e.on_operation(&req(0x101c, 3, vec![0, 0]), None));
     assert_eq!(e.state().active_mode.as_deref(), Some("shooting/stills"));
     assert!(matches!(e.phase(), Phase::Streaming));
     e
@@ -2030,4 +2065,30 @@ fn import_objects_over_empty_card_downloads_nothing() {
         vec![0],
         "forEach over an empty card is a no-op",
     );
+}
+
+#[test]
+fn gfx100ii_initiate_open_capture_requires_two_parameters() {
+    let mut e = engine();
+    assert_ok(&e.on_operation(&req(0x1002, 1, vec![1]), None));
+    write_u16(&mut e, 2, 0xdf01, 0x16);
+    assert_eq!(e.phase(), Phase::LiveView);
+    assert!(!e.channel_ready(camera_config::SocketRole::Event));
+    assert!(!e.channel_ready(camera_config::SocketRole::LiveView));
+
+    for (tid, params) in [(3, vec![]), (4, vec![0])] {
+        assert_eq!(
+            response_code(&e.on_operation(&req(0x101c, tid, params.clone()), None)),
+            ptp_core::codes::resp::PARAMETER_NOT_SUPPORTED,
+            "0x101c with params {params:?} must return ParameterNotSupported",
+        );
+        assert_eq!(e.phase(), Phase::LiveView);
+        assert!(!e.channel_ready(camera_config::SocketRole::Event));
+        assert!(!e.channel_ready(camera_config::SocketRole::LiveView));
+    }
+
+    assert_ok(&e.on_operation(&req(0x101c, 5, vec![0, 0]), None));
+    assert_eq!(e.phase(), Phase::Streaming);
+    assert!(e.channel_ready(camera_config::SocketRole::Event));
+    assert!(e.channel_ready(camera_config::SocketRole::LiveView));
 }

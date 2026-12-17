@@ -1631,6 +1631,7 @@ enum PropertyTransitionTerminal
 enum PropertyValueDecoderInfo
   case Integer(min: Option<i64>, max: Option<i64>)
   case ShutterSpeed(fraction_mask: i64, scale: i64)
+  case FNumber(scale: i64)
 
 enum PtpDataOutputSinkError error
   case Failed(detail: String)
