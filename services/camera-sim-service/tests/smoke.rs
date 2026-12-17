@@ -1190,7 +1190,7 @@ fn gfx_app_descriptor_snapshots_follow_the_stills_video_selector() {
 
     assert_snapshot(&mut stream, 4, &stills);
     assert_snapshot(&mut stream, 5, &stills);
-    write_frame(&mut stream, &op(0x101c, 6, vec![]));
+    write_frame(&mut stream, &op(0x101c, 6, vec![0, 0]));
     read_ok(&mut stream);
     assert_snapshot(&mut stream, 7, &stills);
     set_prop(&mut stream, 8, 0xd246, &[1]);
@@ -1249,7 +1249,7 @@ fn service_delivers_gfx_stills_postview_and_autofocus_on_event_socket() {
     write_frame(&mut s, &op(0x1002, 1, vec![1]));
     read_ok(&mut s);
     set_prop(&mut s, 2, 0xdf01, &0x16u16.to_le_bytes());
-    write_frame(&mut s, &op(0x101c, 3, vec![]));
+    write_frame(&mut s, &op(0x101c, 3, vec![0, 0]));
     read_ok(&mut s);
 
     let mut evt = TcpStream::connect(event_addr).unwrap();
@@ -1426,7 +1426,7 @@ async fn service_terminates_gfx_app_postview() {
         ));
         open_session(&mut cmd);
         set_prop(&mut cmd, 2, 0xdf01, &0x16u16.to_le_bytes());
-        write_frame(&mut cmd, &op(code::INITIATE_OPEN_CAPTURE, 3, vec![]));
+        write_frame(&mut cmd, &op(code::INITIATE_OPEN_CAPTURE, 3, vec![0, 0]));
         read_ok(&mut cmd);
         let mut evt = TcpStream::connect(event_addr).unwrap();
         evt.set_read_timeout(timeout).unwrap();
@@ -1451,7 +1451,7 @@ async fn service_terminates_gfx_app_postview() {
         read_ok(&mut cmd);
 
         // Re-enter streaming to check the read with postview enabled again.
-        write_frame(&mut cmd, &op(code::INITIATE_OPEN_CAPTURE, 9, vec![]));
+        write_frame(&mut cmd, &op(code::INITIATE_OPEN_CAPTURE, 9, vec![0, 0]));
         read_ok(&mut cmd);
         write_frame(&mut cmd, &op(0x9022, 10, vec![]));
         assert!(matches!(
@@ -2465,7 +2465,7 @@ async fn service_serves_builtin_wireless_tether_liveview() {
 
         set_prop(&mut cmd, 7, 0xd1bc, &2u16.to_le_bytes());
         write_frame(&mut cmd, &op(code::INITIATE_OPEN_CAPTURE, 8, vec![]));
-        assert_eq!(read_response_code(&mut cmd), resp::GENERAL_ERROR);
+        assert_eq!(read_response_code(&mut cmd), resp::PARAMETER_NOT_SUPPORTED);
         write_frame(&mut cmd, &op(code::INITIATE_OPEN_CAPTURE, 9, vec![0, 0]));
         read_ok(&mut cmd);
 
@@ -3541,7 +3541,7 @@ connections:
           - { setProp: "0xdf01", value: 22 }
           - { openChannel: event }
           - { openChannel: liveView }
-          - { sendOp: "0x101c" }
+          - { sendOp: "0x101c", params: [0, 0] }
 modes:
   shooting/stills:
     detect: { prop: "0xdf01", eq: 22 }
@@ -3603,7 +3603,7 @@ properties:
         "misordered live-view openChannel must observe a TCP refusal"
     );
 
-    write_frame(&mut command, &op(0x101c, 3, vec![]));
+    write_frame(&mut command, &op(0x101c, 3, vec![0, 0]));
     read_ok(&mut command);
     assert!(TcpStream::connect(event_addr).is_ok());
     assert!(TcpStream::connect(liveview_addr).is_ok());
@@ -3636,7 +3636,7 @@ properties:
     assert!(TcpStream::connect(event_addr).is_err());
     assert!(TcpStream::connect(liveview_addr).is_err());
 
-    write_frame(&mut command, &op(0x101c, 7, vec![]));
+    write_frame(&mut command, &op(0x101c, 7, vec![0, 0]));
     read_ok(&mut command);
     assert!(TcpStream::connect(event_addr).is_ok());
     assert!(TcpStream::connect(liveview_addr).is_ok());
@@ -3700,7 +3700,7 @@ where
         let mut cmd = connect_ptpip(command_addr, "push-timing");
         open_session(&mut cmd);
         set_prop(&mut cmd, 2, 0xdf01, &0x16u16.to_le_bytes());
-        write_frame(&mut cmd, &op(code::INITIATE_OPEN_CAPTURE, 3, vec![]));
+        write_frame(&mut cmd, &op(code::INITIATE_OPEN_CAPTURE, 3, vec![0, 0]));
         read_ok(&mut cmd);
 
         let mut stream = TcpStream::connect(liveview_addr).unwrap();
@@ -3829,7 +3829,7 @@ connections:
       - to: shooting/stills
         steps:
           - { setProp: "0xdf01", value: 22 }
-          - { sendOp: "0x101c" }
+          - { sendOp: "0x101c", params: [0, 0] }
           - { openChannel: event }
           - { openChannel: liveView }
 modes:
@@ -3901,7 +3901,7 @@ properties:
     read_ok(&mut s);
 
     // InitiateOpenCapture -> Phase::Streaming
-    write_frame(&mut s, &op(0x101c, 3, vec![]));
+    write_frame(&mut s, &op(0x101c, 3, vec![0, 0]));
     read_ok(&mut s);
 
     let mut lv = TcpStream::connect(liveview_addr).unwrap();
@@ -5597,5 +5597,110 @@ fn startup_state_file_enters_a_declared_state() {
     with_states_service(Some(overlay), |command, control| {
         assert_eq!(active_states(control), serde_json::json!(["slotEmpty"]));
         assert_eq!(vendor_begin_response(command, "startup"), 0x2019);
+    });
+}
+
+#[test]
+fn initiate_open_capture_rejects_wrong_parameter_count_over_ptpip() {
+    let _tmp_card = tmp_card();
+    let root = _tmp_card.path().to_path_buf();
+    let manifest = r#"
+schema: camera-config/v1
+camera: { manufacturer: TESTCO, model: TM1, firmware: "1" }
+connections:
+  app:
+    kind: ptpip-app
+    initShape: app82
+    liveViewDelivery: { kind: stream }
+    commandFraming: compressed
+    eventFraming: usb
+    bindings:
+      command: 55740
+      event: { port: 55741, availableAfter: { operation: "0x101c" } }
+      liveView: { port: 55742, availableAfter: { operation: "0x101c" } }
+    entries:
+      - to: shooting/stills
+        steps:
+          - { setProp: "0xdf01", value: 22 }
+          - { sendOp: "0x101c", params: [0, 0] }
+          - { openChannel: event }
+          - { openChannel: liveView }
+modes:
+  shooting/stills:
+    detect: { prop: "0xdf01", eq: 22 }
+    phase: liveView
+operations:
+  "0x1002": { name: OpenSession, connections: [app] }
+  "0x101c": { name: InitiateOpenCapture, connections: [app] }
+properties:
+  "0xdf01": { name: functionMode, type: u16, access: readWrite }
+"#;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (command_addr, event_addr, liveview_addr, shutdown_tx, handle) = rt.block_on(async {
+        let server = Server::bind(Config {
+            instance_id: "test".into(),
+            profile: "fuji/gfx100ii".into(),
+            connection: "app".into(),
+            manifest_yaml: manifest.into(),
+            media_root: root.clone(),
+            command_bind: Some("127.0.0.1:0".parse().unwrap()),
+            liveview_bind: Some("127.0.0.1:0".parse().unwrap()),
+            event_bind: Some("127.0.0.1:0".parse().unwrap()),
+            knock_bind: None,
+            pcss_init_fails: 0,
+            pcss_shutter_enqueue_count: 0,
+            control_bind: "127.0.0.1:0".parse().unwrap(),
+            liveview_dir: None,
+            state_callback: None,
+        })
+        .await
+        .unwrap();
+        let command = server.command_addr();
+        let event = server.event_addr_opt().unwrap();
+        let liveview = server.liveview_addr_opt().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move { server.run(rx).await });
+        (command, event, liveview, tx, task)
+    });
+
+    let mut command = TcpStream::connect(command_addr).unwrap();
+    write_frame(&mut command, &app_init_frame(0, "param-count"));
+    assert!(matches!(
+        PtpIpPacket::decode(&read_frame(&mut command)).unwrap(),
+        PtpIpPacket::InitCommandAck(_)
+    ));
+    write_frame(&mut command, &op(0x1002, 1, vec![1]));
+    read_ok(&mut command);
+    write_frame(&mut command, &op(0x1016, 2, vec![0xdf01]));
+    write_set_prop_data(&mut command, 2, &22u16.to_le_bytes());
+    read_ok(&mut command);
+
+    for (tid, params) in [(3, vec![]), (4, vec![0]), (5, vec![0, 0, 0])] {
+        write_frame(&mut command, &op(0x101c, tid, params.clone()));
+        assert_eq!(
+            read_response_code(&mut command),
+            ptp_core::codes::resp::PARAMETER_NOT_SUPPORTED,
+            "0x101c with params {params:?} must return ParameterNotSupported",
+        );
+        assert!(
+            TcpStream::connect(event_addr).is_err(),
+            "rejected 0x101c must not open the event channel",
+        );
+        assert!(
+            TcpStream::connect(liveview_addr).is_err(),
+            "rejected 0x101c must not open the live-view channel",
+        );
+    }
+
+    write_frame(&mut command, &op(0x101c, 6, vec![0, 0]));
+    read_ok(&mut command);
+    assert!(TcpStream::connect(event_addr).is_ok());
+    assert!(TcpStream::connect(liveview_addr).is_ok());
+
+    drop(command);
+    rt.block_on(async {
+        let _ = shutdown_tx.send(());
+        let _ = handle.await;
     });
 }
