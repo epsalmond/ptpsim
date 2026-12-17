@@ -3618,6 +3618,10 @@ properties:
       '710': F7.1
       '800': F8.0
       '900': F9.0
+    valueEncoding:
+      decoder:
+        kind: fNumber
+        scale: 100
     evidence:
     - docLiveControls
     - wireTether
@@ -4097,6 +4101,7 @@ properties:
     evidence:
     - docLiveControls
     - wireTether
+    - wireD212Heterogeneous20260719
     observedScopes:
     - connection: app
       mode: shooting/stills
@@ -11235,6 +11240,12 @@ properties:
         scale: 1000
     evidence:
     - docLiveControls
+    dispositions:
+    - evidence:
+      - docLiveControls
+      connections:
+      - app
+      disposition: descriptorUnsupported
     observedScopes:
     - connection: app
       mode: shooting/stills

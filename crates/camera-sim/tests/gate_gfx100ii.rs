@@ -938,6 +938,41 @@ fn believable_enumeration_from_the_rich_manifest() {
 }
 
 #[test]
+fn app_shutter_speed_ex_descriptor_is_unsupported_while_readback_works() {
+    let mut e = engine();
+    assert_ok(&e.on_operation(&req(0x1002, 1, vec![1]), None));
+
+    match e.on_operation(&req(0x1014, 2, vec![0xd240]), None) {
+        Reply::Response(response) => assert_eq!(
+            response.code,
+            ptp_core::codes::resp::DEVICE_PROP_NOT_SUPPORTED,
+            "0xd240 GetDevicePropDesc must return DevicePropNotSupported on app"
+        ),
+        other => panic!("expected DevicePropNotSupported response, got {other:?}"),
+    }
+
+    assert_eq!(read_u32(&mut e, 3, 0xd240), 0x8001_e848);
+    let d212 = data_of(e.on_operation(&req(0x1015, 4, vec![0xd212]), None));
+    let records = decode_record_stream(&d212);
+    assert_eq!(
+        records.iter().find(|(member, _)| *member == 0xd240),
+        Some(&(0xd240, 0x8001_e848)),
+        "0xd212 still carries 0xd240 live readback on app"
+    );
+
+    let mut tether = engine();
+    tether.bind_connection("wireless-tether");
+    assert_ok(&tether.on_operation(&req(0x1002, 1, vec![1]), None));
+    let desc = data_of(tether.on_operation(&req(0x1014, 2, vec![0xd240]), None));
+    let mut r = Reader::new(&desc);
+    assert_eq!(
+        r.u16().unwrap(),
+        0xd240,
+        "GetDevicePropDesc(0xd240) remains available on wireless-tether"
+    );
+}
+
+#[test]
 fn gate3_image_import_choreography_runs_from_the_manifest() {
     let m = consolidated();
     let app = &m.connections["app"];
