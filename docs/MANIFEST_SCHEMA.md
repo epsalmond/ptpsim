@@ -1078,10 +1078,11 @@ separate:
   `integer` formats a bounded integer directly. `shutterSpeed` formats a flagged
   scaled denominator as `1/N` and an unflagged scaled value as seconds followed
   by `"`. `fNumber` formats a positive scaled value with `scale` as `F` followed
-  by a decimal f-number: values below 10 keep at least one decimal place
-  (`F2.0`, `F3.6`, `F9.0`), values at or above 10 omit `.0` (`F10`, `F11`,
-  `F32`), and non-zero fractional digits drop trailing zeros. Exact `valueRows`
-  and `labels` remain authoritative.
+  by a decimal f-number: `scale` must be a power of ten (such as `10`, `100`, or
+  `1000`), and non-power-of-ten scales do not decode. Values below 10 keep at
+  least one decimal place (`F2.0`, `F3.6`, `F9.0`), values at or above 10 omit
+  `.0` (`F10`, `F11`, `F32`), and non-zero fractional digits drop trailing
+  zeros. Exact `valueRows` and `labels` remain authoritative.
 - `structuredText`: an optional grammar for a PTP `STR` property with a
   delimiter and ordered named fields. The first scalar kind is
   `signedInteger`; the FFI encoder validates field count and shape but does not

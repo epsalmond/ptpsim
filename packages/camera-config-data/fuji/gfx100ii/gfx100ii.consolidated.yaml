@@ -45,6 +45,10 @@ evidence:
     kind: doc
     path: docs/TRANSPORTS.md#xlv
     date: ''
+  fieldAppShutterDescriptorEmpty20261216:
+    kind: doc
+    path: evidence/APP_SHUTTER_DESCRIPTOR_EMPTY_20261216.md
+    date: 2026-12-16
   fieldImageImportSlot1Empty20260718:
     kind: doc
     path: evidence/IMAGE_IMPORT_EMPTY_SLOT_20260718.md
@@ -11242,7 +11246,7 @@ properties:
     - docLiveControls
     dispositions:
     - evidence:
-      - docLiveControls
+      - fieldAppShutterDescriptorEmpty20261216
       connections:
       - app
       disposition: descriptorUnsupported
