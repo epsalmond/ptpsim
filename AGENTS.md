@@ -6,6 +6,8 @@ takes precedence on anything ptpsim-specific.
 
 If `.local/AGENTS.md` exists and is readable, read it after this file.
 
+@.local/AGENTS.md
+
 ## What ptpsim is
 
 A scriptable, OSS camera-protocol simulator (PTP/IP responder). One generic
