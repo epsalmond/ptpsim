@@ -1313,11 +1313,8 @@ properties:
   # DevicePropDesc parser plus the [live] 0xD212 readback. Set via the 0x902c
   # step (not a value write). Width override documented in the #53
   # property-width-audit OVERRIDES. On `app`, real hardware returns 0x2001 with
-  # a 0-byte payload to direct GetDevicePropDesc(0xd240) (#654); descriptors
-  # arrive via 0x902B and live readback arrives via 0xd212. Using
-  # `descriptorUnsupported` (`0x200a` in camera-sim) is a deliberate simulator
-  # approximation so FFI consumers skip the request until #656 models 0x2001
-  # empty-payload descriptor responses.
+  # a 0-byte payload to direct GetDevicePropDesc(0xd240) (#654, #656);
+  # descriptors arrive via 0x902B and live readback arrives via 0xd212.
   "0xd240":
     name: shutterSpeedEx
     ptpName: ShutterSpeedEx
@@ -1327,7 +1324,7 @@ properties:
     controls: { app: { setMethod: vendorStep, operation: "0x902c", readback: "0xd212" } }
     valueEncoding: { decoder: { kind: shutterSpeed, fractionMask: 2147483648, scale: 1000 } }
     dispositions:
-      - disposition: descriptorUnsupported
+      - disposition: descriptorEmptyPayload
         connections: [app]
         evidence: [fieldAppShutterDescriptorEmpty20261216]
     evidence: [docLiveControls]

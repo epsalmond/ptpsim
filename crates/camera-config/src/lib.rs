@@ -1082,7 +1082,8 @@ fn require_valid_property_dispositions(
             }
             PropertyDispositionKind::Valueless
             | PropertyDispositionKind::SilentRefusal
-            | PropertyDispositionKind::DescriptorUnsupported => {
+            | PropertyDispositionKind::DescriptorUnsupported
+            | PropertyDispositionKind::DescriptorEmptyPayload => {
                 if disposition.response_code.is_some() {
                     return Err(ManifestError::Contract(format!(
                         "{path} responseCode is valid only for directReadRefused"

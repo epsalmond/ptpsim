@@ -73,15 +73,26 @@ fn algorithmic_aperture_decode_matches_all_static_labels_and_covers_unlisted_sto
 }
 
 #[test]
-fn shutter_speed_ex_descriptor_is_unsupported_only_on_app() {
+fn shutter_speed_ex_descriptor_is_empty_payload_only_on_app() {
     let m = consolidated();
     let shutter = m.property(0xd240).expect("0xd240 property exists");
     let empty = camera_config::PropView::new();
-    assert!(shutter.is_descriptor_unsupported("app", None, &empty));
-    assert!(shutter.is_descriptor_unsupported("app", Some("shooting/stills"), &empty));
-    assert!(shutter.is_descriptor_unsupported("app", Some("shooting/video"), &empty));
-    assert!(!shutter.is_descriptor_unsupported("wireless-tether", Some("shooting/stills"), &empty));
-    assert!(!shutter.is_descriptor_unsupported("usb", Some("shooting/stills"), &empty));
+    for mode in [None, Some("shooting/stills"), Some("shooting/video")] {
+        assert_eq!(
+            shutter.descriptor_disposition("app", mode, &empty),
+            Some(camera_config::PropertyDispositionKind::DescriptorEmptyPayload)
+        );
+        assert!(shutter.is_descriptor_unsupported("app", mode, &empty));
+        assert!(shutter.is_descriptor_empty_payload("app", mode, &empty));
+    }
+    for conn in ["wireless-tether", "usb"] {
+        assert_eq!(
+            shutter.descriptor_disposition(conn, Some("shooting/stills"), &empty),
+            None
+        );
+        assert!(!shutter.is_descriptor_unsupported(conn, Some("shooting/stills"), &empty));
+        assert!(!shutter.is_descriptor_empty_payload(conn, Some("shooting/stills"), &empty));
+    }
 }
 
 #[test]

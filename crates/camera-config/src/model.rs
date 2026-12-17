@@ -475,6 +475,11 @@ pub enum PropertyDispositionKind {
     /// reads, writes, DeviceInfo, and record streams remain unaffected.
     #[serde(rename = "descriptorUnsupported")]
     DescriptorUnsupported,
+    /// GetDevicePropDesc returns OK (0x2001) with a 0-byte data payload in this
+    /// scope instead of a parseable DevicePropDesc dataset. Direct reads,
+    /// writes, DeviceInfo, and record streams remain unaffected.
+    #[serde(rename = "descriptorEmptyPayload")]
+    DescriptorEmptyPayload,
     /// Direct GetDevicePropValue returns the declared non-OK `responseCode` in
     /// this scope. Writes, DeviceInfo, and record streams remain unaffected.
     #[serde(rename = "directReadRefused")]

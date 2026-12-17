@@ -1617,6 +1617,7 @@ enum PropertyDispositionKind
   case Valueless
   case SilentRefusal
   case DescriptorUnsupported
+  case DescriptorEmptyPayload
   case DirectReadRefused
 
 enum PropertyKind

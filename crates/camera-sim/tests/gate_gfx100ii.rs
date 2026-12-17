@@ -938,21 +938,36 @@ fn believable_enumeration_from_the_rich_manifest() {
 }
 
 #[test]
-fn app_shutter_speed_ex_descriptor_is_unsupported_while_readback_works() {
+fn app_shutter_speed_ex_descriptor_returns_empty_ok_while_readback_works() {
     let mut e = engine();
     assert_ok(&e.on_operation(&req(0x1002, 1, vec![1]), None));
 
     match e.on_operation(&req(0x1014, 2, vec![0xd240]), None) {
-        Reply::Response(response) => assert_eq!(
-            response.code,
-            ptp_core::codes::resp::DEVICE_PROP_NOT_SUPPORTED,
-            "0xd240 GetDevicePropDesc must return DevicePropNotSupported on app"
-        ),
-        other => panic!("expected DevicePropNotSupported response, got {other:?}"),
+        Reply::Data { data, response } => {
+            assert_eq!(
+                response.code,
+                ptp_core::codes::resp::OK,
+                "0xd240 GetDevicePropDesc must return OK (0x2001) on app"
+            );
+            assert!(
+                data.is_empty(),
+                "0xd240 GetDevicePropDesc must return a 0-byte payload on app, got {} bytes",
+                data.len()
+            );
+        }
+        other => panic!("expected OK Reply::Data with empty payload, got {other:?}"),
     }
 
-    assert_eq!(read_u32(&mut e, 3, 0xd240), 0x8001_e848);
-    let d212 = data_of(e.on_operation(&req(0x1015, 4, vec![0xd212]), None));
+    let shutter_desc = data_of(e.on_operation(&req(0x1014, 3, vec![0x500d]), None));
+    let mut shutter_reader = Reader::new(&shutter_desc);
+    assert_eq!(
+        shutter_reader.u16().unwrap(),
+        0x500d,
+        "GetDevicePropDesc(0x500d) still returns a normal descriptor on app"
+    );
+
+    assert_eq!(read_u32(&mut e, 4, 0xd240), 0x8001_e848);
+    let d212 = data_of(e.on_operation(&req(0x1015, 5, vec![0xd212]), None));
     let records = decode_record_stream(&d212);
     assert_eq!(
         records.iter().find(|(member, _)| *member == 0xd240),

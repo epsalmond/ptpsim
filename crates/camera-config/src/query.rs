@@ -259,24 +259,57 @@ impl Property {
         })
     }
 
-    /// Whether `GetDevicePropDesc` is unsupported for this property in the given scope.
+    /// Matching descriptor disposition (`DescriptorUnsupported` or
+    /// `DescriptorEmptyPayload`) for `GetDevicePropDesc` in the given scope.
+    ///
+    /// When multiple descriptor dispositions match the same scope, the first
+    /// matching entry in declaration order wins.
+    pub fn descriptor_disposition(
+        &self,
+        connection: &str,
+        mode: Option<&str>,
+        observed: &PropView,
+    ) -> Option<crate::model::PropertyDispositionKind> {
+        self.dispositions.iter().find_map(|d| {
+            (matches!(
+                d.disposition,
+                crate::model::PropertyDispositionKind::DescriptorUnsupported
+                    | crate::model::PropertyDispositionKind::DescriptorEmptyPayload
+            ) && disposition_scope_matches(
+                &d.connections,
+                &d.modes,
+                &d.when,
+                connection,
+                mode,
+                observed,
+            ))
+            .then_some(d.disposition)
+        })
+    }
+
+    /// Whether direct `GetDevicePropDesc` yields no usable descriptor for this
+    /// property in the given scope (either `DescriptorUnsupported` or
+    /// `DescriptorEmptyPayload`).
     pub fn is_descriptor_unsupported(
         &self,
         connection: &str,
         mode: Option<&str>,
         observed: &PropView,
     ) -> bool {
-        self.dispositions.iter().any(|d| {
-            d.disposition == crate::model::PropertyDispositionKind::DescriptorUnsupported
-                && disposition_scope_matches(
-                    &d.connections,
-                    &d.modes,
-                    &d.when,
-                    connection,
-                    mode,
-                    observed,
-                )
-        })
+        self.descriptor_disposition(connection, mode, observed)
+            .is_some()
+    }
+
+    /// Whether `GetDevicePropDesc` returns OK (0x2001) with a 0-byte payload
+    /// for this property in the given scope.
+    pub fn is_descriptor_empty_payload(
+        &self,
+        connection: &str,
+        mode: Option<&str>,
+        observed: &PropView,
+    ) -> bool {
+        self.descriptor_disposition(connection, mode, observed)
+            == Some(crate::model::PropertyDispositionKind::DescriptorEmptyPayload)
     }
 
     /// Non-OK response code when direct `GetDevicePropValue` is refused in the given scope.

@@ -3,7 +3,7 @@
 This public reduction records what a GFX100 II returned to direct
 `GetDevicePropDesc` (`0x1014`) for `0xD240` (`shutterSpeedEx`) on the
 smartphone-app PTP/IP persona (`app`). It backs the `app`
-`descriptorUnsupported` disposition on `0xD240` in `../gfx100ii.yaml`. The
+`descriptorEmptyPayload` disposition on `0xD240` in `../gfx100ii.yaml`. The
 source is the field observation in ptpsim issue #654. This reduction contains
 no capture location, device identity, or consumer identifier.
 
@@ -32,10 +32,9 @@ One GFX100 II body was observed in one live-view session on 2026-12-16:
   unaffected by this observation; those connections retain `0xD240`
   descriptors.
 
-## Simulator approximation
+## Simulator behavior
 
-`descriptorUnsupported` causes `camera-sim` to return
-`DevicePropNotSupported` (`0x200a`) for `GetDevicePropDesc(0xD240)` on `app`.
-This is a deliberate approximation so FFI consumers skip direct
-`GetDevicePropDesc(0xD240)` on `app`. Modeling the exact `0x2001` 0-byte
-payload wire response in `camera-sim` is tracked in ptpsim issue #656.
+`descriptorEmptyPayload` causes `camera-sim` to return `0x2001` (OK) with a
+0-byte data phase for `GetDevicePropDesc(0xD240)` on `app`, matching the
+observed hardware reply while signaling to FFI consumers that direct
+`GetDevicePropDesc(0xD240)` yields no parseable descriptor.

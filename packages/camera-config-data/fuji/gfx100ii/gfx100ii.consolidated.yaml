@@ -11249,7 +11249,7 @@ properties:
       - fieldAppShutterDescriptorEmpty20261216
       connections:
       - app
-      disposition: descriptorUnsupported
+      disposition: descriptorEmptyPayload
     observedScopes:
     - connection: app
       mode: shooting/stills

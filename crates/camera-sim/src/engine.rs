@@ -10,7 +10,8 @@ use camera_config::{
     parse_hex_bytes, parse_hex_code, ActionArgumentValue, ActionVerb, CameraInitiatedMetadataPhase,
     CameraManifest, ConnectionLifecycleSnapshot, ConnectionLifecycleTraceEvent,
     ConnectionLifecycleTracker, ConnectionLifecycleTransition, FeatureMode, FeatureState,
-    LifecycleEvidence, LiveViewDeliveryKind, PropertyTransitionTerminal, ResponderMutation,
+    LifecycleEvidence, LiveViewDeliveryKind, PropertyDispositionKind, PropertyTransitionTerminal,
+    ResponderMutation,
 };
 use camera_media_store::{ByteSource, MediaStore, ObjectQuery, SIZE_CEILING};
 use ptp_core::codes::{op, resp};
@@ -1337,9 +1338,17 @@ impl Engine {
                 if let Some(reply) = self.property_gate_reply(code) {
                     return reply;
                 }
-                if self.property_is_valueless(code) || self.property_descriptor_is_unsupported(code)
-                {
+                if self.property_is_valueless(code) {
                     return Self::err(tid, resp::DEVICE_PROP_NOT_SUPPORTED);
+                }
+                match self.property_descriptor_disposition(code) {
+                    Some(PropertyDispositionKind::DescriptorUnsupported) => {
+                        return Self::err(tid, resp::DEVICE_PROP_NOT_SUPPORTED);
+                    }
+                    Some(PropertyDispositionKind::DescriptorEmptyPayload) => {
+                        return Self::data(tid, Vec::new());
+                    }
+                    _ => {}
                 }
                 if self.operation_availability_error(code).is_some() {
                     return Self::err(tid, resp::DEVICE_PROP_NOT_SUPPORTED);
@@ -2024,15 +2033,13 @@ impl Engine {
         prop.is_write_silent_refusal(&self.connection, self.disposition_mode(), &observed)
     }
 
-    fn property_descriptor_is_unsupported(&self, code: u16) -> bool {
-        let Some(prop) = self.manifest.property(code) else {
-            return false;
-        };
+    fn property_descriptor_disposition(&self, code: u16) -> Option<PropertyDispositionKind> {
+        let prop = self.manifest.property(code)?;
         if prop.dispositions.is_empty() {
-            return false;
+            return None;
         }
         let observed = self.observed_view();
-        prop.is_descriptor_unsupported(&self.connection, self.disposition_mode(), &observed)
+        prop.descriptor_disposition(&self.connection, self.disposition_mode(), &observed)
     }
 
     fn property_direct_read_refusal(&self, code: u16) -> Option<u16> {
@@ -4890,5 +4897,91 @@ operations:
             &engine.on_operation(&req(0x9050, 7, vec![1]), None)
         ));
         assert_eq!(poll(&mut engine, 0x5007, 8), 5);
+    }
+
+    #[test]
+    fn descriptor_empty_payload_returns_ok_empty_data_and_respects_precedence() {
+        let manifest = CameraManifest::from_yaml(
+            r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: Test, firmware: "1" }
+connections:
+  app: {}
+  usb: {}
+gates:
+  bootstrap: {}
+properties:
+  "0x500e": { name: exposureProgram, type: u16, access: readWrite, initialValue: 1 }
+  "0xd240":
+    name: shutterSpeedEx
+    type: u32
+    access: readWrite
+    initialValue: 42
+    dispositions:
+      - disposition: descriptorEmptyPayload
+        connections: [app]
+      - disposition: valueless
+        connections: [app]
+        when: { prop: "0x500e", eq: 3 }
+  "0xd620":
+    name: gatedEmptyDesc
+    type: u32
+    access: readOnly
+    initialValue: 7
+    requiresGate: { name: bootstrap, failure: noResponse }
+    dispositions:
+      - disposition: descriptorEmptyPayload
+"#,
+        )
+        .unwrap();
+
+        let mut app_engine = Engine::new(manifest.clone(), empty_store());
+        app_engine.bind_connection("app");
+        assert_ok_open(&mut app_engine);
+
+        // Matching descriptorEmptyPayload returns 0x2001 OK with a 0-byte data phase.
+        match app_engine.on_operation(&req(op::GET_DEVICE_PROP_DESC, 2, vec![0xd240]), None) {
+            Reply::Data { data, response } => {
+                assert_eq!(response.code, resp::OK);
+                assert!(data.is_empty());
+            }
+            other => panic!("expected OK Reply::Data with empty payload, got {other:?}"),
+        }
+        // Direct value read remains unaffected.
+        assert_eq!(poll(&mut app_engine, 0xd240, 3), 42);
+
+        // Unsatisfied wire gate outranks descriptorEmptyPayload.
+        assert!(matches!(
+            app_engine.on_operation(&req(op::GET_DEVICE_PROP_DESC, 4, vec![0xd620]), None),
+            Reply::NoResponse
+        ));
+
+        // Valueless outranks descriptorEmptyPayload when its predicate matches.
+        let mut w = ptp_core::Writer::new();
+        ptp_core::dataset::PropValue::U16(3).encode(&mut w).unwrap();
+        let payload = w.into_vec();
+        assert!(reply_is_ok(&app_engine.on_operation(
+            &req(op::SET_DEVICE_PROP_VALUE, 5, vec![0x500e]),
+            Some(&payload)
+        )));
+        assert_eq!(
+            response_code_of(
+                app_engine.on_operation(&req(op::GET_DEVICE_PROP_DESC, 6, vec![0xd240]), None)
+            ),
+            resp::DEVICE_PROP_NOT_SUPPORTED
+        );
+
+        // Non-matching connection returns the normal descriptor.
+        let mut usb_engine = Engine::new(manifest, empty_store());
+        usb_engine.bind_connection("usb");
+        assert_ok_open(&mut usb_engine);
+        match usb_engine.on_operation(&req(op::GET_DEVICE_PROP_DESC, 2, vec![0xd240]), None) {
+            Reply::Data { data, response } => {
+                assert_eq!(response.code, resp::OK);
+                let mut reader = ptp_core::Reader::new(&data);
+                assert_eq!(reader.u16().unwrap(), 0xd240);
+            }
+            other => panic!("expected full DevicePropDesc on usb, got {other:?}"),
+        }
     }
 }
