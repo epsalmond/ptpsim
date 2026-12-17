@@ -780,11 +780,15 @@ standard PTP/IP `StartData`/`EndData` sequence, and races every pending
 transport call against that clock. An ordinary step has a 60-second aggregate
 budget in addition to the 10-second per-call backstop. Wire-operation steps
 declaring `timeoutMs` override the 10-second per-call backstop and scale their
-leaf or enclosing composite step deadline accordingly; `awaitUntil.timeoutMs`
-is its own aggregate budget. A deadline drops the losing foreign future;
-cancelling the whole exported future does the same. Socket reads may therefore
-remain pending indefinitely: consumers must not add a second semantic timeout
-or retry policy around them.
+leaf or enclosing composite step deadline accordingly. `awaitUntil.timeoutMs`
+gates starting new polls and `onEach` steps, and bounds event waits and
+inter-poll sleeps; an already in-flight command-channel poll or `onEach` step
+finishes under its own per-op or step deadline so no command reply is orphaned,
+succeeds if its final reply satisfies `until`, and adds single-step overrun
+headroom to enclosing composite budgets. When a deadline wins a race or the
+caller cancels the whole exported future, the losing foreign future is dropped.
+Socket reads may therefore remain pending indefinitely: consumers must not add a
+second semantic timeout or retry policy around them.
 
 After command initialization, call `open_ptp_ip_session` on the held command
 lane before ordinary transactions. Rust uses the manifest's command framing and
