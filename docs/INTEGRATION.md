@@ -68,9 +68,9 @@ A single `ConfigStore`, built once from the bundled manifest YAML, then queried:
 | `connection_transition(fromConnection, targetConnection, targetMode?)` | a mode-qualified connection edge plus fixed establishment bindings. legacy manufacturer app uses this to expose each feature's `launchMode` without app-side vendor literals. When the manifest gates the edge, `ConnectionEstablishmentInfo.requires` carries the predicate; evaluate it with `await_until_satisfied` over props you observed and take the edge only when it holds. `connection_establishment(connection)` returns the same record with `requires` empty; only mode-qualified transitions are gated. |
 | `connection_init_with_runtime(connection, runtimeScope)` / `connection_init_identity_with_runtime(connection, runtimeScope)` | resolve a manifest-owned reference app, legacy manufacturer app, or canonical `standardPtpIp` InitCommandRequest, or the shape-independent initiator GUID/friendly name. legacy manufacturer app additionally consumes the route-selected local IPv4 runtime value. Normalize the raw host name once with `normalize_client_name`, store that result in the shared `terminalName` runtime slot used during pairing, and use the identity query for PCSS and other layouts; do not reinterpret a returned packet. |
 | `connection_expected_responder_guid(connection)` | fixed responder identity required by init shapes that authenticate the camera acknowledgment. Pass it to `validate_legacy_app_init_ack`; an empty or mismatched GUID is a hard init failure. |
-| `connection_init_retry_policy(connection)` | typed InitFail retry limit, backoff, and selected u32 reason codes. Retry only listed reasons on the same socket; transport failures and unlisted reasons escape that retry loop. On auto PCSS only, first-Init transport unavailability may separately select the one manifest-authorized outer rendezvous recovery. |
+| `connection_init_retry_policy(connection)` | typed InitFail retry limit, backoff, and selected u32 reason codes. Retry only listed reasons on the same socket; transport failures and unlisted reasons escape that retry loop. On PCSS establishment, first-Init transport unavailability may separately select the one manifest-authorized outer unicast rendezvous recovery. |
 | `pcss_rendezvous(connection)` + `build_pcss_discovery` / `parse_pcss_notify` / `build_pcss_callback_ack` / `build_pcss_init` | typed discovery-target, callback/knock, expected camera identity, and retry policy plus byte-exact PCSS packet codecs. The host supplies the route-selected local IPv4 address, initiator GUID, and friendly name. The camera may keep its callback TCP socket open: stop after receiving the rendezvous record's exact manifest-rendered terminator bytes, including the final CRLF, then pass the accumulated payload to `parse_pcss_notify`. `NOTIFY` supplies the camera address and command port; neither is inferred from a captured default. When the rendezvous record supplies `camera_name`, match it to the parsed typed `CAMERANAME` before acknowledging the callback or opening the command endpoint. |
-| `run_pcss_auto_establishment` / `run_pcss_known_address_establishment` | Rust-owned PCSS discovery and establishment. Auto-discovery uses the first recognized broadcast callback directly; when manifest policy permits, an unavailable command endpoint or first Init transport attempt triggers one fresh rendezvous to the learned address by unicast. Known-address establishment starts with explicit unicast. The host implements raw socket I/O through `PcssExecutorTransport`; `next_callback` returns a typed `PcssCallback` containing the TCP peer IPv4 and payload. |
+| `run_pcss_auto_establishment` / `run_pcss_known_address_establishment` | Rust-owned PCSS discovery and establishment. Auto-discovery uses the first recognized broadcast callback directly, and known-address establishment starts with explicit unicast; when manifest policy permits, an unavailable command endpoint or first Init transport attempt triggers one fresh unicast rendezvous to that camera address. The host implements raw socket I/O through `PcssExecutorTransport` (mapping TCP EOF, connection reset, broken pipe, and write-zero failures to `TransportError::Disconnected`); `next_callback` returns a typed `PcssCallback` containing the TCP peer IPv4 and payload. |
 | `run_pcss_known_address_establishment_observed` | Known-address establishment with optional typed `PcssEstablishmentObserver` progress. |
 | `pcss_auto_callback_terminator(store)` | Complete TCP callback terminator from the same unambiguous manufacturer family policy used in auto establishment. |
 | `run_pcss_auto_establishment_observed` | Auto establishment with typed `PcssAutoEstablishmentObserver` progress for the broadcast and recovery-unicast phases. |
@@ -242,10 +242,12 @@ canonical JSON leaves so foreign bindings do not invent a second value grammar.
    `DISCOVERY` directly to a saved or manually supplied camera IPv4.
    `run_pcss_auto_establishment` first sends the same payload to the
    route-selected subnet-directed broadcast address and uses the first recognized,
-   peer-validated callback directly. It performs one fresh unicast rendezvous to
-   the learned address only when body policy permits recovery and the advertised
-   command endpoint or first Init transport attempt is unavailable. Broadcast is
-   not a prerequisite for PCSS. Both paths bind the callback listener before
+   peer-validated callback directly. Both paths perform one fresh unicast
+   rendezvous to that camera address when body policy permits recovery and the
+   advertised command endpoint or first Init transport attempt is unavailable.
+   Socket EOF, connection reset, broken pipe, and write-zero failures map to
+   `TransportError::Disconnected`. Broadcast is not a prerequisite for PCSS.
+   Both paths bind the callback listener before
    sending, require callback peer = `DSC` (and, for explicit unicast, both equal
    the requested address), parse `CAMERANAME`, `DSCPORT`, and `SERVICE`, acknowledge
    the validated callback, and connect to its `DSC:DSCPORT`. The executor retries
@@ -273,7 +275,8 @@ canonical JSON leaves so foreign bindings do not invent a second value grammar.
    command-open event follows successful TCP connect, before Init. Both carry
    the advertised command port. In automatic discovery, acceptance also
    follows model recognition, and each event identifies its broadcast or
-   recovery-unicast phase. Attempt counts start at one within each phase.
+   recovery-unicast phase. Attempt counts start at one within each rendezvous
+   round.
    The successful auto-establishment outcome supplies the camera address.
    Known-address callers already have the target used to correlate stages.
    The observer runs synchronously at each transition. Keep callbacks short

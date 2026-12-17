@@ -1514,11 +1514,11 @@ selects the command port.
 `explicitUnicast` sends the byte-identical discovery datagram directly to a
 caller-supplied camera IPv4 address on `knockPort`. In this mode the callback's
 `DSC` and TCP peer must both match that address. When
-`retryDiscoveredUnicast` is true and a subnet-broadcast callback's command
-endpoint or first Init transport attempt is unavailable, the consumer performs
-one new rendezvous round: it sends the byte-identical discovery datagram by
-unicast to the learned `DSC`, waits for a fresh validated callback, and uses
-that callback's new `DSCPORT`. It does not merely retry the old command
+`retryDiscoveredUnicast` is true and a callback's command endpoint or first
+Init transport attempt is unavailable, the consumer performs one new rendezvous
+round: it sends the byte-identical discovery datagram by unicast to the
+callback's validated `DSC`, waits for a fresh validated callback, and uses that
+callback's new `DSCPORT`. It does not merely retry the old command
 endpoint; a failed recovery round escapes normally. Protocol rejection,
 malformed input, and local/clock failures do not authorize this recovery. In
 both modes the discovery payload's `HOST` field is the route-selected local
@@ -1863,7 +1863,8 @@ and acknowledges `NOTIFY`, and connects to the returned `DSC:DSCPORT`.
 Auto-discovery performs one family-level subnet-broadcast search, recognizes the
 callback, and uses its advertised endpoint directly. When the selected body
 permits `retryDiscoveredUnicast`, an unavailable command endpoint or first Init
-transport attempt authorizes one fresh unicast rendezvous to the learned `DSC`;
+transport attempt authorizes one fresh unicast rendezvous to the validated
+`DSC` (both after auto-discovery and after known-address establishment);
 protocol rejection and malformed input do not. A saved or manually supplied
 address never depends on broadcast support.
 

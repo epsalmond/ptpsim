@@ -1,9 +1,9 @@
 //! Manifest-driven PCSS discovery and command-session establishment.
 //!
-//! A recognized subnet-broadcast callback is itself a complete rendezvous: its
-//! validated endpoint is tried directly. A manifest may authorize one fresh
-//! unicast rendezvous to the learned camera address only when that first
-//! endpoint, or the first Init socket I/O on it, is unavailable.
+//! A recognized subnet-broadcast or explicit-unicast callback is itself a
+//! complete rendezvous: its validated endpoint is tried directly. A manifest
+//! may authorize one fresh unicast rendezvous to that camera address only when
+//! the first endpoint, or the first Init socket I/O on it, is unavailable.
 
 use std::future::Future;
 use std::net::Ipv4Addr;
@@ -19,12 +19,12 @@ use crate::{ConfigStore, ConnectionActivityObserver, Recognition, TransportError
 /// Raw PCSS socket I/O supplied by the foreign host.
 ///
 /// For command connect and Init I/O, adapters map EOF, connection reset,
-/// broken pipe, and write-zero failures to [`TransportError::NotConnected`],
+/// broken pipe, and write-zero failures to [`TransportError::Disconnected`],
 /// connect refusal/unreachability to [`TransportError::ConnectFailed`], and
 /// socket deadlines to [`TransportError::Timeout`]. Local framing, validation,
 /// trace, and clock failures use [`TransportError::Failed`]. The executor uses
-/// that distinction only to select the manifest's one learned-unicast recovery
-/// after an unavailable broadcast-discovered endpoint or first Init attempt.
+/// that distinction only to select the manifest's one unicast recovery after
+/// an unavailable command endpoint or first Init attempt.
 pub trait PcssExecutorTransport: Send + Sync {
     async fn bind_callback_listener(&self, port: u16) -> Result<(), TransportError>;
     async fn send_discovery(
@@ -110,8 +110,9 @@ pub enum PcssEstablishmentProgress {
 }
 
 /// Synchronous protocol progress for one known-address establishment.
-/// Keep callbacks short. Cancellation is delivered when Rust drops an
-/// unfinished discovery attempt.
+/// Attempt ordinals restart if manifest-authorized endpoint recovery begins a
+/// second rendezvous. Keep callbacks short. Cancellation is delivered when
+/// Rust drops an unfinished discovery attempt.
 #[uniffi::export(with_foreign)]
 pub trait PcssEstablishmentObserver: Send + Sync {
     fn record_pcss_establishment_progress(&self, event: PcssEstablishmentProgress);
@@ -478,19 +479,49 @@ pub async fn run_pcss_known_address_establishment_observed(
         observer,
     )
     .await?;
-    establish_endpoint(
-        model,
-        connection,
+    let permit_recovery = plan.knock.discovery_targets.retry_discovered_unicast;
+    match establish_endpoint(
+        model.clone(),
+        connection.clone(),
         notify,
         &init,
         &plan.retries,
         plan.knock.connect_timeout_ms,
         &transport,
         observer,
-        false,
+        permit_recovery,
     )
     .await
-    .map_err(|error| error.error)
+    {
+        Ok(outcome) => Ok(outcome),
+        Err(first) if first.recovery_eligible => {
+            let recovered = acquire_explicit_callback(
+                &store,
+                &model,
+                &connection,
+                camera,
+                &plan.knock,
+                callback,
+                &transport,
+                observer,
+            )
+            .await?;
+            establish_endpoint(
+                model,
+                connection,
+                recovered,
+                &init,
+                &plan.retries,
+                plan.knock.connect_timeout_ms,
+                &transport,
+                observer,
+                false,
+            )
+            .await
+            .map_err(|error| error.error)
+        }
+        Err(error) => Err(error.error),
+    }
 }
 
 struct DiscoveryAttempt<'a> {
@@ -999,6 +1030,7 @@ fn transport_error_endpoint_eligible(error: &TransportError) -> bool {
     matches!(
         error,
         TransportError::NotConnected
+            | TransportError::Disconnected { .. }
             | TransportError::Timeout { .. }
             | TransportError::ConnectFailed { .. }
     )

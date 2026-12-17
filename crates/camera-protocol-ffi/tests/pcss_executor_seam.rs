@@ -823,7 +823,11 @@ fn known_address_rejects_a_callback_from_a_different_endpoint() {
 }
 
 #[test]
-fn known_address_connect_failure_does_not_enter_auto_recovery() {
+fn known_address_does_not_recover_when_the_manifest_disables_it() {
+    let body = BODY.replace(
+        "retryDiscoveredUnicast: true",
+        "retryDiscoveredUnicast: false",
+    );
     let transport = Arc::new(FakeTransport::default());
     {
         let mut state = transport.0.lock().unwrap();
@@ -836,7 +840,7 @@ fn known_address_connect_failure_does_not_enter_auto_recovery() {
     }
 
     let error = block_on(run_pcss_known_address_establishment(
-        store(),
+        store_with_body(&body),
         "gfx100ii".into(),
         "wireless-tether".into(),
         "192.0.2.44".into(),
@@ -852,6 +856,48 @@ fn known_address_connect_failure_does_not_enter_auto_recovery() {
     let state = transport.0.lock().unwrap();
     assert_eq!(state.discoveries.len(), 1);
     assert_eq!(state.discoveries[0].0, "192.0.2.44");
+}
+
+#[test]
+fn known_address_recovers_once_after_command_connect_failure() {
+    let transport = Arc::new(FakeTransport::default());
+    {
+        let mut state = transport.0.lock().unwrap();
+        state.callbacks.push_back(notify("192.0.2.44", 17555));
+        state.callbacks.push_back(notify("192.0.2.44", 17556));
+        state
+            .connect_errors
+            .push_back(TransportError::ConnectFailed {
+                detail: "endpoint unavailable".into(),
+            });
+        state.command_replies.push_back(Ok(init_ack()));
+    }
+
+    let outcome = block_on(run_pcss_known_address_establishment(
+        store(),
+        "gfx100ii".into(),
+        "wireless-tether".into(),
+        "192.0.2.44".into(),
+        "192.0.2.10".into(),
+        vec![0x11; 16],
+        "host".into(),
+        transport.clone(),
+        None,
+    ))
+    .expect("known-address connect failure recovers once by unicast");
+
+    assert_eq!(outcome.command_port, 17556);
+    let state = transport.0.lock().unwrap();
+    assert_eq!(state.discoveries.len(), 2);
+    assert!(state
+        .discoveries
+        .iter()
+        .all(|(address, _, _)| address == "192.0.2.44"));
+    assert_eq!(
+        state.command_connects,
+        [("192.0.2.44".into(), 17555), ("192.0.2.44".into(), 17556)]
+    );
+    assert_eq!(state.command_closes, 1);
 }
 
 #[test]
@@ -1521,7 +1567,9 @@ fn observed_command_connect_failure_does_not_report_command_opened() {
     let observer = Arc::new(ProgressRecorder::default());
     let transport = Arc::new(FakeTransport(Mutex::new(State {
         callbacks: VecDeque::from([notify("192.0.2.44", 17555)]),
-        connect_errors: VecDeque::from([TransportError::NotConnected]),
+        connect_errors: VecDeque::from([TransportError::Failed {
+            detail: "local socket setup failed".into(),
+        }]),
         ..State::default()
     })));
     assert!(block_on(observe_known_address(store(), transport, observer.clone())).is_err());
@@ -1603,4 +1651,255 @@ fn observed_discovery_preserves_deadline_clock_error_as_terminal_wait_failure() 
             finished(1, 15, CallbackReceiveFailed, Terminal)
         ]
     );
+}
+
+#[test]
+fn known_address_recovers_once_after_first_init_not_connected_failure() {
+    let transport = Arc::new(FakeTransport::default());
+    {
+        let mut state = transport.0.lock().unwrap();
+        state.callbacks.push_back(notify("192.0.2.44", 17555));
+        state.callbacks.push_back(notify("192.0.2.44", 17556));
+        state
+            .command_replies
+            .push_back(Err(TransportError::NotConnected));
+        state.command_replies.push_back(Ok(init_ack()));
+    }
+
+    let outcome = block_on(run_pcss_known_address_establishment(
+        store(),
+        "gfx100ii".into(),
+        "wireless-tether".into(),
+        "192.0.2.44".into(),
+        "192.0.2.10".into(),
+        vec![0x11; 16],
+        "host".into(),
+        transport.clone(),
+        None,
+    ))
+    .expect("first Init socket drop permits one unicast re-rendezvous");
+
+    assert_eq!(outcome.command_port, 17556);
+    let state = transport.0.lock().unwrap();
+    assert_eq!(state.discoveries.len(), 2);
+    assert!(state
+        .discoveries
+        .iter()
+        .all(|(address, _, _)| address == "192.0.2.44"));
+    assert_eq!(
+        state.command_connects,
+        [("192.0.2.44".into(), 17555), ("192.0.2.44".into(), 17556)]
+    );
+    assert_eq!(state.command_frames.len(), 2);
+    assert_eq!(state.command_closes, 1);
+}
+
+#[test]
+fn known_address_recovers_once_after_first_init_disconnected_send_failure() {
+    let transport = Arc::new(FakeTransport::default());
+    {
+        let mut state = transport.0.lock().unwrap();
+        state.callbacks.push_back(notify("192.0.2.44", 15740));
+        state.callbacks.push_back(notify("192.0.2.44", 15740));
+        state
+            .command_send_errors
+            .push_back(TransportError::Disconnected {
+                detail: "broken pipe on Init send".into(),
+            });
+        state.command_replies.push_back(Ok(init_ack()));
+    }
+
+    let outcome = block_on(run_pcss_known_address_establishment(
+        store(),
+        "gfx100ii".into(),
+        "wireless-tether".into(),
+        "192.0.2.44".into(),
+        "192.0.2.10".into(),
+        vec![0x11; 16],
+        "host".into(),
+        transport.clone(),
+        None,
+    ))
+    .expect("first Init send disconnect permits one unicast re-rendezvous");
+
+    assert_eq!(outcome.command_port, 15740);
+    let state = transport.0.lock().unwrap();
+    assert_eq!(state.discoveries.len(), 2);
+    assert!(state
+        .discoveries
+        .iter()
+        .all(|(address, _, _)| address == "192.0.2.44"));
+    assert_eq!(
+        state.command_connects,
+        [("192.0.2.44".into(), 15740), ("192.0.2.44".into(), 15740)]
+    );
+    assert_eq!(state.command_frames.len(), 2);
+    assert_eq!(state.command_closes, 1);
+}
+
+#[test]
+fn observed_known_address_recovers_after_first_init_disconnected_read_failure() {
+    use PcssDiscoveryAttemptOutcome::CallbackAccepted;
+    use PcssDiscoveryRetryDisposition::NotApplicable;
+
+    let observer = Arc::new(ProgressRecorder::default());
+    let transport = Arc::new(FakeTransport::default());
+    {
+        let mut state = transport.0.lock().unwrap();
+        state.callbacks.push_back(notify("192.0.2.44", 15740));
+        state.callbacks.push_back(notify("192.0.2.44", 15741));
+        state
+            .command_replies
+            .push_back(Err(TransportError::Disconnected {
+                detail: "EOF during Init read".into(),
+            }));
+        state.command_replies.push_back(Ok(init_ack()));
+    }
+
+    let outcome = block_on(observe_known_address(
+        store(),
+        transport.clone(),
+        observer.clone(),
+    ))
+    .expect("first Init read disconnect permits one unicast re-rendezvous");
+
+    assert_eq!(outcome.command_port, 15741);
+    assert_eq!(
+        *observer.0.lock().unwrap(),
+        [
+            started(1, 15),
+            PcssEstablishmentProgress::CallbackReceived {
+                ordinal: 1,
+                limit: 15,
+            },
+            finished(1, 15, CallbackAccepted, NotApplicable),
+            PcssEstablishmentProgress::CallbackAccepted {
+                command_port: 15740,
+            },
+            PcssEstablishmentProgress::CommandOpened {
+                command_port: 15740,
+            },
+            started(1, 15),
+            PcssEstablishmentProgress::CallbackReceived {
+                ordinal: 1,
+                limit: 15,
+            },
+            finished(1, 15, CallbackAccepted, NotApplicable),
+            PcssEstablishmentProgress::CallbackAccepted {
+                command_port: 15741,
+            },
+            PcssEstablishmentProgress::CommandOpened {
+                command_port: 15741,
+            },
+        ]
+    );
+    let state = transport.0.lock().unwrap();
+    assert_eq!(state.discoveries.len(), 2);
+    assert_eq!(state.command_frames.len(), 2);
+    assert_eq!(state.command_closes, 1);
+}
+
+#[test]
+fn known_address_recovery_failure_does_not_start_a_third_rendezvous() {
+    let transport = Arc::new(FakeTransport::default());
+    {
+        let mut state = transport.0.lock().unwrap();
+        state.callbacks.push_back(notify("192.0.2.44", 15740));
+        state.callbacks.push_back(notify("192.0.2.44", 15741));
+        state
+            .command_replies
+            .push_back(Err(TransportError::Disconnected {
+                detail: "first Init EOF".into(),
+            }));
+        state
+            .command_replies
+            .push_back(Err(TransportError::Disconnected {
+                detail: "peer reset during second Init".into(),
+            }));
+    }
+
+    let error = block_on(run_pcss_known_address_establishment(
+        store(),
+        "gfx100ii".into(),
+        "wireless-tether".into(),
+        "192.0.2.44".into(),
+        "192.0.2.10".into(),
+        vec![0x11; 16],
+        "host".into(),
+        transport.clone(),
+        None,
+    ))
+    .unwrap_err();
+
+    match &error {
+        PcssExecutorError::Transport { detail } => {
+            assert_eq!(
+                detail,
+                "transport disconnected: peer reset during second Init"
+            );
+            assert!(!detail.contains("peripheral not connected"));
+        }
+        other => panic!("expected transport error, got {other:?}"),
+    }
+    assert!(!error.to_string().contains("peripheral not connected"));
+
+    let state = transport.0.lock().unwrap();
+    assert_eq!(state.discoveries.len(), 2);
+    assert_eq!(
+        state.command_connects,
+        [("192.0.2.44".into(), 15740), ("192.0.2.44".into(), 15741)]
+    );
+    assert_eq!(state.command_frames.len(), 2);
+    assert_eq!(state.command_closes, 2);
+}
+
+#[test]
+fn known_address_failed_command_teardown_prevents_recovery() {
+    let transport = Arc::new(FakeTransport::default());
+    {
+        let mut state = transport.0.lock().unwrap();
+        state.callbacks.push_back(notify("192.0.2.44", 15740));
+        state.callbacks.push_back(notify("192.0.2.44", 15741));
+        state
+            .command_replies
+            .push_back(Err(TransportError::Disconnected {
+                detail: "EOF during Init".into(),
+            }));
+        state
+            .command_close_errors
+            .push_back(TransportError::Failed {
+                detail: "command socket did not close".into(),
+            });
+    }
+
+    let error = block_on(run_pcss_known_address_establishment(
+        store(),
+        "gfx100ii".into(),
+        "wireless-tether".into(),
+        "192.0.2.44".into(),
+        "192.0.2.10".into(),
+        vec![0x11; 16],
+        "host".into(),
+        transport.clone(),
+        None,
+    ))
+    .unwrap_err();
+
+    assert!(matches!(error, PcssExecutorError::Transport { .. }));
+    let state = transport.0.lock().unwrap();
+    assert_eq!(state.command_closes, 1);
+    assert_eq!(state.discoveries.len(), 1);
+    assert_eq!(state.command_connects.len(), 1);
+}
+
+#[test]
+fn disconnected_transport_error_formats_without_ble_wording() {
+    let error = PcssExecutorError::from(TransportError::Disconnected {
+        detail: "socket closed by peer (EOF)".into(),
+    });
+    assert_eq!(
+        error.to_string(),
+        "PCSS transport failure: transport disconnected: socket closed by peer (EOF)"
+    );
+    assert!(!error.to_string().contains("peripheral"));
 }
