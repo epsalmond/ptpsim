@@ -5633,3 +5633,299 @@ fn await_until_event_then_poll_drains_in_flight_poll_reply_before_deadline() {
     assert_eq!(transport.dropped_command_reads(), 0);
     assert_eq!(transport.dropped_event_reads(), 0);
 }
+
+#[test]
+fn await_until_composite_if_headroom_covers_in_flight_poll_and_long_on_each() {
+    let yaml = r#"schema: camera-config/v1
+camera: { manufacturer: Test, model: CompositeAwaitHeadroom }
+properties:
+  "0xd209": { name: autofocusResult, type: u16, access: readOnly, initialValue: 0 }
+operations:
+  "0x1015": { name: GetDevicePropValue, connections: [legacy-app] }
+  "0x9006": { name: KeepBusy, connections: [legacy-app] }
+connections:
+  legacy-app:
+    commandFraming: usb
+    eventFraming: usb
+    modes: [if-poll, if-on-each]
+    entries:
+      - to: if-poll
+        steps:
+          - if:
+              slot: mode
+              equals: 1
+              then:
+                - awaitUntil:
+                    source: { poll: "0xd209" }
+                    until: { prop: "0xd209", eq: 1 }
+                    timeoutMs: 65000
+                    intervalMs: 60000
+      - to: if-on-each
+        steps:
+          - if:
+              slot: mode
+              equals: 1
+              then:
+                - awaitUntil:
+                    source: { poll: "0xd209" }
+                    until: { prop: "0xd209", eq: 1 }
+                    timeoutMs: 55000
+                    intervalMs: 50000
+                    onEach:
+                      - { sendOp: "0x9006", timeoutMs: 20000 }
+modes:
+  if-poll: {}
+  if-on-each: {}
+"#;
+    let store = ConfigStore::from_bundle(yaml.into(), None).expect("manifest loads");
+
+    // 1. If wrapping poll awaitUntil { timeoutMs: 65000 }:
+    // Poll 1: 0..4500, sleep: 4500..64500, Poll 2: 64500..66500 (past 65000).
+    // Without poll headroom on step_budget_ms, the enclosing If clips Poll 2 at 65000.
+    let poll_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let poll_transport = Arc::new(ReplyTrackingClockTransport::new(
+        Arc::clone(&poll_clock),
+        vec![
+            ScriptedFrameReply::Ok {
+                delay_ms: 4_500,
+                payload: Some(0u16.to_le_bytes().to_vec()),
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 2_000,
+                payload: Some(0u16.to_le_bytes().to_vec()),
+            },
+        ],
+        None,
+    ));
+    let poll_err = drive_virtual_clock(
+        &poll_clock,
+        run_mode_entry(
+            Arc::clone(&store),
+            "legacy-app".into(),
+            None,
+            "if-poll".into(),
+            poll_transport.clone(),
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            vec![PtpRuntimeValue {
+                key: "mode".into(),
+                value: 1,
+            }],
+        ),
+    )
+    .expect_err("enclosing if must let final in-flight poll drain before await deadline");
+    assert!(
+        matches!(
+            poll_err,
+            PtpExecutorError::StepFailed {
+                kind: ExecutorStepFailureKind::DeadlineExceeded,
+                ref detail,
+                ..
+            } if detail.contains("await deadline exceeded after 65000ms")
+        ),
+        "unexpected error: {poll_err:?}"
+    );
+    assert_eq!(poll_clock.lock().unwrap().now_ms, 66_500);
+    assert_eq!(poll_transport.commands_sent(), 2);
+    assert_eq!(poll_transport.responses_completed(), 2);
+    assert_eq!(poll_transport.dropped_command_reads(), 0);
+
+    // 2. If wrapping poll awaitUntil { timeoutMs: 55000, onEach: [sendOp timeoutMs: 20000] }:
+    // Poll 1: 0..1000, onEach 1: 1000..4000, sleep: 4000..54000,
+    // Poll 2: 54000..54500, onEach 2: 54500..69500 (past 55000 and past 65000).
+    // Without onEach headroom on step_budget_ms, the enclosing If clips onEach 2 at 65000.
+    let on_each_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let on_each_transport = Arc::new(ReplyTrackingClockTransport::new(
+        Arc::clone(&on_each_clock),
+        vec![
+            ScriptedFrameReply::Ok {
+                delay_ms: 1_000,
+                payload: Some(0u16.to_le_bytes().to_vec()),
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 3_000,
+                payload: None,
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 500,
+                payload: Some(0u16.to_le_bytes().to_vec()),
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 15_000,
+                payload: None,
+            },
+        ],
+        None,
+    ));
+    let on_each_err = drive_virtual_clock(
+        &on_each_clock,
+        run_mode_entry(
+            store,
+            "legacy-app".into(),
+            None,
+            "if-on-each".into(),
+            on_each_transport.clone(),
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            vec![PtpRuntimeValue {
+                key: "mode".into(),
+                value: 1,
+            }],
+        ),
+    )
+    .expect_err("enclosing if must let long in-flight onEach step drain before await deadline");
+    assert!(
+        matches!(
+            on_each_err,
+            PtpExecutorError::StepFailed {
+                kind: ExecutorStepFailureKind::DeadlineExceeded,
+                ref detail,
+                ..
+            } if detail.contains("await deadline exceeded after 55000ms")
+        ),
+        "unexpected error: {on_each_err:?}"
+    );
+    assert_eq!(on_each_clock.lock().unwrap().now_ms, 69_500);
+    assert_eq!(on_each_transport.commands_sent(), 4);
+    assert_eq!(on_each_transport.responses_completed(), 4);
+    assert_eq!(on_each_transport.dropped_command_reads(), 0);
+}
+
+#[test]
+fn await_until_on_each_in_flight_drains_cleanly_and_exact_boundary_stops() {
+    let yaml = r#"schema: camera-config/v1
+camera: { manufacturer: Test, model: AwaitOnEachAndBoundary }
+properties:
+  "0xd209": { name: autofocusResult, type: u16, access: readOnly, initialValue: 0 }
+operations:
+  "0x1015": { name: GetDevicePropValue, connections: [legacy-app] }
+  "0x9006": { name: FirstOnEach, connections: [legacy-app] }
+  "0x9007": { name: SecondOnEach, connections: [legacy-app] }
+connections:
+  legacy-app:
+    commandFraming: usb
+    eventFraming: usb
+    modes: [on-each-mode, boundary-mode]
+    entries:
+      - to: on-each-mode
+        steps:
+          - awaitUntil:
+              source: { poll: "0xd209" }
+              until: { prop: "0xd209", eq: 1 }
+              timeoutMs: 250
+              intervalMs: 100
+              onEach:
+                - { sendOp: "0x9006" }
+                - { sendOp: "0x9007" }
+      - to: boundary-mode
+        steps:
+          - awaitUntil:
+              source: { poll: "0xd209" }
+              until: { prop: "0xd209", eq: 1 }
+              timeoutMs: 250
+              intervalMs: 100
+modes:
+  on-each-mode: {}
+  boundary-mode: {}
+"#;
+    let store = ConfigStore::from_bundle(yaml.into(), None).expect("manifest loads");
+
+    // 1. onEach[0] in flight when outer timeoutMs=250 expires:
+    // Poll 1: 0..100 (non-matching), onEach[0]: 100..300 (drains cleanly),
+    // onEach[1] must NOT start.
+    let on_each_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let on_each_transport = Arc::new(ReplyTrackingClockTransport::new(
+        Arc::clone(&on_each_clock),
+        vec![
+            ScriptedFrameReply::Ok {
+                delay_ms: 100,
+                payload: Some(0u16.to_le_bytes().to_vec()),
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 200,
+                payload: None,
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 10,
+                payload: None,
+            },
+        ],
+        None,
+    ));
+    let on_each_err = drive_virtual_clock(
+        &on_each_clock,
+        run_mode_entry(
+            Arc::clone(&store),
+            "legacy-app".into(),
+            None,
+            "on-each-mode".into(),
+            on_each_transport.clone(),
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect_err("in-flight onEach step must drain before await deadline");
+    assert!(
+        matches!(
+            on_each_err,
+            PtpExecutorError::StepFailed {
+                kind: ExecutorStepFailureKind::DeadlineExceeded,
+                ref detail,
+                ..
+            } if detail.contains("await deadline exceeded after 250ms")
+        ),
+        "unexpected error: {on_each_err:?}"
+    );
+    assert_eq!(on_each_clock.lock().unwrap().now_ms, 300);
+    assert_eq!(on_each_transport.commands_sent(), 2);
+    assert_eq!(on_each_transport.responses_completed(), 2);
+    assert_eq!(on_each_transport.dropped_command_reads(), 0);
+
+    // 2. Non-matching poll finishing at exact boundary t == timeoutMs (250ms):
+    // returns Deadline immediately at t=250 with no sleep or second poll.
+    let boundary_clock = Arc::new(Mutex::new(VirtualClockState::default()));
+    let boundary_transport = Arc::new(ReplyTrackingClockTransport::new(
+        Arc::clone(&boundary_clock),
+        vec![
+            ScriptedFrameReply::Ok {
+                delay_ms: 250,
+                payload: Some(0u16.to_le_bytes().to_vec()),
+            },
+            ScriptedFrameReply::Ok {
+                delay_ms: 10,
+                payload: Some(1u16.to_le_bytes().to_vec()),
+            },
+        ],
+        None,
+    ));
+    let boundary_err = drive_virtual_clock(
+        &boundary_clock,
+        run_mode_entry(
+            store,
+            "legacy-app".into(),
+            None,
+            "boundary-mode".into(),
+            boundary_transport.clone(),
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+            Vec::new(),
+        ),
+    )
+    .expect_err("exact-boundary non-matching poll must stop without another iteration");
+    assert!(
+        matches!(
+            boundary_err,
+            PtpExecutorError::StepFailed {
+                kind: ExecutorStepFailureKind::DeadlineExceeded,
+                ref detail,
+                ..
+            } if detail.contains("await deadline exceeded after 250ms")
+        ),
+        "unexpected error: {boundary_err:?}"
+    );
+    assert_eq!(boundary_clock.lock().unwrap().now_ms, 250);
+    assert_eq!(boundary_transport.commands_sent(), 1);
+    assert_eq!(boundary_transport.responses_completed(), 1);
+    assert_eq!(boundary_transport.dropped_command_reads(), 0);
+}

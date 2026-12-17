@@ -3186,17 +3186,30 @@ fn step_budget_ms(step: &EntryStep) -> u32 {
         EntryStep::CloseSession { .. } => DEFAULT_OP_TIMEOUT_MS.saturating_mul(2),
         EntryStep::ReopenSession { .. } => DEFAULT_OP_TIMEOUT_MS.saturating_mul(3),
         EntryStep::AwaitUntil {
-            source, timeout_ms, ..
+            source,
+            on_each,
+            timeout_ms,
+            ..
         } => {
             let base = (*timeout_ms).max(1);
-            match source {
+            let is_poll_capable = matches!(
+                source,
                 FfiAwaitSource::Poll { .. }
-                | FfiAwaitSource::Event {
-                    then_poll: Some(_), ..
-                } => base.saturating_add(DEFAULT_OP_TIMEOUT_MS),
-                FfiAwaitSource::Event {
-                    then_poll: None, ..
-                } => base,
+                    | FfiAwaitSource::Event {
+                        then_poll: Some(_),
+                        ..
+                    }
+            );
+            if is_poll_capable {
+                let overrun = on_each
+                    .iter()
+                    .map(step_budget_ms)
+                    .max()
+                    .unwrap_or(0)
+                    .max(DEFAULT_OP_TIMEOUT_MS);
+                base.saturating_add(overrun)
+            } else {
+                base
             }
         }
         EntryStep::If { then_steps, .. } => sum_step_budgets(then_steps),
