@@ -20,16 +20,16 @@ Key docs: [`DESIGN.md`](DESIGN.md) (architecture),
 
 ### Open-source hygiene
 
-Tracked files must stand alone on an outside contributor's laptop. Exclude
-private hostnames, IPs, internal endpoints, user-specific paths, consumer
-internals, and load-bearing private issue links (one neutral supporting link is
-allowed in a public issue only when the issue stands on its own). Check with
-`scripts/lint-public.sh`.
+Tracked files and public issues must stand alone on an outside contributor's
+laptop. Exclude private hostnames, IPs, internal endpoints, user-specific
+paths, consumer internals, and load-bearing private issue links (one neutral
+supporting link is allowed in a public issue only when the issue stands on its
+own). Check with `scripts/lint-public.sh`.
 
 ### Prose register
 
 Write short declarative sentences and factual titles for new or edited docs, PR
-bodies, issues, and comments. Skip copywriting tics (epigram headlines,
+bodies, issues, and code comments. Skip copywriting tics (epigram headlines,
 rhetorical antithesis frames, tricolons, mirror-clause endings) and em dashes
 (use commas, colons, parentheses, or two sentences; `scripts/lint-docs.sh`
 rejects em dashes in tracked Markdown).
@@ -48,6 +48,9 @@ into separate evidence issues.
 
 ### SDLC
 
+- **Worktree:** Use one dedicated linked worktree per session on a branch off
+  `main` before editing (via your environment's worktree helper if provided);
+  remove it when done.
 - **Hooks:** Run `git config core.hooksPath scripts/git-hooks` once per clone
   (`pre-commit` blocks `main`/primary commits; `commit-msg` checks messages).
 - **Issues and PRs:** Precede non-trivial PRs with an issue (`Closes #N`). Open
@@ -73,7 +76,8 @@ hostnames, paths, commands, role names, raw captures, fact IDs, and internal
 narrative). When evidence is missing, file an evidence-gated issue per
 [`CONTRIBUTING.md`](CONTRIBUTING.md) and
 [`docs/consults/README.md`](docs/consults/README.md) rather than guessing;
-GitHub issues and `docs/consults/` are the public queue and review trail.
+GitHub issues are the evidence queue, and `docs/consults/` is the public
+consumer-contract trail.
 
 ### Schema and manifest changes
 
@@ -93,8 +97,9 @@ semantic debt in manifests (for example, splitting `bleNotify` into
 - **FFI surface (`crates/camera-protocol-ffi/src/mfg_index.rs`):** Hand-written;
   pair every `camera-config` schema add with FFI variants, `From` impls, and a
   seam test.
-- **Engine (`crates/protocol-primitives`):** Keep one generic engine; vendor
-  specifics live in manifest data rather than per-brand crates.
+- **Engine (`crates/camera-sim`, `crates/protocol-primitives`):** Keep one
+  generic engine and shared primitives; vendor specifics live in manifest data
+  rather than per-brand crates.
 
 ### Information precedence
 
@@ -107,7 +112,7 @@ semantic debt in manifests (for example, splitting `bleNotify` into
 
 ## Clean-start bootstrap
 
-1. Confirm you are in a linked worktree on a branch off `main`.
+1. Start in a dedicated linked worktree on a branch off `main` (see *SDLC*).
 2. Detect host OS, paths, and tools from the environment rather than docs.
 3. Read environment-provided memory if present; keep durable rules in this repo.
 4. Check `gh issue list`, skim `git log --oneline -n 10`, and verify any resume
@@ -120,7 +125,8 @@ semantic debt in manifests (for example, splitting `bleNotify` into
   system; surfaces here only as public-safe manifests, reduced evidence, and
   cited public docs.
 - **Orchestration and lifecycle policy:** ptpsim exposes health, shutdown, and
-  control endpoints (`SIGTERM`); leasing and pooling live in the consumer.
+  control endpoints and honors `SIGTERM`; leasing and pooling live in the
+  consumer.
 
 ## Build + test
 
