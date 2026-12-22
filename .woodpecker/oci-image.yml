@@ -99,9 +99,8 @@ steps:
       REGISTRY_PASSWORD:
         from_secret: oci_registry_password
     commands:
-      # Pin the regctl release inline: Woodpecker eats ${BRACE} variables at
-      # workflow-parse time (they resolve against pipeline metadata, not the
-      # step shell), so a ${REGCTL_VERSION} env would expand to empty here.
+      # Pin the regctl version inline because Woodpecker resolves braced
+      # variable references before the step shell runs.
       - apk add --no-cache curl jq bash coreutils
       - curl -fsSL "https://github.com/regclient/regclient/releases/download/v0.11.5/regctl-linux-amd64" -o /usr/local/bin/regctl
       - chmod 0755 /usr/local/bin/regctl
