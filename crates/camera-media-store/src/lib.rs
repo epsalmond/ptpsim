@@ -267,10 +267,22 @@ impl MediaStore {
         Ok(summary)
     }
 
+    // The recorder writes in the card root, so a subsequent scan can see old logs.
+    // Match the reserved name on case-insensitive volumes as well.
+    fn is_card_path(&self, path: &Path) -> bool {
+        path.strip_prefix(&self.root)
+            .ok()
+            .and_then(|relative| relative.iter().next())
+            .is_some_and(|name| !name.as_encoded_bytes().eq_ignore_ascii_case(b".ptpsim"))
+    }
+
     fn collect(&self, dir: &Path, out: &mut Vec<(PathBuf, bool, u64)>) -> Result<(), MediaError> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
+            if !self.is_card_path(&path) {
+                continue;
+            }
             // `DirEntry::file_type` does not follow symlinks, so a link is seen
             // as a link here rather than as the thing it points at.
             if entry.file_type()?.is_symlink() {
@@ -279,7 +291,7 @@ impl MediaStore {
                 // Directory links are skipped too: following one could revisit
                 // an ancestor and walk forever, and a card has no need for them.
                 let target = match path.canonicalize() {
-                    Ok(t) if t.starts_with(&self.root) => t,
+                    Ok(t) if self.is_card_path(&t) => t,
                     _ => continue,
                 };
                 let target_meta = std::fs::metadata(&target)?;
@@ -748,6 +760,25 @@ mod tests {
             format: Some(format::EXIF_JPEG),
         });
         assert_eq!(jpgs.len(), 1);
+    }
+
+    #[test]
+    fn rescanning_a_card_keeps_recorder_files_out_of_the_gallery() {
+        let dir = tmpdir();
+        let root = dir.path();
+        write(&root.join("DCIM/image.jpg"), b"image");
+        let mut store = MediaStore::open(root).unwrap();
+        let original = store.scan().unwrap();
+        let handles = store.handles(ObjectQuery::default());
+        let log = root.join(".ptpsim/observations-instance.jsonl");
+        write(&log, b"observation");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&log, root.join("DCIM/alias.jpg")).unwrap();
+        let scanned = store.scan().unwrap();
+        assert_eq!(scanned.objects, original.objects);
+        assert_eq!(scanned.bytes, original.bytes);
+        assert_eq!(store.handles(ObjectQuery::default()), handles);
+        assert_eq!(std::fs::read(log).unwrap(), b"observation");
     }
 
     #[test]
