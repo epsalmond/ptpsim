@@ -23,8 +23,8 @@ reads:
   cameraWiFiPassphraseString: { utf8: "ptpsim-pass" }
 notifications:
   # The AP handoff after wake runs the same fenced launch as the pairing fixture.
-  - { gatt: apState, afterFencedWrite: { gatt: functionLaunchRequest, ordinal: 1 }, hex: "0280" }
-  - { gatt: apState, afterFencedWrite: { gatt: functionLaunchRequest, ordinal: 1 }, hex: "0180" }
+  - { gatt: apState, afterEachFencedWrite: functionLaunchRequest, hex: "0280" }
+  - { gatt: apState, afterEachFencedWrite: functionLaunchRequest, hex: "0180" }
 peerDisconnects:
   # Drop after the monitor's baseline seed read, then again during ble-wake.
   - { afterRead: apState }

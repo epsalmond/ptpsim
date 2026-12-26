@@ -1237,22 +1237,29 @@ async fn wake_and_transfer_fixture_pushes_the_manifest_state_to_the_reconnected_
 
     let prep = uuid(ble, "imageTransferSetting");
     let launch = uuid(ble, "functionLaunchRequest");
-    client
-        .ok("write", json!({"uuid": prep, "value": "01"}))
-        .await;
-    client
-        .ok(
-            "write_fenced",
-            json!({"uuid": launch, "notify_uuid": ap_state, "value": "0300"}),
-        )
-        .await;
-    for value in ["0280", "0180"] {
-        let ready = json!({"event": "notification", "uuid": ap_state, "value": value});
-        assert_eq!(client.next_message().await, Some(ready));
+    for mode in ["0300", "0400"] {
+        client
+            .ok("write", json!({"uuid": prep, "value": "01"}))
+            .await;
+        client
+            .ok(
+                "write_fenced",
+                json!({"uuid": launch, "notify_uuid": ap_state, "value": mode}),
+            )
+            .await;
+        let start = client.received.len();
+        let value = client.ok("read", json!({"uuid": ap_state})).await;
+        assert_eq!(
+            &client.received[start..client.received.len() - 1],
+            &[
+                json!({"event": "notification", "uuid": ap_state, "value": "0280"}),
+                json!({"event": "notification", "uuid": ap_state, "value": "0180"}),
+            ],
+            "AP handoff for mode {mode}"
+        );
+        assert!(running.link.is_armed(), "the AP handoff armed PTP/IP");
+        assert_eq!(value["value"], "0380");
     }
-    assert!(running.link.is_armed(), "the AP handoff armed PTP/IP");
-    let value = client.ok("read", json!({"uuid": ap_state})).await;
-    assert_eq!(value["value"], "0380");
 
     patch_transfer_state(running.control_addr, false).await;
     for uuid in [&ap_state, &transfer_state] {
