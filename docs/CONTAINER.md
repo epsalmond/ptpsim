@@ -66,6 +66,11 @@ later shutters can enqueue media handles that were drained. The default
 startup-seeded and finite shutter-fed queue policies keep their existing
 behavior.
 
+The service keeps its observations in `.ptpsim/` at the root of the card.
+The scanner skips this reserved directory and file links into it. Reusing
+a card preserves the earlier logs without adding them to the camera gallery
+or shutter queue.
+
 ## Startup state
 
 `--startup-state` accepts a read-only bind-mounted YAML or JSON state overlay.

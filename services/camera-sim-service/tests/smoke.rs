@@ -3231,6 +3231,13 @@ fn pcss_reusable_queue_recaptures_and_isolates_sessions() {
     use std::time::{Duration, Instant};
 
     let card = tmp_card_with_sample_jpegs(&SAMPLE_CARD_JPEGS[..1]);
+    let metadata = card.path().join(".ptpsim");
+    std::fs::create_dir_all(&metadata).unwrap();
+    std::fs::write(
+        metadata.join("observations-previous.jsonl"),
+        b"previous run",
+    )
+    .unwrap();
     let (_, jpeg) = SAMPLE_CARD_JPEGS[0];
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (command_addr, shutdown_tx, server_task) = rt.block_on(async {
