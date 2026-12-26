@@ -747,12 +747,15 @@ analogue of §11.15's source-exhaustion model.
 `PropertyTransition`: a target property, an optional initial scalar, a terminal
 scalar supplied either as a fixed value or by a named responder parameter, and
 `settleAfterPolls`. The terminal value becomes visible after that many polls of
-the target property; zero means immediate. The transition belongs to the
-resolved responder invocation, not to an unconditional shared operation effect.
-Simulator tests of an action's initiator/responder contract seed the evolving
-property through the responder role and never add a shared-operation mutation
-merely to make the initiator walk terminate. This is the PTP analogue of the BLE
-walker's `serve_read_sequence`.
+the target property. Zero means immediate. An explicit responder invocation
+can seed the evolving property for an initiator test. On the simulator's
+command socket, an initiator recipe with a contiguous sequence of one or more
+required literal property writes and a final literal operation request can
+also trigger the responder mutation within its connection and mode. The
+recognizer skips leading optional or tolerated writes and a final await. All
+responder parameters must have defaults for wire triggering. The shared
+operation alone has no action-specific transition. This is the PTP analogue
+of the BLE walker's `serve_read_sequence`.
 
 **FFI.** `awaitUntil` mirrors to `EntryStep::AwaitUntil { source, until,
 on_each, captures, timeout_ms, interval_ms, tolerant }`, where `source` is a

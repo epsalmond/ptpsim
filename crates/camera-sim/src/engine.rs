@@ -5,7 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use camera_config::model::{Action, ScalarEncoding, SetPropValue, Step, StepParam};
+use camera_config::model::{
+    Action, MissingRuntimeValue, ScalarEncoding, SetPropValue, Step, StepParam,
+};
 use camera_config::{
     parse_hex_bytes, parse_hex_code, ActionArgumentValue, ActionVerb, CameraInitiatedMetadataPhase,
     CameraManifest, ConnectionLifecycleSnapshot, ConnectionLifecycleTraceEvent,
@@ -266,6 +268,14 @@ enum GateMatcher {
     SuccessfulOperation { op: u16 },
 }
 
+struct WirePropertyTransition {
+    connection: String,
+    mode: String,
+    steps: Vec<GateMatcher>,
+    progress: usize,
+    transition: PreparedPropertyTransition,
+}
+
 /// The engine's answer to one operation: a bare response, a data phase plus
 /// response, or a directive to close the connection. `Data` carries a small
 /// synthesized payload (device info, prop values); `DataStream` carries an
@@ -292,6 +302,8 @@ pub enum Reply {
 pub struct Engine {
     manifest: CameraManifest,
     gate_sequences: Vec<GateSequence>,
+    wire_property_transitions: Vec<WirePropertyTransition>,
+    explicit_property_transitions: BTreeMap<u16, PreparedPropertyTransition>,
     store: MediaStore,
     state: CameraState,
     lifecycle: ConnectionLifecycleTracker,
@@ -340,6 +352,8 @@ impl Engine {
         let mut engine = Engine {
             manifest,
             gate_sequences,
+            wire_property_transitions: Vec::new(),
+            explicit_property_transitions: BTreeMap::new(),
             store,
             state,
             lifecycle: ConnectionLifecycleTracker::default(),
@@ -362,6 +376,7 @@ impl Engine {
             event_generation: 0,
             active_states: BTreeSet::new(),
         };
+        engine.wire_property_transitions = engine.compile_wire_property_transitions();
         let handles = engine.camera_initiated_media_handles();
         if engine.manifest.camera_initiated_transfer.is_some() {
             engine.camera_initiated_queue = Some(CameraInitiatedQueue::new(handles));
@@ -377,6 +392,7 @@ impl Engine {
         if self.connection != connection {
             self.cancel_postview();
             self.polled_live_view_armed = false;
+            self.clear_wire_property_transition_progress();
         }
         self.connection.clear();
         self.connection.push_str(connection);
@@ -438,6 +454,7 @@ impl Engine {
     fn clear_session(&mut self) {
         self.cancel_postview();
         self.polled_live_view_armed = false;
+        self.clear_wire_property_transition_progress();
         self.state.reset_gates();
         self.state.active_mode = None;
         self.camera_initiated_pre_mode_probe_armed = false;
@@ -814,26 +831,71 @@ impl Engine {
                 self.record_object_added_events(added);
             }
             PreparedResponderMutation::PropertyTransition(transition) => {
-                let ptype = self
-                    .manifest
-                    .property(transition.target)
-                    .and_then(|property| property.ptype.as_deref());
-                if let Some(initial) = transition.initial {
-                    self.state.props.insert(
-                        transition.target,
-                        property_transition_value(ptype, initial)
-                            .expect("prepared initial transition value must encode"),
-                    );
-                }
-                self.state.arm_effect(
-                    transition.target,
-                    property_transition_value(ptype, transition.terminal)
-                        .expect("prepared terminal transition value must encode"),
-                    transition.settle_after_polls,
-                );
+                self.arm_property_transition(transition);
+                self.explicit_property_transitions
+                    .insert(transition.target, transition.clone());
             }
         }
         Ok(())
+    }
+
+    fn arm_property_transition(&mut self, transition: &PreparedPropertyTransition) {
+        let ptype = self
+            .manifest
+            .property(transition.target)
+            .and_then(|property| property.ptype.as_deref());
+        if let Some(initial) = transition.initial {
+            self.state.props.insert(
+                transition.target,
+                property_transition_value(ptype, initial)
+                    .expect("prepared initial transition value must encode"),
+            );
+        }
+        self.state.arm_effect(
+            transition.target,
+            property_transition_value(ptype, transition.terminal)
+                .expect("prepared terminal transition value must encode"),
+            transition.settle_after_polls,
+        );
+    }
+
+    fn compile_wire_property_transitions(&self) -> Vec<WirePropertyTransition> {
+        let mut bindings = Vec::new();
+        for (connection, profile) in &self.manifest.connections {
+            for action in profile.actions.values() {
+                let (Some(initiator), Some(responder)) = (&action.initiator, &action.responder)
+                else {
+                    continue;
+                };
+                let ResponderMutation::PropertyTransition { .. } = &responder.mutation else {
+                    continue;
+                };
+                let Some(parameters) = responder
+                    .params
+                    .iter()
+                    .map(|param| Some((param.name.clone(), u64::from(param.default?).into())))
+                    .collect::<Option<BTreeMap<_, _>>>()
+                else {
+                    continue;
+                };
+                let Ok(PreparedResponderMutation::PropertyTransition(transition)) =
+                    self.prepare_responder_mutation(&responder.mutation, &parameters)
+                else {
+                    continue;
+                };
+                let Some(steps) = wire_property_transition_steps(&initiator.steps) else {
+                    continue;
+                };
+                bindings.push(WirePropertyTransition {
+                    connection: connection.clone(),
+                    mode: action.mode.clone(),
+                    steps,
+                    progress: 0,
+                    transition,
+                });
+            }
+        }
+        bindings
     }
 
     /// Apply the closed responder action primitive after catalog resolution.
@@ -1143,9 +1205,70 @@ impl Engine {
         materialize_data: impl FnOnce() -> Option<Vec<u8>>,
     ) -> Reply {
         std::mem::swap(&mut self.lifecycle, lifecycle);
+        let advance_transition = !self.wire_property_transitions.is_empty()
+            && !self.operation_is_silent(req.code)
+            && !(req.code == op::SET_DEVICE_PROP_VALUE
+                && req
+                    .params
+                    .first()
+                    .is_some_and(|prop| self.property_is_write_silent(*prop as u16)));
         let reply = self.on_operation_with_data(req, data_in, materialize_data);
+        if advance_transition && reply_is_ok(&reply) {
+            self.advance_wire_property_transitions(req, data_in);
+        }
         std::mem::swap(&mut self.lifecycle, lifecycle);
         reply
+    }
+
+    fn clear_wire_property_transition_progress(&mut self) {
+        for binding in &mut self.wire_property_transitions {
+            binding.progress = 0;
+        }
+    }
+
+    fn advance_wire_property_transitions(
+        &mut self,
+        req: &OperationRequest,
+        data_in: Option<&[u8]>,
+    ) {
+        let mode = self.state.manifest_mode_path();
+        let mut completed = Vec::new();
+        for binding in &mut self.wire_property_transitions {
+            if binding.connection != self.connection
+                || (!binding.mode.is_empty()
+                    && mode != binding.mode
+                    && !mode
+                        .strip_prefix(&binding.mode)
+                        .is_some_and(|rest| rest.starts_with('/')))
+            {
+                binding.progress = 0;
+                continue;
+            }
+            let matches =
+                |step: &GateMatcher| gate_match_for_manifest(&self.manifest, step, req, data_in);
+            if matches(&binding.steps[binding.progress]) {
+                binding.progress += 1;
+            } else {
+                binding.progress = usize::from(matches(&binding.steps[0]));
+            }
+            if binding.progress == binding.steps.len() {
+                binding.progress = 0;
+                completed.push(binding.transition.clone());
+            }
+        }
+        for transition in completed {
+            // A control invocation can supply a different result before the
+            // client runs the same wire recipe. Let it answer that poll.
+            let explicit = self
+                .explicit_property_transitions
+                .remove(&transition.target);
+            if !explicit.is_some_and(|explicit| {
+                explicit.initial == transition.initial
+                    && explicit.settle_after_polls == transition.settle_after_polls
+            }) {
+                self.arm_property_transition(&transition);
+            }
+        }
     }
 
     /// Handle one operation while recording lifecycle transitions in a
@@ -1264,6 +1387,7 @@ impl Engine {
                     return Self::err(tid, resp::INVALID_PARAMETER);
                 }
                 self.state.reset_gates();
+                self.clear_wire_property_transition_progress();
                 self.state.active_mode = None;
                 self.camera_initiated_pre_mode_probe_armed = false;
                 self.polled_live_view_armed = false;
@@ -1417,6 +1541,7 @@ impl Engine {
                 }
                 // A deferred op-effect transition settles on its scheduled poll.
                 self.state.resolve_pending(code);
+                self.explicit_property_transitions.remove(&code);
                 // Reading a composite observes its members, so their pending
                 // transitions tick too — consumers that reach a member through
                 // its payload container (client application polls 0xd209 via 0xd212) must
@@ -1435,6 +1560,7 @@ impl Engine {
                     .unwrap_or_default();
                 for member in member_codes {
                     self.state.resolve_pending(member);
+                    self.explicit_property_transitions.remove(&member);
                 }
                 // Composite properties are computed record streams assembled
                 // from current member state, never opaque stored byte arrays.
@@ -2935,6 +3061,49 @@ fn matcher_for_step(step: &Step) -> Option<GateMatcher> {
         });
     }
     None
+}
+
+fn wire_property_transition_steps(steps: &[Step]) -> Option<Vec<GateMatcher>> {
+    // The simulator can infer a trigger from a deterministic write sequence
+    // followed by an operation. The initiator may perform optional setup first,
+    // or await the result after the mutation. Neither identifies the trigger.
+    let steps = if steps.last().is_some_and(|step| step.await_until.is_some()) {
+        &steps[..steps.len() - 1]
+    } else {
+        steps
+    };
+    let (trigger, setup) = steps.split_last()?;
+    let mut matchers = setup
+        .iter()
+        .skip_while(|step| {
+            step.set_prop.is_some()
+                && (step.tolerant
+                    || matches!(
+                        &step.value,
+                        Some(SetPropValue::Runtime(value))
+                            if value.if_missing == MissingRuntimeValue::Skip
+                    ))
+        })
+        .map(|step| {
+            if step.tolerant || step.repeat != 1 {
+                return None;
+            }
+            match matcher_for_step(step)? {
+                matcher @ GateMatcher::SetProp { value: Some(_), .. } => Some(matcher),
+                _ => None,
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let trigger_match = matcher_for_step(trigger)?;
+    if matchers.is_empty()
+        || trigger.tolerant
+        || trigger.repeat != 1
+        || !matches!(trigger_match, GateMatcher::SendOp { .. })
+    {
+        return None;
+    }
+    matchers.push(trigger_match);
+    Some(matchers)
 }
 
 fn matcher_sequence_for_steps(steps: &[Step]) -> Option<Vec<GateMatcher>> {

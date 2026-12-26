@@ -799,6 +799,114 @@ fn pcss_shutter(s: &mut TcpStream, first_tid: u32) {
     }
 }
 
+#[tokio::test]
+async fn pcss_autofocus_settles_over_the_command_socket() {
+    let card = tmp_card_with_jpegs(1);
+    let manifest_yaml = real_gfx_manifest();
+    let catalog_revision = camera_config::CameraManifest::from_yaml(&manifest_yaml)
+        .unwrap()
+        .action_catalog()
+        .revision;
+    let server = Server::bind(Config {
+        instance_id: "pcss-autofocus".into(),
+        profile: "fuji/gfx100ii/fw0230".into(),
+        connection: "wireless-tether".into(),
+        manifest_yaml,
+        media_root: card.path().to_path_buf(),
+        command_bind: Some("127.0.0.1:0".parse().unwrap()),
+        liveview_bind: None,
+        event_bind: None,
+        knock_bind: None,
+        pcss_init_fails: 0,
+        pcss_shutter_enqueue_count: 1,
+        control_bind: "127.0.0.1:0".parse().unwrap(),
+        liveview_dir: None,
+        state_callback: None,
+    })
+    .await
+    .unwrap();
+    let command = server.command_addr();
+    let control = server.control_addr();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(server.run(shutdown_rx));
+
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = connect_pcss(command, "sim");
+        let timeout = std::time::Duration::from_secs(2);
+        cmd.set_read_timeout(Some(timeout)).unwrap();
+        cmd.set_write_timeout(Some(timeout)).unwrap();
+        open_session(&mut cmd);
+        set_prop(&mut cmd, 2, 0xd1bc, &2u16.to_le_bytes());
+        write_frame(&mut cmd, &op(0x101c, 3, vec![0, 0]));
+        read_ok(&mut cmd);
+
+        write_frame(&mut cmd, &op(0x1014, 4, vec![0xd395]));
+        let descriptor = ptp_core::DevicePropDesc::decode(&read_data_reply(&mut cmd))
+            .expect("complete writable PTP string descriptor");
+        assert_eq!(descriptor.code, 0xd395);
+        assert_eq!(descriptor.get_set, 1);
+        assert_eq!(descriptor.current, ptp_core::PropValue::Str(String::new()));
+
+        // A shared InitiateCapture without the AF writes leaves the result alone.
+        let baseline = read_u16_prop(&mut cmd, 5, 0xd209);
+        write_frame(&mut cmd, &op(0x100e, 6, vec![0, 0]));
+        read_ok(&mut cmd);
+        assert_eq!(read_u16_prop(&mut cmd, 7, 0xd209), baseline);
+
+        let lock = |cmd: &mut TcpStream, tid: u32| {
+            set_prop(cmd, tid, 0xd230, &1u16.to_le_bytes());
+            set_prop(cmd, tid + 1, 0xd208, &0xa000u16.to_le_bytes());
+            write_frame(cmd, &op(0x100e, tid + 2, vec![0, 0]));
+            read_ok(cmd);
+            assert_eq!(read_u16_prop(cmd, tid + 3, 0xd209), 1, "operating");
+            read_u16_prop(cmd, tid + 4, 0xd209)
+        };
+        assert_eq!(lock(&mut cmd, 8), 3, "manifest default");
+        assert!(read_handles(&mut cmd, 13).is_empty());
+
+        set_prop(&mut cmd, 14, 0xd230, &1u16.to_le_bytes());
+        set_prop(&mut cmd, 15, 0xd21c, &0u16.to_le_bytes());
+        set_prop(&mut cmd, 16, 0xd208, &6u16.to_le_bytes());
+        write_frame(&mut cmd, &op(0x100e, 17, vec![0, 0]));
+        read_ok(&mut cmd);
+        assert_eq!(read_u16_prop(&mut cmd, 18, 0xd209), 4, "released");
+
+        let mut focus_area = ptp_core::Writer::new();
+        ptp_core::PropValue::Str("-12,34,5".into())
+            .encode(&mut focus_area)
+            .unwrap();
+        set_prop(&mut cmd, 19, 0xd395, &focus_area.into_vec());
+        assert_eq!(lock(&mut cmd, 20), 3, "placed autofocus");
+
+        let invocation = serde_json::json!({
+            "catalogRevision": catalog_revision,
+            "mode": "shooting/stills",
+            "role": "responder",
+            "parameters": [{ "name": "result", "value": 2 }],
+        })
+        .to_string();
+        let mut action = TcpStream::connect_timeout(&control, timeout).unwrap();
+        action.set_read_timeout(Some(timeout)).unwrap();
+        action.set_write_timeout(Some(timeout)).unwrap();
+        write!(
+            action,
+            "POST /actions/autofocusLock HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{invocation}",
+            invocation.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        action.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(lock(&mut cmd, 25), 2, "explicit responder result");
+        assert_eq!(lock(&mut cmd, 30), 3, "default after the override");
+    })
+    .await
+    .unwrap();
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap();
+}
+
 #[test]
 fn service_drives_image_import_over_tcp() {
     let _tmp_card = tmp_card();
