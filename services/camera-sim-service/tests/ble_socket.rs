@@ -299,6 +299,27 @@ fn scenario_with_an_empty_pairing_key_gate_key_fails_to_load() {
 }
 
 #[test]
+fn notification_rejects_competing_fence_triggers_and_unknown_gatt_names() {
+    let dir = tempfile::tempdir().unwrap();
+    for (trigger, message) in [
+        (
+            "afterEachFencedWrite: functionLaunchRequest, afterFencedWrite: { gatt: functionLaunchRequest, ordinal: 2 }",
+            "cannot combine",
+        ),
+        ("afterEachFencedWrite: missingWrite", "missingWrite"),
+    ] {
+        let path = scenario_with_script(
+            &dir,
+            &format!("  - {{ gatt: apState, {trigger}, hex: \"0180\" }}\n"),
+        );
+        let err = BleScenario::load(&path, SharedLink::default())
+            .err()
+            .expect("invalid trigger must fail at load time");
+        assert!(err.to_string().contains(message), "{err}");
+    }
+}
+
+#[test]
 fn scenario_with_invalid_ap_client_wait_fails_to_load() {
     let dir = tempfile::tempdir().unwrap();
     let index = repo("packages/camera-config-data/fuji/index.yaml");
@@ -682,6 +703,10 @@ async fn pair_plan_walked_over_the_socket_matches_the_reference_order() {
 /// The `ble-establish-wifi-ap` exchange for launch mode 4, by hand: baseline
 /// read, subscribe, prep write, fenced launch write, then the credentials.
 async fn handoff(client: &mut Client, ble: &FamilyBleBlock) {
+    handoff_mode(client, ble, "0400").await;
+}
+
+async fn handoff_mode(client: &mut Client, ble: &FamilyBleBlock, mode: &str) {
     let ap_state = uuid(ble, "apState");
     let baseline = client.ok("read", json!({"uuid": ap_state})).await;
     assert_eq!(baseline["value"], json!("0080"));
@@ -697,7 +722,7 @@ async fn handoff(client: &mut Client, ble: &FamilyBleBlock) {
             "write_fenced",
             json!({
                 "uuid": uuid(ble, "functionLaunchRequest"),
-                "value": "0400",
+                "value": mode,
                 "notify_uuid": ap_state,
             }),
         )
@@ -726,6 +751,22 @@ async fn handoff(client: &mut Client, ble: &FamilyBleBlock) {
         )
         .await;
     assert_eq!(unhex(pass["value"].as_str().unwrap()), b"ptpsim-pass");
+}
+
+#[tokio::test]
+async fn repeated_launches_on_one_bluetooth_link_emit_fresh_ap_transitions() {
+    let running = start_server().await;
+    let view = gfx100ii();
+    let ble = view.ble.as_ref().unwrap();
+    let mut client = Client::connect(running.ble_addr).await;
+    scan_and_connect(&mut client).await;
+    client.ok("discover", json!({})).await;
+    for mode in ["0400", "0300", "0400", "0300"] {
+        handoff_mode(&mut client, ble, mode).await;
+        assert!(running.link.is_armed());
+    }
+    drop(client);
+    running.stop().await;
 }
 
 #[tokio::test]
@@ -1196,22 +1237,29 @@ async fn wake_and_transfer_fixture_pushes_the_manifest_state_to_the_reconnected_
 
     let prep = uuid(ble, "imageTransferSetting");
     let launch = uuid(ble, "functionLaunchRequest");
-    client
-        .ok("write", json!({"uuid": prep, "value": "01"}))
-        .await;
-    client
-        .ok(
-            "write_fenced",
-            json!({"uuid": launch, "notify_uuid": ap_state, "value": "0300"}),
-        )
-        .await;
-    for value in ["0280", "0180"] {
-        let ready = json!({"event": "notification", "uuid": ap_state, "value": value});
-        assert_eq!(client.next_message().await, Some(ready));
+    for mode in ["0300", "0400"] {
+        client
+            .ok("write", json!({"uuid": prep, "value": "01"}))
+            .await;
+        client
+            .ok(
+                "write_fenced",
+                json!({"uuid": launch, "notify_uuid": ap_state, "value": mode}),
+            )
+            .await;
+        let start = client.received.len();
+        let value = client.ok("read", json!({"uuid": ap_state})).await;
+        assert_eq!(
+            &client.received[start..client.received.len() - 1],
+            &[
+                json!({"event": "notification", "uuid": ap_state, "value": "0280"}),
+                json!({"event": "notification", "uuid": ap_state, "value": "0180"}),
+            ],
+            "AP handoff for mode {mode}"
+        );
+        assert!(running.link.is_armed(), "the AP handoff armed PTP/IP");
+        assert_eq!(value["value"], "0380");
     }
-    assert!(running.link.is_armed(), "the AP handoff armed PTP/IP");
-    let value = client.ok("read", json!({"uuid": ap_state})).await;
-    assert_eq!(value["value"], "0380");
 
     patch_transfer_state(running.control_addr, false).await;
     for uuid in [&ap_state, &transfer_state] {
@@ -1224,6 +1272,63 @@ async fn wake_and_transfer_fixture_pushes_the_manifest_state_to_the_reconnected_
     }
     client.ok("disconnect", json!({})).await;
     assert_eq!(client.next_message().await, None);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn only_successful_matching_fences_repeat_alongside_ordinal_notifications() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = scenario_with_script(
+        &dir,
+        "  - { gatt: apState, afterFencedWrite: { gatt: functionLaunchRequest, ordinal: 2 }, hex: \"a0\" }\n",
+    );
+    let running = start_server_with_scenario(&path).await;
+    let view = gfx100ii();
+    let ble = view.ble.as_ref().unwrap();
+    let state = uuid(ble, "apState");
+    let launch = uuid(ble, "functionLaunchRequest");
+    let mut client = Client::connect(running.ble_addr).await;
+    scan_and_connect(&mut client).await;
+    client.ok("discover", json!({})).await;
+    client.ok("subscribe", json!({"uuid": state})).await;
+    client
+        .ok("write", json!({"uuid": launch, "value": "0400"}))
+        .await;
+    let invalid = client
+        .call(
+            "write_fenced",
+            json!({
+                "uuid": launch, "value": "0400", "notify_uuid": "unknown",
+            }),
+        )
+        .await;
+    assert_eq!(invalid["ok"], false);
+    client
+        .ok(
+            "write_fenced",
+            json!({
+                "uuid": uuid(ble, "imageTransferSetting"), "value": "01", "notify_uuid": state,
+            }),
+        )
+        .await;
+    client.ok("scan_stop", json!({})).await;
+    assert!(client.notifications(&state).is_empty());
+    for _ in 0..3 {
+        client
+            .ok(
+                "write_fenced",
+                json!({
+                    "uuid": launch.to_ascii_lowercase(), "value": "0400", "notify_uuid": state,
+                }),
+            )
+            .await;
+    }
+    client.ok("scan_stop", json!({})).await;
+    assert_eq!(
+        client.notifications(&state),
+        ["0280", "0180", "a0", "0280", "0180", "0280", "0180"]
+    );
+    drop(client);
     running.stop().await;
 }
 
@@ -1262,6 +1367,7 @@ async fn notifications_released_while_unsubscribed_are_dropped() {
         Vec::<String>::new(),
         "a late subscribe receives nothing released before it"
     );
+    handoff(&mut client, ble).await;
     drop(client);
     running.stop().await;
 }

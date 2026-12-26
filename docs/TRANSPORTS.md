@@ -337,6 +337,10 @@ Notifications:
 - Notifications scripted with `afterFencedWrite` are released only by a
   `write_fenced` to the named characteristic. A plain `write` releases
   nothing.
+- `afterEachFencedWrite` names a write characteristic. Every successful
+  fenced write to it releases a new copy of the notification for current
+  subscribers. Choose at most one trigger per notification. A dropped
+  notification does not consume the rule.
 - `write_fenced` requires `notify_uuid` to be in the catalog; it need not be
   subscribed. The fence discards the notifications buffered on `notify_uuid`
   before the write.
@@ -345,16 +349,16 @@ Notifications:
   connection has not subscribed are dropped. A later `subscribe` does not
   deliver them.
 - Simulator convention, not a GATT rule or a camera fact: a notification
-  scripted with no `afterFencedWrite` is queued when the session's responder
+  scripted without a write trigger is queued when the session's responder
   is built and is delivered after the response to the first `subscribe` to
   its characteristic, whenever that `subscribe` is sent. A `write_fenced`
   whose `notify_uuid` is that characteristic discards it first if it is still
   queued. This keeps the in-process responder's queue model, and it is how a
   scenario models a value the client receives as soon as it enables
   notifications. The golden transcript's first notification is one of these.
-- After every request the server pushes the eligible notifications of each
-  subscribed characteristic: per characteristic in script order, and across
-  characteristics in subscription order.
+- After every request the server visits characteristics in subscription
+  order. For each characteristic it pushes eligible queued notifications
+  in script order, then matching repeated notifications in script order.
 
 Events:
 
@@ -429,7 +433,8 @@ reads:
   <gattName-or-uuid>: { hex: "<hex>" }   # or { utf8: "<text>" }
 notifications:
   - { gatt: <gattName>, afterFencedWrite: { gatt: <gattName>, ordinal: 1 }, hex: "<hex>" }
-  - { gatt: <gattName>, utf8: "<text>" }   # no afterFencedWrite: delivered on subscribe (simulator convention)
+  - { gatt: <gattName>, afterEachFencedWrite: <gattName>, hex: "<hex>" }
+  - { gatt: <gattName>, utf8: "<text>" }   # delivered on subscribe (simulator convention)
 peerDisconnects:
   - { afterRead: <gattName> }
   - { awaitDisconnect: true }
@@ -507,6 +512,8 @@ ordinary fenced AP handoff for clients that request it after the trigger.
 
 `packages/fixtures/ble/gfx100ii-pair-handoff.yaml` serves the GFX100 II legacy
 pairing advert, the `ble-pair` plan and the `ble-establish-wifi-ap` handoff.
+It repeats the scripted launching and launched indications for each fenced
+launch so a client can change modes without disconnecting Bluetooth.
 Each value carries a comment naming its source: manifest data where the
 manifest describes it, otherwise a value already used by a ptpsim test.
 `tests/ble_socket.rs` asserts that its advert is the first discoverable
