@@ -40,6 +40,8 @@ frida_messages.jsonl
 **/captures/
 **/sessions/
 *.raw.bin
+# Local simulator observation bundles under the media root.
+.ptpsim/
 
 # Local credentials (PAT for gh / CI) — never commit
 .env

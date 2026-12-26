@@ -59,6 +59,63 @@ responder path. A dev panel or test harness can host the receiving endpoint.
 More: [tools/camera-sim-tui/README.md](tools/camera-sim-tui/README.md) and
 [docs/CONTAINER.md](docs/CONTAINER.md).
 
+### Run continuous App live view
+
+```sh
+PTPSIM_LIVEVIEW_FPS=60 ./run
+```
+
+The launcher cycles through 30 JPEGs from its default 640×480 frame set. The
+service accepts either `PTPSIM_LIVEVIEW_FPS=60` or `--liveview-fps 60`.
+The override applies to push connections and disables their simulated periodic
+pauses. With no override, the service follows the manifest's timing. Omit the
+override for poll connections, where the client requests each frame individually.
+If the control port already has a healthy instance, `./run` reuses it at its
+current cadence. The requested rate applies when starting a new instance.
+
+Read `metrics.liveview_frames` from `GET /healthz` twice and divide the frame
+count difference by the elapsed seconds to measure outgoing FPS. The TUI shows
+this measurement. Each completed push frame or successful poll with image data
+increments the counter. Command traffic contributes to the byte totals once.
+
+### Exercise a wireless-tether download
+
+```sh
+PTPSIM_CONNECTION=wireless-tether PTPSIM_CONTROL_BIND=127.0.0.1:8081 \
+  PTPSIM_PCSS_SHUTTER_ENQUEUE_COUNT=1 scripts/run-tui
+```
+
+Connect a PCSS client to `127.0.0.1:15740`. The discovery knock listener is
+at `127.0.0.1:51562`. Set `PTPSIM_KNOCK_BIND=''` for a TCP-only launch.
+Set `PTPSIM_LIVEVIEW_DIR=''` to let the selected connection supply its built-in
+frames. The wireless-tether manifest provides 1024×768 JPEGs.
+
+The command session begins with an empty queue. Use the
+TUI's Shutter action (`1`) to enqueue each sample JPEG, or run the PCSS shutter
+sequence from the client. The client enumerates handles with `GetObjectHandles`,
+reads the JPEG, and acknowledges it with `DeleteObject`. The TUI reports the
+transfer queue and completed count. The three bundled sample photos are copies
+of frames 01, 13, and 24 from the 640×480 live-view sequence. Set
+`PTPSIM_MEDIA_ROOT` to a media card directory containing your own JPEGs under
+`DCIM/`.
+
+For gallery previews, `GetObjectInfo` advertises the byte count returned by
+`GetThumb`. The simulator looks for an embedded EXIF thumbnail near the start
+of a JPEG or RAF preview. It can also use a small JPEG (up to 256 KiB) as its
+own preview. A large JPEG without an embedded thumbnail stays available for
+download without triggering an automatic full-size gallery fetch.
+
+For a long-running demonstration, also set `PTPSIM_PCSS_REUSABLE_QUEUE=true`.
+A successful PTP `OpenSession` starts with an empty queue. After the client
+drains a capture with `DeleteObject`, a subsequent shutter can enqueue that
+card handle again. Each handle can appear only once in the queue at a time.
+Open the command session before using the TUI's Shutter action.
+
+When invoking the service binary directly, pass
+`--pcss-shutter-enqueue-count 1 --pcss-reusable-queue` to enable this behavior.
+Without the reusable option, each card handle is available for enqueue once
+per service run.
+
 ### Automate the simulator
 
 `camera-simctl` is a CLI over the control HTTP endpoint (default
@@ -104,7 +161,8 @@ Set `PTPSIM_TRANSFER_ARTIFACT_ROOT` to retain service logs, sparse media, and
 a `results.json` summary after the run.
 
 `--startup-state <file>` on the service applies a YAML/JSON state overlay
-(schema `ptpsim-startup-state/v1`) before listeners serve. The fixture at
+(schema `ptpsim-startup-state/v1`) before listeners serve. For `./run` or
+`scripts/run-tui`, set `PTPSIM_STARTUP_STATE` to the overlay path. The fixture at
 `packages/fixtures/startup-state/gfx100ii-iso-2000.yaml` is a runnable
 example. `packages/fixtures/startup-state/gfx100ii-memory-card-slot1-empty.yaml`
 starts the GFX100 II in its manifest-declared `memoryCardSlot1Empty` state, in

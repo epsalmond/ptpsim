@@ -32,7 +32,8 @@ manifest connection and command-line options require it.
 
 The process runs as numeric uid/gid `65532`. `GET /healthz` returns HTTP 200
 after the service is ready. The image healthcheck calls that endpoint on its
-default loopback control bind.
+default loopback control bind. The default media root contains the three JPEGs
+from `packages/fixtures/gfx100ii/`, also used by the local launcher.
 
 The default control bind is container-local. Publish the port and override the
 bind when the host or another container must reach it:
@@ -50,6 +51,20 @@ docker run --rm \
     --control-bind '0.0.0.0:8080' \
     --liveview-dir /etc/ptpsim/liveview/640x480
 ```
+
+Set `PTPSIM_LIVEVIEW_FPS=60` or add `--liveview-fps 60` to run the App push
+stream at 60 FPS continuously.
+With this option, the service bypasses the manifest's synthetic pauses and
+skips missed intervals when a client falls behind.
+
+For a reusable transfer demonstration on the `wireless-tether` connection,
+pass `--pcss-shutter-enqueue-count 1 --pcss-reusable-queue`. You can also set
+`PTPSIM_PCSS_REUSABLE_QUEUE=true` in the container environment and pass the
+positive enqueue count on the command line. Use transferable card media under
+the media root. Each successful PTP session starts with an empty queue, and
+later shutters can enqueue media handles that were drained. The default
+startup-seeded and finite shutter-fed queue policies keep their existing
+behavior.
 
 ## Startup state
 

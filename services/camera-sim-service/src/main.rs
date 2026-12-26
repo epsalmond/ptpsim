@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use camera_sim::StateOverlay;
-use camera_sim_service::{Config, Server};
+use camera_sim_service::{Config, Server, MAX_LIVEVIEW_FPS};
 use clap::Parser;
 
 mod logging;
@@ -52,6 +52,9 @@ struct Args {
     /// PCSS handles to enqueue after each shutter sequence; 0 seeds all at startup.
     #[arg(long, default_value_t = 0)]
     pcss_shutter_enqueue_count: u32,
+    /// Allow drained card handles to be enqueued again in a shutter-driven PCSS queue.
+    #[arg(long, env = "PTPSIM_PCSS_REUSABLE_QUEUE")]
+    pcss_reusable_queue: bool,
     /// Control HTTP bind (loopback by default).
     #[arg(long, default_value = "127.0.0.1:8080")]
     control_bind: SocketAddr,
@@ -61,6 +64,9 @@ struct Args {
     /// Poll delivery sends a frame per successful poll.
     #[arg(long)]
     liveview_dir: Option<PathBuf>,
+    /// Set continuous push live-view frames per second, overriding manifest timing and pauses.
+    #[arg(long, env = "PTPSIM_LIVEVIEW_FPS", value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_LIVEVIEW_FPS)))]
+    liveview_fps: Option<u32>,
     /// Configure a named local JPEG set for startup and live state overlays. Repeat for each set.
     #[arg(long = "liveview-fixture", value_name = "ID=DIR", value_parser = parse_liveview_fixture)]
     liveview_fixtures: Vec<(String, PathBuf)>,
@@ -118,7 +124,18 @@ async fn main() -> anyhow::Result<()> {
         state_callback: args.state_callback,
     };
 
-    let mut server = Server::bind_with_liveview_fixtures(config, args.liveview_fixtures).await?;
+    let mut server = Server::bind_with_options(
+        config,
+        camera_sim_service::SimulationOptions {
+            liveview_fixtures: args.liveview_fixtures,
+            pcss_reusable_queue: args.pcss_reusable_queue,
+        },
+    )
+    .await?;
+    if let Some(fps) = args.liveview_fps {
+        server.set_liveview_fps(fps)?;
+        tracing::info!(fps, "continuous live-view pacing configured");
+    }
     if let (Some(bind), Some(scenario)) = (args.ble_bind, args.ble_scenario.as_deref()) {
         server
             .enable_ble_socket(bind, scenario, args.ble_allow_non_loopback)
@@ -188,6 +205,14 @@ mod tests {
 
     fn parse(extra: &[&str]) -> Result<Args, clap::Error> {
         Args::try_parse_from(REQUIRED.iter().chain(extra))
+    }
+
+    #[test]
+    fn liveview_fps_flag_accepts_positive_rates() {
+        assert!(parse(&["--liveview-fps", "60"]).is_ok());
+        for invalid in ["0", "-1", "1001"] {
+            assert!(parse(&["--liveview-fps", invalid]).is_err());
+        }
     }
 
     #[test]

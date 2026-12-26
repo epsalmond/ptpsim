@@ -23,7 +23,6 @@ use camera_sim_service::{Config, Server};
 use if_addrs::{get_if_addrs, IfAddr};
 #[cfg(target_os = "linux")]
 use ptp_core::{PtpCodec, PtpIpPacket};
-#[cfg(target_os = "linux")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct NoopObserver;
@@ -839,7 +838,6 @@ fn linux_loopback_interface() -> (String, Ipv4Addr) {
         .expect("usable IPv4 loopback interface")
 }
 
-#[cfg(target_os = "linux")]
 async fn receive_discovery_and_notify(
     knock: &tokio::net::UdpSocket,
     callback_port: u16,

@@ -877,15 +877,23 @@ capture.
 
 The generic responder `PropertyTransition` mutation identifies a target
 property, an optional initial scalar, a terminal fixed or parameter-supplied
-scalar, and `settleAfterPolls`. It is installed only by an explicit responder-
-role invocation. Simulator contract tests invoke that role to seed the state
-observed by the initiator; they do not add unconditional effects to shared
-operations.
+scalar, and `settleAfterPolls`. An explicit responder invocation seeds the
+state observed by the initiator. On the simulator's command socket, a
+transition with responder defaults also runs after a matching initiator
+sequence of required literal property writes and a literal operation request.
+The sequence is scoped to its manifest connection and mode. An explicit
+result supplied before the matching sequence takes precedence once. Status
+reads before that sequence observe the requested result without consuming the
+override. The matching final operation restarts the poll count. Closing the
+session or losing its transport discards any unused override.
 
 For the #340 PCSS action, `0xD395` is optional on every attempt. Absence skips
 its write; presence must encode exactly three signed decimal fields according
 to the property's `structuredText` declaration. The action polls `0xD209` and
 captures the terminal value from the satisfying poll without a follow-up read.
+The simulator returns the manifest's default lock result, `3`, on the
+second poll. To exercise a successful lock, invoke the responder role with
+`result: 2` before sending the wire sequence.
 
 `PtpExecutionOutcome` returns numeric and string scalar scope, captured
 collections, ordered data outputs (payload plus final response parameters and

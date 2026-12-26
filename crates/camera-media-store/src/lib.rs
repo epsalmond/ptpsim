@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use ptp_core::codes::format;
 use ptp_core::ObjectInfo;
@@ -142,6 +143,45 @@ struct Entry {
     is_dir: bool,
     size: u64,
     format: u16,
+    preview: OnceLock<Option<FileSpan>>,
+}
+
+impl Entry {
+    // A gallery may walk the whole card before the user chooses an image.
+    // Bound both metadata I/O and automatic previews, once per card scan.
+    fn preview(&self) -> Option<FileSpan> {
+        *self
+            .preview
+            .get_or_init(|| self.find_preview().ok().flatten())
+    }
+
+    fn find_preview(&self) -> Result<Option<FileSpan>, MediaError> {
+        const LIMIT: u64 = 256 * 1024;
+        let jpeg = match self.format {
+            fmt::RAF => raf_header_preview(&self.path)?.ok_or(MediaError::NoPreview)?,
+            format::EXIF_JPEG => FileSpan {
+                offset: 0,
+                len: self.size,
+            },
+            _ => return Ok(None),
+        };
+        if jpeg.len < 4 {
+            return Ok(None);
+        }
+        let mut file = File::open(&self.path)?;
+        let header = FileSpan {
+            offset: jpeg.offset,
+            len: jpeg.len.min(LIMIT),
+        };
+        if let Some(thumb) = jpeg_exif_thumbnail_reader(&mut file, header)? {
+            return Ok(Some(thumb));
+        }
+        Ok((self.format == format::EXIF_JPEG
+            && jpeg.len <= LIMIT
+            && read_at(&mut file, 0, 2)? == [0xff, 0xd8]
+            && read_at(&mut file, jpeg.len - 2, 2)? == [0xff, 0xd9])
+        .then_some(jpeg))
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -220,6 +260,7 @@ impl MediaStore {
                     is_dir,
                     size,
                     format,
+                    preview: OnceLock::new(),
                 },
             );
         }
@@ -273,11 +314,17 @@ impl MediaStore {
             .collect()
     }
 
+    /// Return scanned metadata without opening media files to look for previews.
+    pub fn object_format(&self, handle: ObjectHandle) -> Result<u16, MediaError> {
+        Ok(self.entry(handle)?.format)
+    }
+
     /// Generate `ObjectInfo`, applying the 32-bit size ceiling for oversize
     /// objects.
     pub fn object_info(&self, handle: ObjectHandle) -> Result<ObjectInfo, MediaError> {
         let e = self.entry(handle)?;
         let reported_size = e.size.min(SIZE_CEILING) as u32;
+        let preview = e.preview();
         let filename = e
             .path
             .file_name()
@@ -288,6 +335,8 @@ impl MediaStore {
             storage_id: 0x0001_0001,
             object_format: e.format,
             object_compressed_size: reported_size,
+            thumb_format: preview.map_or(0, |_| format::EXIF_JPEG),
+            thumb_compressed_size: preview.map_or(0, |span| span.len as u32),
             parent_object: e.parent,
             association_type: if e.is_dir { 1 } else { 0 },
             filename,
@@ -317,10 +366,17 @@ impl MediaStore {
         })
     }
 
-    /// Extract a thumbnail. For RAF, returns the EXIF thumbnail embedded in
-    /// the RAF header preview JPEG. For JPEG, returns the file.
+    /// Return exactly the advertised preview. Preserve explicit GetThumb
+    /// requests for files without a bounded preview.
     pub fn thumbnail(&self, handle: ObjectHandle) -> Result<ByteSource, MediaError> {
         let e = self.entry(handle)?;
+        if let Some(span) = e.preview() {
+            return Ok(ByteSource::FileRange {
+                path: e.path.clone(),
+                offset: span.offset,
+                len: span.len,
+            });
+        }
         match e.format {
             fmt::RAF => extract_raf_thumbnail(&e.path),
             format::EXIF_JPEG => Ok(ByteSource::FileRange {
@@ -796,6 +852,44 @@ mod tests {
     }
 
     #[test]
+    fn gallery_only_advertises_bounded_jpeg_previews() {
+        let dir = tmpdir();
+        let root = dir.path();
+        let thumbnail = b"\xff\xd8TINY-THUMB\xff\xd9";
+        let mut large = jpeg_with_exif_thumbnail(thumbnail, b"FULL-IMAGE");
+        large.resize(300_000, 0);
+        write(&root.join("DCIM/1.JPG"), &large);
+        write(&root.join("DCIM/2.JPG"), thumbnail);
+        let mut unembedded = thumbnail.to_vec();
+        unembedded.resize(300_000, 0);
+        write(&root.join("DCIM/3.JPG"), &unembedded);
+        write(&root.join("DCIM/4.JPG"), b"");
+        write(&root.join("DCIM/5.JPG"), b"invalid");
+
+        let mut store = MediaStore::open(root).unwrap();
+        store.scan().unwrap();
+        let handles = store.handles(ObjectQuery {
+            parent: None,
+            format: Some(format::EXIF_JPEG),
+        });
+        assert_eq!(handles.len(), 5);
+        for h in handles {
+            let info = store.object_info(h).unwrap();
+            match info.filename.as_str() {
+                "1.JPG" | "2.JPG" => {
+                    assert_eq!(info.thumb_format, format::EXIF_JPEG);
+                    assert_eq!(info.thumb_compressed_size as usize, thumbnail.len());
+                    assert_eq!(store.thumbnail(h).unwrap().read().unwrap(), thumbnail);
+                }
+                _ => {
+                    assert_eq!(info.thumb_format, 0);
+                    assert_eq!(info.thumb_compressed_size, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn raf_thumbnail_uses_exif_thumbnail_not_header_preview() {
         let _dir = tmpdir();
         let root = _dir.path();
@@ -816,6 +910,9 @@ mod tests {
             .expect("RAF header preview");
         assert_eq!(preview_span.offset, 0x94);
         assert_eq!(preview_span.len, preview.len() as u64);
+        let info = store.object_info(h).unwrap();
+        assert_eq!(info.thumb_format, format::EXIF_JPEG);
+        assert_eq!(info.thumb_compressed_size as usize, thumbnail.len());
 
         let src = store.thumbnail(h).unwrap();
         if let ByteSource::FileRange { offset, len, .. } = &src {

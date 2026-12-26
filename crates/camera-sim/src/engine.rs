@@ -5,7 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use camera_config::model::{Action, ScalarEncoding, SetPropValue, Step, StepParam};
+use camera_config::model::{
+    Action, MissingRuntimeValue, ScalarEncoding, SetPropValue, Step, StepParam,
+};
 use camera_config::{
     parse_hex_bytes, parse_hex_code, ActionArgumentValue, ActionVerb, CameraInitiatedMetadataPhase,
     CameraManifest, ConnectionLifecycleSnapshot, ConnectionLifecycleTraceEvent,
@@ -63,6 +65,7 @@ struct TransferQueue {
     handles: Vec<u32>,
     available: BTreeSet<u32>,
     next_index: usize,
+    reusable: bool,
     enqueue_per_shutter: u32,
     shutter_sequence: Option<Vec<GateMatcher>>,
     shutter_progress: usize,
@@ -176,6 +179,7 @@ impl TransferQueue {
         TransferQueue {
             connection,
             next_index: handles.len(),
+            reusable: false,
             handles,
             available,
             enqueue_per_shutter: 0,
@@ -197,6 +201,7 @@ impl TransferQueue {
             handles,
             available: BTreeSet::new(),
             next_index: 0,
+            reusable: false,
             enqueue_per_shutter,
             shutter_sequence: Some(shutter_sequence),
             shutter_progress: 0,
@@ -225,20 +230,33 @@ impl TransferQueue {
         drained
     }
 
-    fn enqueue_count(&mut self, count: u32) -> usize {
-        let before = self.available.len();
-        for _ in 0..count {
-            let Some(handle) = self.handles.get(self.next_index).copied() else {
-                break;
-            };
-            self.available.insert(handle);
-            self.next_index += 1;
-        }
-        self.available.len() - before
+    fn pending_enqueue_count(&self, count: u32) -> usize {
+        let remaining = if self.reusable {
+            self.handles.len() - self.available.len()
+        } else {
+            self.handles.len() - self.next_index
+        };
+        usize::try_from(count).unwrap_or(usize::MAX).min(remaining)
     }
 
-    fn enqueue_next(&mut self) {
-        self.enqueue_count(self.enqueue_per_shutter);
+    fn enqueue(&mut self, count: u32) -> Vec<u32> {
+        let limit = self.pending_enqueue_count(count);
+        let mut added = Vec::with_capacity(limit);
+        // A full pass is enough even when most card handles are still queued.
+        for _ in 0..self.handles.len() {
+            if added.len() == limit {
+                break;
+            }
+            if self.next_index == self.handles.len() {
+                self.next_index = 0;
+            }
+            let handle = self.handles[self.next_index];
+            self.next_index += 1;
+            if self.available.insert(handle) {
+                added.push(handle);
+            }
+        }
+        added
     }
 }
 
@@ -248,6 +266,14 @@ enum GateMatcher {
     GetProp { prop: u16 },
     SendOp { op: u16, params: Vec<u32> },
     SuccessfulOperation { op: u16 },
+}
+
+struct WirePropertyTransition {
+    connection: String,
+    mode: String,
+    steps: Vec<GateMatcher>,
+    progress: usize,
+    transition: PreparedPropertyTransition,
 }
 
 /// The engine's answer to one operation: a bare response, a data phase plus
@@ -276,6 +302,8 @@ pub enum Reply {
 pub struct Engine {
     manifest: CameraManifest,
     gate_sequences: Vec<GateSequence>,
+    wire_property_transitions: Vec<WirePropertyTransition>,
+    explicit_property_transitions: BTreeMap<u16, PreparedPropertyTransition>,
     store: MediaStore,
     state: CameraState,
     lifecycle: ConnectionLifecycleTracker,
@@ -324,6 +352,8 @@ impl Engine {
         let mut engine = Engine {
             manifest,
             gate_sequences,
+            wire_property_transitions: Vec::new(),
+            explicit_property_transitions: BTreeMap::new(),
             store,
             state,
             lifecycle: ConnectionLifecycleTracker::default(),
@@ -346,6 +376,7 @@ impl Engine {
             event_generation: 0,
             active_states: BTreeSet::new(),
         };
+        engine.wire_property_transitions = engine.compile_wire_property_transitions();
         let handles = engine.camera_initiated_media_handles();
         if engine.manifest.camera_initiated_transfer.is_some() {
             engine.camera_initiated_queue = Some(CameraInitiatedQueue::new(handles));
@@ -361,6 +392,8 @@ impl Engine {
         if self.connection != connection {
             self.cancel_postview();
             self.polled_live_view_armed = false;
+            self.clear_wire_property_transition_progress();
+            self.explicit_property_transitions.clear();
         }
         self.connection.clear();
         self.connection.push_str(connection);
@@ -422,6 +455,8 @@ impl Engine {
     fn clear_session(&mut self) {
         self.cancel_postview();
         self.polled_live_view_armed = false;
+        self.clear_wire_property_transition_progress();
+        self.explicit_property_transitions.clear();
         self.state.reset_gates();
         self.state.active_mode = None;
         self.camera_initiated_pre_mode_probe_armed = false;
@@ -785,44 +820,84 @@ impl Engine {
     ) -> Result<(), String> {
         match prepared {
             PreparedResponderMutation::EnqueueObjects { count, affected } => {
-                let applied = self.enqueue_standard_objects(*count)?;
-                debug_assert_eq!(applied, *affected, "preflighted responder mutation drifted");
-                if applied > 0
-                    && self
-                        .manifest
-                        .events
-                        .keys()
-                        .any(|k| k.eq_ignore_ascii_case("0x4002"))
-                {
-                    if let Some(queue) = &self.transfer_queue {
-                        let start = queue.next_index.saturating_sub(applied);
-                        for &handle in &queue.handles[start..queue.next_index] {
-                            self.state.push_event_with_params(0x4002, vec![handle]);
-                        }
-                    }
-                }
+                let queue = self
+                    .transfer_queue
+                    .as_mut()
+                    .ok_or_else(|| "standard object queue is not configured".to_string())?;
+                let added = queue.enqueue(*count);
+                debug_assert_eq!(
+                    added.len(),
+                    *affected,
+                    "preflighted responder mutation drifted"
+                );
+                self.record_object_added_events(added);
             }
             PreparedResponderMutation::PropertyTransition(transition) => {
-                let ptype = self
-                    .manifest
-                    .property(transition.target)
-                    .and_then(|property| property.ptype.as_deref());
-                if let Some(initial) = transition.initial {
-                    self.state.props.insert(
-                        transition.target,
-                        property_transition_value(ptype, initial)
-                            .expect("prepared initial transition value must encode"),
-                    );
-                }
-                self.state.arm_effect(
-                    transition.target,
-                    property_transition_value(ptype, transition.terminal)
-                        .expect("prepared terminal transition value must encode"),
-                    transition.settle_after_polls,
-                );
+                self.arm_property_transition(transition);
+                self.explicit_property_transitions
+                    .insert(transition.target, transition.clone());
             }
         }
         Ok(())
+    }
+
+    fn arm_property_transition(&mut self, transition: &PreparedPropertyTransition) {
+        let ptype = self
+            .manifest
+            .property(transition.target)
+            .and_then(|property| property.ptype.as_deref());
+        if let Some(initial) = transition.initial {
+            self.state.props.insert(
+                transition.target,
+                property_transition_value(ptype, initial)
+                    .expect("prepared initial transition value must encode"),
+            );
+        }
+        self.state.arm_effect(
+            transition.target,
+            property_transition_value(ptype, transition.terminal)
+                .expect("prepared terminal transition value must encode"),
+            transition.settle_after_polls,
+        );
+    }
+
+    fn compile_wire_property_transitions(&self) -> Vec<WirePropertyTransition> {
+        let mut bindings = Vec::new();
+        for (connection, profile) in &self.manifest.connections {
+            for action in profile.actions.values() {
+                let (Some(initiator), Some(responder)) = (&action.initiator, &action.responder)
+                else {
+                    continue;
+                };
+                let ResponderMutation::PropertyTransition { .. } = &responder.mutation else {
+                    continue;
+                };
+                let Some(parameters) = responder
+                    .params
+                    .iter()
+                    .map(|param| Some((param.name.clone(), u64::from(param.default?).into())))
+                    .collect::<Option<BTreeMap<_, _>>>()
+                else {
+                    continue;
+                };
+                let Ok(PreparedResponderMutation::PropertyTransition(transition)) =
+                    self.prepare_responder_mutation(&responder.mutation, &parameters)
+                else {
+                    continue;
+                };
+                let Some(steps) = wire_property_transition_steps(&initiator.steps) else {
+                    continue;
+                };
+                bindings.push(WirePropertyTransition {
+                    connection: connection.clone(),
+                    mode: action.mode.clone(),
+                    steps,
+                    progress: 0,
+                    transition,
+                });
+            }
+        }
+        bindings
     }
 
     /// Apply the closed responder action primitive after catalog resolution.
@@ -832,7 +907,7 @@ impl Engine {
             .transfer_queue
             .as_mut()
             .ok_or_else(|| "standard object queue is not configured".to_string())?;
-        Ok(queue.enqueue_count(count))
+        Ok(queue.enqueue(count).len())
     }
 
     /// Return the number of objects an enqueue would make available without
@@ -844,9 +919,7 @@ impl Engine {
             .transfer_queue
             .as_ref()
             .ok_or_else(|| "standard object queue is not configured".to_string())?;
-        Ok(usize::try_from(count)
-            .unwrap_or(usize::MAX)
-            .min(queue.handles.len().saturating_sub(queue.next_index)))
+        Ok(queue.pending_enqueue_count(count))
     }
 
     /// Seed an already configured shutter-driven queue before a session opens,
@@ -866,7 +939,7 @@ impl Engine {
                 queue.connection
             ));
         }
-        Ok(queue.enqueue_count(count))
+        Ok(queue.enqueue(count).len())
     }
 
     /// Seed field-observed Device Busy replies for repeated InitiateCapture
@@ -993,6 +1066,24 @@ impl Engine {
         Ok(())
     }
 
+    /// Allow drained handles to be enqueued again and scope queued objects to
+    /// each successfully opened PTP session.
+    pub fn enable_standard_object_queue_reuse(&mut self) -> Result<(), String> {
+        let queue = self
+            .transfer_queue
+            .as_mut()
+            .filter(|queue| queue.shutter_sequence.is_some())
+            .ok_or_else(|| "a shutter-driven standard object queue is required".to_string())?;
+        queue.reusable = true;
+        Ok(())
+    }
+
+    pub fn standard_object_queue_is_reusable(&self) -> bool {
+        self.transfer_queue
+            .as_ref()
+            .is_some_and(|queue| queue.reusable)
+    }
+
     fn ok(tid: u32) -> Reply {
         Reply::Response(OperationResponse {
             code: resp::OK,
@@ -1116,9 +1207,78 @@ impl Engine {
         materialize_data: impl FnOnce() -> Option<Vec<u8>>,
     ) -> Reply {
         std::mem::swap(&mut self.lifecycle, lifecycle);
+        let advance_transition = !self.wire_property_transitions.is_empty()
+            && !self.operation_is_silent(req.code)
+            && !(req.code == op::SET_DEVICE_PROP_VALUE
+                && req
+                    .params
+                    .first()
+                    .is_some_and(|prop| self.property_is_write_silent(*prop as u16)));
         let reply = self.on_operation_with_data(req, data_in, materialize_data);
+        if advance_transition && reply_is_ok(&reply) {
+            self.advance_wire_property_transitions(req, data_in);
+        }
         std::mem::swap(&mut self.lifecycle, lifecycle);
         reply
+    }
+
+    fn clear_wire_property_transition_progress(&mut self) {
+        for binding in &mut self.wire_property_transitions {
+            binding.progress = 0;
+        }
+    }
+
+    fn advance_wire_property_transitions(
+        &mut self,
+        req: &OperationRequest,
+        data_in: Option<&[u8]>,
+    ) {
+        // An identity probe may arrive from another socket between setup writes.
+        if req.code == op::GET_DEVICE_INFO {
+            return;
+        }
+        let mode = self.state.manifest_mode_path();
+        let mut completed = Vec::new();
+        for binding in &mut self.wire_property_transitions {
+            if binding.connection != self.connection
+                || (!binding.mode.is_empty()
+                    && mode != binding.mode
+                    && !mode
+                        .strip_prefix(&binding.mode)
+                        .is_some_and(|rest| rest.starts_with('/')))
+            {
+                binding.progress = 0;
+                continue;
+            }
+            let matches =
+                |step: &GateMatcher| gate_match_for_manifest(&self.manifest, step, req, data_in);
+            if matches(&binding.steps[binding.progress]) {
+                binding.progress += 1;
+            } else {
+                binding.progress = usize::from(matches(&binding.steps[0]));
+            }
+            if binding.progress == binding.steps.len() {
+                binding.progress = 0;
+                completed.push(binding.transition.clone());
+            }
+        }
+        for transition in completed {
+            // A status poll can already have advanced the manually requested
+            // result. Restart its settle count when the matching recipe runs.
+            let selected = self
+                .explicit_property_transitions
+                .get(&transition.target)
+                .filter(|explicit| {
+                    explicit.initial == transition.initial
+                        && explicit.settle_after_polls == transition.settle_after_polls
+                })
+                .cloned();
+            if selected.is_some() {
+                self.explicit_property_transitions
+                    .remove(&transition.target);
+            }
+            self.arm_property_transition(selected.as_ref().unwrap_or(&transition));
+        }
     }
 
     /// Handle one operation while recording lifecycle transitions in a
@@ -1237,9 +1397,15 @@ impl Engine {
                     return Self::err(tid, resp::INVALID_PARAMETER);
                 }
                 self.state.reset_gates();
+                self.clear_wire_property_transition_progress();
                 self.state.active_mode = None;
                 self.camera_initiated_pre_mode_probe_armed = false;
                 self.polled_live_view_armed = false;
+                if let Some(queue) = self.transfer_queue.as_mut().filter(|queue| queue.reusable) {
+                    queue.available.clear();
+                    queue.next_index = 0;
+                    queue.shutter_progress = 0;
+                }
                 self.state.session_open = true;
                 self.state.phase = Phase::SessionOpen;
                 self.record_lifecycle(ConnectionLifecycleTransition::PtpSessionOpened);
@@ -1327,7 +1493,7 @@ impl Engine {
                     } else {
                         Self::err(tid, resp::INVALID_OBJECT_HANDLE)
                     }
-                } else if self.store.object_info(p(0)).is_ok() {
+                } else if self.store.object_format(p(0)).is_ok() {
                     Self::ok(tid)
                 } else {
                     Self::err(tid, resp::INVALID_OBJECT_HANDLE)
@@ -1592,6 +1758,10 @@ impl Engine {
         let Some(queue) = &mut self.transfer_queue else {
             return;
         };
+        // Identity reads on another socket can arrive between shutter steps.
+        if queue.reusable && req.code == op::GET_DEVICE_INFO {
+            return;
+        }
         let Some(sequence) = &queue.shutter_sequence else {
             return;
         };
@@ -1608,20 +1778,21 @@ impl Engine {
         }
         if queue.shutter_progress >= sequence.len() {
             queue.shutter_progress = 0;
-            let before = queue.available.len();
-            queue.enqueue_next();
-            let added = queue.available.len() - before;
-            if added > 0
-                && self
-                    .manifest
-                    .events
-                    .keys()
-                    .any(|k| k.eq_ignore_ascii_case("0x4002"))
-            {
-                let start = queue.next_index.saturating_sub(added);
-                for &handle in &queue.handles[start..queue.next_index] {
-                    self.state.push_event_with_params(0x4002, vec![handle]);
-                }
+            let added = queue.enqueue(queue.enqueue_per_shutter);
+            self.record_object_added_events(added);
+        }
+    }
+
+    fn record_object_added_events(&mut self, handles: Vec<u32>) {
+        if !handles.is_empty()
+            && self
+                .manifest
+                .events
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("0x4002"))
+        {
+            for handle in handles {
+                self.state.push_event_with_params(0x4002, vec![handle]);
             }
         }
     }
@@ -1875,19 +2046,20 @@ impl Engine {
             .handles(ObjectQuery::default())
             .into_iter()
             .filter(|handle| {
-                let Ok(info) = self.store.object_info(*handle) else {
+                let Ok(object_format) = self.store.object_format(*handle) else {
                     return false;
                 };
-                if info.object_format == ASSOCIATION {
+                if object_format == ASSOCIATION {
                     return false;
                 }
                 self.manifest
                     .media
                     .as_ref()
                     .and_then(|media| {
-                        media.formats.iter().find(|(code, _)| {
-                            parse_hex_code(code.as_str()) == Some(info.object_format)
-                        })
+                        media
+                            .formats
+                            .iter()
+                            .find(|(code, _)| parse_hex_code(code.as_str()) == Some(object_format))
                     })
                     .is_some_and(|(_, format)| format.is_photos_compatible && !format.is_movie)
             })
@@ -2565,8 +2737,8 @@ impl Engine {
             .into_iter()
             .filter(|h| {
                 self.store
-                    .object_info(*h)
-                    .map(|oi| oi.object_format != ASSOCIATION)
+                    .object_format(*h)
+                    .map(|format| format != ASSOCIATION)
                     .unwrap_or(false)
             })
             .collect()
@@ -2577,8 +2749,8 @@ impl Engine {
             .into_iter()
             .filter(|h| {
                 self.store
-                    .object_info(*h)
-                    .map(|oi| !self.object_format_is_movie(oi.object_format))
+                    .object_format(*h)
+                    .map(|format| !self.object_format_is_movie(format))
                     .unwrap_or(false)
             })
             .collect()
@@ -2900,6 +3072,49 @@ fn matcher_for_step(step: &Step) -> Option<GateMatcher> {
     None
 }
 
+fn wire_property_transition_steps(steps: &[Step]) -> Option<Vec<GateMatcher>> {
+    // The simulator can infer a trigger from a deterministic write sequence
+    // followed by an operation. The initiator may perform optional setup first,
+    // or await the result after the mutation. Neither identifies the trigger.
+    let steps = if steps.last().is_some_and(|step| step.await_until.is_some()) {
+        &steps[..steps.len() - 1]
+    } else {
+        steps
+    };
+    let (trigger, setup) = steps.split_last()?;
+    let mut matchers = setup
+        .iter()
+        .skip_while(|step| {
+            step.set_prop.is_some()
+                && (step.tolerant
+                    || matches!(
+                        &step.value,
+                        Some(SetPropValue::Runtime(value))
+                            if value.if_missing == MissingRuntimeValue::Skip
+                    ))
+        })
+        .map(|step| {
+            if step.tolerant || step.repeat != 1 {
+                return None;
+            }
+            match matcher_for_step(step)? {
+                matcher @ GateMatcher::SetProp { value: Some(_), .. } => Some(matcher),
+                _ => None,
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let trigger_match = matcher_for_step(trigger)?;
+    if matchers.is_empty()
+        || trigger.tolerant
+        || trigger.repeat != 1
+        || !matches!(trigger_match, GateMatcher::SendOp { .. })
+    {
+        return None;
+    }
+    matchers.push(trigger_match);
+    Some(matchers)
+}
+
 fn matcher_sequence_for_steps(steps: &[Step]) -> Option<Vec<GateMatcher>> {
     let mut sequence = Vec::new();
     for step in steps {
@@ -3182,6 +3397,26 @@ connections:
     fn assert_live_view_capture_response(engine: &mut Engine, tid: u32, expected: u16) {
         let reply = engine.on_operation(&req(op::INITIATE_OPEN_CAPTURE, tid, vec![0, 0]), None);
         assert_eq!(response_code_of(reply), expected);
+    }
+
+    #[test]
+    fn configuring_card_queues_does_not_load_gallery_previews() {
+        let (mut engine, directory) = live_view_capture_engine(LiveViewDeliveryKind::Poll);
+        engine
+            .configure_standard_object_queue(Engine::DEFAULT_CONNECTION, 1)
+            .unwrap();
+        let handle = engine.store_file_handles()[0];
+        // Leave the directory entry and length unchanged. Reading the original
+        // JPEG while setting up either queue would have cached a preview.
+        std::fs::write(directory.path().join("image.jpg"), b"oops").unwrap();
+        assert_eq!(
+            engine
+                .store
+                .object_info(handle)
+                .unwrap()
+                .thumb_compressed_size,
+            0
+        );
     }
 
     #[test]

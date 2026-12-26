@@ -21,7 +21,9 @@ INSTANCE_ID="${PTPSIM_INSTANCE_ID:-local}"
 CONNECTION="${PTPSIM_CONNECTION:-app}"
 MANIFEST="${PTPSIM_MANIFEST:-$SCRIPT_DIR/packages/camera-config-data/fuji/gfx100ii/gfx100ii.consolidated.yaml}"
 MEDIA_ROOT="${PTPSIM_MEDIA_ROOT:-$SCRIPT_DIR/packages/fixtures/gfx100ii}"
-LIVEVIEW_DIR="${PTPSIM_LIVEVIEW_DIR:-$SCRIPT_DIR/packages/fixtures/liveview/640x480}"
+LIVEVIEW_DIR="${PTPSIM_LIVEVIEW_DIR-$SCRIPT_DIR/packages/fixtures/liveview/640x480}"
+LIVEVIEW_FPS="${PTPSIM_LIVEVIEW_FPS:-}"
+STARTUP_STATE="${PTPSIM_STARTUP_STATE:-}"
 
 # Binds. Loopback by default so a local simulator reaches them; override to [::]:…
 # / 0.0.0.0:… to expose to other hosts. Control stays loopback unless overridden.
@@ -48,7 +50,8 @@ esac
 COMMAND_BIND="${PTPSIM_COMMAND_BIND:-$DEFAULT_COMMAND_BIND}"
 EVENT_BIND="${PTPSIM_EVENT_BIND:-$DEFAULT_EVENT_BIND}"
 LIVEVIEW_BIND="${PTPSIM_LIVEVIEW_BIND:-$DEFAULT_LIVEVIEW_BIND}"
-KNOCK_BIND="${PTPSIM_KNOCK_BIND:-$DEFAULT_KNOCK_BIND}"
+# An explicitly empty value disables discovery for a direct TCP connection.
+KNOCK_BIND="${PTPSIM_KNOCK_BIND-$DEFAULT_KNOCK_BIND}"
 PCSS_INIT_FAILS="${PTPSIM_PCSS_INIT_FAILS:-0}"
 PCSS_SHUTTER_ENQUEUE_COUNT="${PTPSIM_PCSS_SHUTTER_ENQUEUE_COUNT:-0}"
 CONTROL_BIND="${PTPSIM_CONTROL_BIND:-127.0.0.1:8080}"
@@ -84,6 +87,9 @@ healthcheck() { curl -fsS --max-time 1 "$HEALTH_URL" >/dev/null 2>&1; }
 # Idempotency: bail out cleanly if an instance is already serving this control port.
 if healthcheck; then
   echo "ptpsim already healthy at $HEALTH_URL — not starting a second instance."
+  if [[ -n "$LIVEVIEW_FPS" ]]; then
+    echo "The running instance keeps its live-view cadence. Requested $LIVEVIEW_FPS FPS applies to a fresh launch." >&2
+  fi
   echo "Connect a PTP/IP client to ${COMMAND_HOST}:${COMMAND_PORT}"
   curl -fsS --max-time 1 "$HEALTH_URL" 2>/dev/null || true
   echo
@@ -114,6 +120,9 @@ run_args=(
   --media-root "$MEDIA_ROOT"
   --control-bind "$CONTROL_BIND"
 )
+if [[ -n "$STARTUP_STATE" ]]; then
+  run_args+=(--startup-state "$STARTUP_STATE")
+fi
 if [[ -n "$COMMAND_BIND" ]]; then
   run_args+=(--command-bind "$COMMAND_BIND")
 fi
@@ -132,7 +141,9 @@ fi
 if [[ "$PCSS_SHUTTER_ENQUEUE_COUNT" != "0" ]]; then
   run_args+=(--pcss-shutter-enqueue-count "$PCSS_SHUTTER_ENQUEUE_COUNT")
 fi
-if [[ -d "$LIVEVIEW_DIR" ]]; then
+if [[ -z "$LIVEVIEW_DIR" ]]; then
+  echo "Using manifest live-view fixtures."
+elif [[ -d "$LIVEVIEW_DIR" ]]; then
   run_args+=(--liveview-dir "$LIVEVIEW_DIR")
 else
   echo "Note: live-view dir not found ($LIVEVIEW_DIR); serving without live-view frames."
@@ -151,6 +162,7 @@ echo "  connection: $CONNECTION"
 echo "  manifest:   $MANIFEST"
 echo "  media-root: $MEDIA_ROOT"
 echo "  control:    $HEALTH_URL"
+[[ -n "$LIVEVIEW_FPS" ]] && echo "  live view:  $LIVEVIEW_FPS FPS requested"
 [[ -n "$KNOCK_BIND" ]] && echo "  pcss knock: $KNOCK_BIND"
 [[ "$PCSS_INIT_FAILS" != "0" ]] && echo "  init fails: $PCSS_INIT_FAILS"
 [[ "$PCSS_SHUTTER_ENQUEUE_COUNT" != "0" ]] && echo "  pcss queue: $PCSS_SHUTTER_ENQUEUE_COUNT per shutter"
