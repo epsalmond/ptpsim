@@ -393,6 +393,7 @@ impl Engine {
             self.cancel_postview();
             self.polled_live_view_armed = false;
             self.clear_wire_property_transition_progress();
+            self.explicit_property_transitions.clear();
         }
         self.connection.clear();
         self.connection.push_str(connection);
@@ -455,6 +456,7 @@ impl Engine {
         self.cancel_postview();
         self.polled_live_view_armed = false;
         self.clear_wire_property_transition_progress();
+        self.explicit_property_transitions.clear();
         self.state.reset_gates();
         self.state.active_mode = None;
         self.camera_initiated_pre_mode_probe_armed = false;
@@ -1231,6 +1233,10 @@ impl Engine {
         req: &OperationRequest,
         data_in: Option<&[u8]>,
     ) {
+        // An identity probe may arrive from another socket between setup writes.
+        if req.code == op::GET_DEVICE_INFO {
+            return;
+        }
         let mode = self.state.manifest_mode_path();
         let mut completed = Vec::new();
         for binding in &mut self.wire_property_transitions {
@@ -1257,17 +1263,21 @@ impl Engine {
             }
         }
         for transition in completed {
-            // A control invocation can supply a different result before the
-            // client runs the same wire recipe. Let it answer that poll.
-            let explicit = self
+            // A status poll can already have advanced the manually requested
+            // result. Restart its settle count when the matching recipe runs.
+            let selected = self
                 .explicit_property_transitions
-                .remove(&transition.target);
-            if !explicit.is_some_and(|explicit| {
-                explicit.initial == transition.initial
-                    && explicit.settle_after_polls == transition.settle_after_polls
-            }) {
-                self.arm_property_transition(&transition);
+                .get(&transition.target)
+                .filter(|explicit| {
+                    explicit.initial == transition.initial
+                        && explicit.settle_after_polls == transition.settle_after_polls
+                })
+                .cloned();
+            if selected.is_some() {
+                self.explicit_property_transitions
+                    .remove(&transition.target);
             }
+            self.arm_property_transition(selected.as_ref().unwrap_or(&transition));
         }
     }
 
@@ -1483,7 +1493,7 @@ impl Engine {
                     } else {
                         Self::err(tid, resp::INVALID_OBJECT_HANDLE)
                     }
-                } else if self.store.object_info(p(0)).is_ok() {
+                } else if self.store.object_format(p(0)).is_ok() {
                     Self::ok(tid)
                 } else {
                     Self::err(tid, resp::INVALID_OBJECT_HANDLE)
@@ -1541,7 +1551,6 @@ impl Engine {
                 }
                 // A deferred op-effect transition settles on its scheduled poll.
                 self.state.resolve_pending(code);
-                self.explicit_property_transitions.remove(&code);
                 // Reading a composite observes its members, so their pending
                 // transitions tick too — consumers that reach a member through
                 // its payload container (client application polls 0xd209 via 0xd212) must
@@ -1560,7 +1569,6 @@ impl Engine {
                     .unwrap_or_default();
                 for member in member_codes {
                     self.state.resolve_pending(member);
-                    self.explicit_property_transitions.remove(&member);
                 }
                 // Composite properties are computed record streams assembled
                 // from current member state, never opaque stored byte arrays.
@@ -2038,19 +2046,20 @@ impl Engine {
             .handles(ObjectQuery::default())
             .into_iter()
             .filter(|handle| {
-                let Ok(info) = self.store.object_info(*handle) else {
+                let Ok(object_format) = self.store.object_format(*handle) else {
                     return false;
                 };
-                if info.object_format == ASSOCIATION {
+                if object_format == ASSOCIATION {
                     return false;
                 }
                 self.manifest
                     .media
                     .as_ref()
                     .and_then(|media| {
-                        media.formats.iter().find(|(code, _)| {
-                            parse_hex_code(code.as_str()) == Some(info.object_format)
-                        })
+                        media
+                            .formats
+                            .iter()
+                            .find(|(code, _)| parse_hex_code(code.as_str()) == Some(object_format))
                     })
                     .is_some_and(|(_, format)| format.is_photos_compatible && !format.is_movie)
             })
@@ -2728,8 +2737,8 @@ impl Engine {
             .into_iter()
             .filter(|h| {
                 self.store
-                    .object_info(*h)
-                    .map(|oi| oi.object_format != ASSOCIATION)
+                    .object_format(*h)
+                    .map(|format| format != ASSOCIATION)
                     .unwrap_or(false)
             })
             .collect()
@@ -2740,8 +2749,8 @@ impl Engine {
             .into_iter()
             .filter(|h| {
                 self.store
-                    .object_info(*h)
-                    .map(|oi| !self.object_format_is_movie(oi.object_format))
+                    .object_format(*h)
+                    .map(|format| !self.object_format_is_movie(format))
                     .unwrap_or(false)
             })
             .collect()
@@ -3388,6 +3397,26 @@ connections:
     fn assert_live_view_capture_response(engine: &mut Engine, tid: u32, expected: u16) {
         let reply = engine.on_operation(&req(op::INITIATE_OPEN_CAPTURE, tid, vec![0, 0]), None);
         assert_eq!(response_code_of(reply), expected);
+    }
+
+    #[test]
+    fn configuring_card_queues_does_not_load_gallery_previews() {
+        let (mut engine, directory) = live_view_capture_engine(LiveViewDeliveryKind::Poll);
+        engine
+            .configure_standard_object_queue(Engine::DEFAULT_CONNECTION, 1)
+            .unwrap();
+        let handle = engine.store_file_handles()[0];
+        // Leave the directory entry and length unchanged. Reading the original
+        // JPEG while setting up either queue would have cached a preview.
+        std::fs::write(directory.path().join("image.jpg"), b"oops").unwrap();
+        assert_eq!(
+            engine
+                .store
+                .object_info(handle)
+                .unwrap()
+                .thumb_compressed_size,
+            0
+        );
     }
 
     #[test]

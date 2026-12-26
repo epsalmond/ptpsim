@@ -169,21 +169,17 @@ impl Entry {
             return Ok(None);
         }
         let mut file = File::open(&self.path)?;
-        let header = read_at(&mut file, jpeg.offset, jpeg.len.min(LIMIT) as usize)?;
-        let span = FileSpan {
-            offset: 0,
-            len: header.len() as u64,
+        let header = FileSpan {
+            offset: jpeg.offset,
+            len: jpeg.len.min(LIMIT),
         };
-        if let Some(thumb) = jpeg_exif_thumbnail_reader(&mut std::io::Cursor::new(&header), span)? {
-            return Ok(Some(FileSpan {
-                offset: jpeg.offset + thumb.offset,
-                len: thumb.len,
-            }));
+        if let Some(thumb) = jpeg_exif_thumbnail_reader(&mut file, header)? {
+            return Ok(Some(thumb));
         }
         Ok((self.format == format::EXIF_JPEG
             && jpeg.len <= LIMIT
-            && header.starts_with(&[0xff, 0xd8])
-            && header.ends_with(&[0xff, 0xd9]))
+            && read_at(&mut file, 0, 2)? == [0xff, 0xd8]
+            && read_at(&mut file, jpeg.len - 2, 2)? == [0xff, 0xd9])
         .then_some(jpeg))
     }
 }
@@ -316,6 +312,11 @@ impl MediaStore {
             .filter(|e| query.format.map(|f| e.format == f).unwrap_or(true))
             .map(|e| e.handle)
             .collect()
+    }
+
+    /// Return scanned metadata without opening media files to look for previews.
+    pub fn object_format(&self, handle: ObjectHandle) -> Result<u16, MediaError> {
+        Ok(self.entry(handle)?.format)
     }
 
     /// Generate `ObjectInfo`, applying the 32-bit size ceiling for oversize

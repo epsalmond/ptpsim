@@ -882,7 +882,10 @@ state observed by the initiator. On the simulator's command socket, a
 transition with responder defaults also runs after a matching initiator
 sequence of required literal property writes and a literal operation request.
 The sequence is scoped to its manifest connection and mode. An explicit
-result supplied before the matching sequence takes precedence.
+result supplied before the matching sequence takes precedence once. Status
+reads before that sequence observe the requested result without consuming the
+override. The matching final operation restarts the poll count. Closing the
+session or losing its transport discards any unused override.
 
 For the #340 PCSS action, `0xD395` is optional on every attempt. Absence skips
 its write; presence must encode exactly three signed decimal fields according

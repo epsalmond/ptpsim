@@ -897,8 +897,24 @@ async fn pcss_autofocus_settles_over_the_command_socket() {
         let mut response = String::new();
         action.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert_eq!(lock(&mut cmd, 25), 2, "explicit responder result");
-        assert_eq!(lock(&mut cmd, 30), 3, "default after the override");
+        write_frame(&mut cmd, &op(0x1015, 25, vec![0xd212]));
+        assert!(!read_data_reply(&mut cmd).is_empty());
+        assert_eq!(read_u16_prop(&mut cmd, 26, 0xd209), 2);
+        assert_eq!(read_u16_prop(&mut cmd, 27, 0xd209), 2);
+        assert_eq!(lock(&mut cmd, 28), 2, "explicit responder result");
+        assert_eq!(lock(&mut cmd, 33), 3, "default after the override");
+
+        let mut probe = connect_pcss(command, "probe");
+        probe.set_read_timeout(Some(timeout)).unwrap();
+        probe.set_write_timeout(Some(timeout)).unwrap();
+        set_prop(&mut cmd, 38, 0xd230, &1u16.to_le_bytes());
+        write_frame(&mut probe, &op(0x1001, 0, vec![]));
+        assert!(!read_data_reply(&mut probe).is_empty());
+        set_prop(&mut cmd, 39, 0xd208, &0xa000u16.to_le_bytes());
+        write_frame(&mut cmd, &op(0x100e, 40, vec![0, 0]));
+        read_ok(&mut cmd);
+        assert_eq!(read_u16_prop(&mut cmd, 41, 0xd209), 1, "probe during lock");
+        assert_eq!(read_u16_prop(&mut cmd, 42, 0xd209), 3);
     })
     .await
     .unwrap();
