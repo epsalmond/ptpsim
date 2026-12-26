@@ -75,7 +75,8 @@ current cadence. The requested rate applies when starting a new instance.
 
 Read `metrics.liveview_frames` from `GET /healthz` twice and divide the frame
 count difference by the elapsed seconds to measure outgoing FPS. The TUI shows
-this measurement. Each completed live-view packet increments the counter.
+this measurement. Each completed push frame or successful poll with image data
+increments the counter. Command traffic contributes to the byte totals once.
 
 ### Exercise a wireless-tether download
 

@@ -55,8 +55,13 @@ impl Metrics {
     }
 
     pub fn record_liveview_frame(&self, bytes: usize) {
-        self.inner.liveview_frames.fetch_add(1, Ordering::Relaxed);
         self.record_write(bytes);
+        self.record_frame_delivery();
+    }
+
+    /// Command-channel writes account for both phases of a poll in write_reply.
+    pub fn record_frame_delivery(&self) {
+        self.inner.liveview_frames.fetch_add(1, Ordering::Relaxed);
         self.touch();
     }
 

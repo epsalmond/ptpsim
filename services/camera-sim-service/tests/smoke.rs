@@ -2484,6 +2484,7 @@ async fn service_serves_builtin_wireless_tether_liveview() {
         .to_string()
         .contains("requires a push live-view socket"));
     let command_addr = server.command_addr();
+    let control = server.control_addr();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(server.run(shutdown_rx));
 
@@ -2529,6 +2530,9 @@ async fn service_serves_builtin_wireless_tether_liveview() {
         }
         assert_ne!(frames[0], frames[1]);
         assert_eq!(frames[0], frames[2]);
+        let health = http_get(control, "/healthz");
+        let health: serde_json::Value = serde_json::from_str(http_body(&health)).unwrap();
+        assert_eq!(health["metrics"]["liveview_frames"], 3);
     })
     .await
     .unwrap();

@@ -2779,6 +2779,18 @@ async fn handle_command_conn_inner(
         )
         .await;
         let reply_written_at = Instant::now();
+        if context.poll_live_view_op == Some(req.code)
+            && write_result.as_ref().is_ok_and(|written| {
+                written.outcome == TransactionOutcome::Ok
+                    && written
+                        .payload
+                        .as_ref()
+                        .is_some_and(|payload| payload.length > 0)
+                    && written.wire_outcome.is_none()
+            })
+        {
+            metrics.record_frame_delivery();
+        }
         if let Some(fault) = &applied_fault {
             let written = write_result.as_ref().ok();
             let response = written.and_then(|written| written.response.as_ref());
