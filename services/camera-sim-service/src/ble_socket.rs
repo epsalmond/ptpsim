@@ -60,6 +60,7 @@ pub struct BleScenario {
     peripherals: Vec<SimulatedPeripheral>,
     advert_stages: BTreeMap<String, BTreeMap<usize, BleAdvert>>,
     transfer_values: BTreeMap<String, TransferTriggerValues>,
+    repeated_notifications: Vec<RepeatedNotification>,
     mtu: u16,
     peripheral_name: Option<String>,
     factory: ResponderFactory,
@@ -206,6 +207,8 @@ struct NotificationFile {
     #[serde(default)]
     after_fenced_write: Option<FencedWriteFile>,
     #[serde(default)]
+    after_each_fenced_write: Option<String>,
+    #[serde(default)]
     hex: Option<String>,
     #[serde(default)]
     utf8: Option<String>,
@@ -254,6 +257,13 @@ struct ScriptedNotification {
     payload: Vec<u8>,
 }
 
+#[derive(Clone)]
+struct RepeatedNotification {
+    write_uuid: String,
+    notify_uuid: String,
+    payload: Vec<u8>,
+}
+
 struct ScriptedPairingKeyGate {
     key_uuid: String,
     expected_key: Vec<u8>,
@@ -298,6 +308,7 @@ impl BleScenario {
             peripherals,
             advert_stages: BTreeMap::new(),
             transfer_values: BTreeMap::new(),
+            repeated_notifications: Vec::new(),
             mtu,
             peripheral_name,
             factory: Arc::new(factory),
@@ -517,23 +528,35 @@ impl BleScenario {
                 )
             }
         };
-        let notifications = file
-            .notifications
-            .iter()
-            .map(|entry| {
-                let what = format!("notification on '{}'", entry.gatt);
-                let payload = value_bytes(&entry.hex, &entry.utf8, &what)?;
-                let after_fenced_write = match &entry.after_fenced_write {
-                    Some(fence) => Some((resolve(&fence.gatt)?, fence.ordinal)),
-                    None => None,
-                };
-                Ok(ScriptedNotification {
-                    uuid: resolve(&entry.gatt)?,
-                    after_fenced_write,
+        let mut notifications = Vec::new();
+        let mut repeated_notifications = Vec::new();
+        for entry in &file.notifications {
+            let what = format!("notification on '{}'", entry.gatt);
+            let payload = value_bytes(&entry.hex, &entry.utf8, &what)?;
+            let uuid = resolve(&entry.gatt)?;
+            if let Some(write) = &entry.after_each_fenced_write {
+                if entry.after_fenced_write.is_some() {
+                    return Err(scenario_error(format!(
+                        "{what} cannot combine afterFencedWrite and afterEachFencedWrite"
+                    )));
+                }
+                repeated_notifications.push(RepeatedNotification {
+                    write_uuid: resolve(write)?,
+                    notify_uuid: uuid,
                     payload,
-                })
-            })
-            .collect::<Result<Vec<_>, ScenarioError>>()?;
+                });
+                continue;
+            }
+            let after_fenced_write = match &entry.after_fenced_write {
+                Some(fence) => Some((resolve(&fence.gatt)?, fence.ordinal)),
+                None => None,
+            };
+            notifications.push(ScriptedNotification {
+                uuid,
+                after_fenced_write,
+                payload,
+            });
+        }
         let peer_disconnects = file
             .peer_disconnects
             .iter()
@@ -640,6 +663,7 @@ impl BleScenario {
         let mut scenario = BleScenario::new(peripherals, mtu, file.peripheral_name, factory);
         scenario.advert_stages = advert_stages;
         scenario.transfer_values = transfer_values;
+        scenario.repeated_notifications = repeated_notifications;
         scenario.peer_disconnects = peer_disconnects;
         scenario.ap_client_wait_timeout = ap_client_wait_timeout;
         scenario.link = Some(session_link);
@@ -993,12 +1017,12 @@ impl BleSocket {
                         self.reset_responder(connection.next_peer_disconnect);
                     }
                 }
+                events.extend(self.drain_notifications(connection, None));
                 failure(id.into(), &error)
             }
         };
         let mut messages = vec![response];
         messages.extend(events);
-        messages.extend(self.drain_notifications(connection));
         (messages, after)
     }
 
@@ -1063,6 +1087,7 @@ impl BleSocket {
         after: &mut After,
     ) -> Result<Map<String, Value>, WireError> {
         let mut result = Map::new();
+        let mut fenced_write = None;
         match op {
             "scan_start" => {
                 for peripheral in &self.inner.scenario.peripherals {
@@ -1157,6 +1182,7 @@ impl BleSocket {
                     }
                     Ok(())
                 })?;
+                fenced_write = Some(uuid);
             }
             "subscribe" => {
                 let uuid = uuid_arg(request, "uuid")?;
@@ -1185,6 +1211,7 @@ impl BleSocket {
             }
             other => return Err(wire_error("bad_request", format!("unknown op '{other}'"))),
         }
+        events.extend(self.drain_notifications(connection, fenced_write.as_deref()));
         Ok(result)
     }
 
@@ -1209,7 +1236,7 @@ impl BleSocket {
             active.as_mut().is_some_and(BleResponder::expire_ap_wait)
         };
         if expired {
-            self.drain_notifications(connection)
+            self.drain_notifications(connection, None)
         } else {
             Vec::new()
         }
@@ -1230,7 +1257,11 @@ impl BleSocket {
     /// characteristic in queue order, across characteristics in subscription
     /// order. The responder keeps one queue per characteristic, so it holds
     /// no order across characteristics.
-    fn drain_notifications(&self, connection: &Connection) -> Vec<Value> {
+    fn drain_notifications(
+        &self,
+        connection: &Connection,
+        fenced_write: Option<&str>,
+    ) -> Vec<Value> {
         let mut events = Vec::new();
         let mut active = lock(&self.inner.active);
         let Some(responder) = active.as_mut() else {
@@ -1239,6 +1270,15 @@ impl BleSocket {
         for uuid in &connection.subscribed {
             while let Some(payload) = responder.take_notification(uuid) {
                 events.push(notification(uuid, &payload));
+            }
+            // The repeat rule survives the request. Its events belong only to
+            // the subscribers present at this successful write's fence.
+            if let Some(write) = fenced_write {
+                for rule in &self.inner.scenario.repeated_notifications {
+                    if rule.write_uuid == write && rule.notify_uuid == *uuid {
+                        events.push(notification(uuid, &rule.payload));
+                    }
+                }
             }
         }
         events

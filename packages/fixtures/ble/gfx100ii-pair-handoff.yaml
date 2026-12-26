@@ -46,8 +46,9 @@ reads:
 notifications:
   # 0x8002 Launching (transitional), then 0x8001 Launched, the value the
   # ble-establish-wifi-ap plan awaits (`until apStateRaw eq "0180"`). Both follow
-  # the first fenced functionLaunchRequest write. The shape matches
+  # each fenced functionLaunchRequest write so one link can launch several modes.
+  # The shape matches
   # establish_wifi_ap_treats_pre_command_not_launched_as_a_baseline in
   # crates/camera-sim/tests/ble_establish_wifi_ap.rs.
-  - { gatt: apState, afterFencedWrite: { gatt: functionLaunchRequest, ordinal: 1 }, hex: "0280" }
-  - { gatt: apState, afterFencedWrite: { gatt: functionLaunchRequest, ordinal: 1 }, hex: "0180" }
+  - { gatt: apState, afterEachFencedWrite: functionLaunchRequest, hex: "0280" }
+  - { gatt: apState, afterEachFencedWrite: functionLaunchRequest, hex: "0180" }
