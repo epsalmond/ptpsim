@@ -2919,6 +2919,8 @@ properties: {}
 
 #[test]
 fn pcss_startup_queue_downloads_and_delete_drains() {
+    use std::time::Duration;
+
     let card = tmp_card_with_sample_jpegs(&SAMPLE_CARD_JPEGS[..1]);
     let root = card.path().to_path_buf();
     let (name, jpeg) = SAMPLE_CARD_JPEGS[0];
@@ -2955,41 +2957,51 @@ fn pcss_startup_queue_downloads_and_delete_drains() {
     assert_eq!(state["transfer_queues"]["standard"]["completed"], 0);
 
     let mut s = connect_pcss(command_addr, "sim");
-    s.set_read_timeout(Some(std::time::Duration::from_secs(2)))
-        .unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     open_session(&mut s);
 
-    let handles = read_handles(&mut s, 2);
+    // The two App import properties require imageImportBootstrap, whose
+    // manifest sequence runs on the App connection. The gate suppresses
+    // replies in this PCSS session, where enumeration uses GetObjectHandles.
+    s.set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    for (tid, property) in [(2, 0xd620), (3, 0xd621)] {
+        write_frame(&mut s, &op(0x1015, tid, vec![property]));
+        assert_read_timeout(&mut s);
+    }
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+    let handles = read_handles(&mut s, 4);
     assert_eq!(handles.len(), 1);
     let handle_id = handles[0];
-    write_frame(&mut s, &op(0x1008, 3, vec![handle_id]));
+    write_frame(&mut s, &op(0x1008, 5, vec![handle_id]));
     let info = read_data_reply(&mut s);
     let oi = ptp_core::ObjectInfo::decode(&info).unwrap();
     assert_eq!(oi.object_format, 0x3801);
     assert_eq!(oi.filename, name);
 
-    write_frame(&mut s, &op(0x100a, 4, vec![handle_id]));
+    write_frame(&mut s, &op(0x100a, 6, vec![handle_id]));
     let thumb = read_data_reply(&mut s);
     assert_eq!(decode_jpeg_dimensions(&thumb), (640, 480));
 
-    write_frame(&mut s, &op(0x1009, 5, vec![handle_id]));
+    write_frame(&mut s, &op(0x1009, 7, vec![handle_id]));
     let object = read_data_reply(&mut s);
     assert_eq!(&object, jpeg);
     assert_eq!(decode_jpeg_dimensions(&object), (640, 480));
 
-    write_frame(&mut s, &op(0x100b, 6, vec![handle_id]));
+    write_frame(&mut s, &op(0x100b, 8, vec![handle_id]));
     read_ok(&mut s);
-    assert!(read_handles(&mut s, 7).is_empty());
+    assert!(read_handles(&mut s, 9).is_empty());
     let state = http_get(control_addr, "/state");
     let state: serde_json::Value =
         serde_json::from_str(state.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(state["transfer_queues"]["standard"]["queued"], 0);
     assert_eq!(state["transfer_queues"]["standard"]["completed"], 1);
 
-    write_frame(&mut s, &op(0x1008, 8, vec![handle_id]));
+    write_frame(&mut s, &op(0x1008, 10, vec![handle_id]));
     assert_eq!(read_response_code(&mut s), 0x2009);
 
-    write_frame(&mut s, &op(0x101b, 9, vec![handle_id, 0, 1, 0]));
+    write_frame(&mut s, &op(0x101b, 11, vec![handle_id, 0, 1, 0]));
     assert_eq!(
         read_response_code(&mut s),
         0x2005,
@@ -3832,19 +3844,24 @@ async fn service_resumes_off_grid_push_stream_pause_on_next_tick() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn service_push_override_delivers_continuous_60_fps_over_tcp() {
     use ptp_core::codes::op as code;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     const FRAMES: u32 = 181;
+    const FPS: u32 = 60;
     let card = tmp_card();
+    let manifest = real_gfx_manifest();
+    // Put a 1.2 s pause inside the three-second sample so the override must bypass it.
+    let (before, after) = manifest
+        .split_once("everyMs: 13000\n          durationMs: 1200")
+        .expect("App manifest declares the simulated periodic pause");
     let mut server = Server::bind(Config {
         instance_id: "push-60".into(),
         profile: "fuji/gfx100ii/fw0230".into(),
         connection: "app".into(),
-        // Put a simulated pause within the sample window to verify it is bypassed.
-        manifest_yaml: real_gfx_manifest().replace("everyMs: 13000", "everyMs: 2000"),
+        manifest_yaml: format!("{before}everyMs: 2000\n          durationMs: 1200{after}"),
         media_root: card.path().to_path_buf(),
         command_bind: Some("127.0.0.1:0".parse().unwrap()),
         liveview_bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -3858,14 +3875,17 @@ async fn service_push_override_delivers_continuous_60_fps_over_tcp() {
     })
     .await
     .unwrap();
-    server.set_liveview_fps(60).unwrap();
+    server.set_liveview_fps(FPS).unwrap();
     let command = server.command_addr();
     let liveview = server.liveview_addr_opt().unwrap();
     let control = server.control_addr();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(server.run(shutdown_rx));
 
+    // The blocking reader keeps Tokio's paused clock from advancing on idle.
     tokio::task::spawn_blocking(move || {
+        let clock = tokio::runtime::Handle::current();
+        let advance = |ms| clock.block_on(tokio::time::advance(Duration::from_millis(ms)));
         let mut cmd = connect_ptpip(command, "push-60");
         cmd.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         open_session(&mut cmd);
@@ -3874,14 +3894,26 @@ async fn service_push_override_delivers_continuous_60_fps_over_tcp() {
         read_ok(&mut cmd);
 
         let mut stream = TcpStream::connect(liveview).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_millis(800)))
-            .unwrap();
+        let frame_timeout = Some(Duration::from_secs(2));
+        let early_timeout = Some(Duration::from_millis(100));
+        stream.set_read_timeout(frame_timeout).unwrap();
         let first = read_frame_lv(&mut stream);
-        let start = Instant::now();
         assert_eq!(first.frame_counter, 0);
         let mut cycle = vec![first.jpeg];
+        let mut elapsed_ms = 0;
         for counter in 1..FRAMES {
+            // Round each deadline to the timer's millisecond resolution, keeping the fractional period.
+            let deadline_ms = (u64::from(counter) * 1000).div_ceil(u64::from(FPS));
+            if matches!(counter, 3 | 180) {
+                let early_ms = deadline_ms - 2;
+                advance(early_ms - elapsed_ms);
+                elapsed_ms = early_ms;
+                stream.set_read_timeout(early_timeout).unwrap();
+                assert_read_timeout(&mut stream);
+                stream.set_read_timeout(frame_timeout).unwrap();
+            }
+            advance(deadline_ms - elapsed_ms);
+            elapsed_ms = deadline_ms;
             let frame = read_frame_lv(&mut stream);
             assert_eq!(frame.frame_counter, counter);
             assert_eq!(frame.reserved0, 0);
@@ -3893,13 +3925,16 @@ async fn service_push_override_delivers_continuous_60_fps_over_tcp() {
                 assert_eq!(frame.jpeg, cycle[counter as usize % cycle.len()]);
             }
         }
-        let fps = f64::from(FRAMES - 1) / start.elapsed().as_secs_f64();
-        assert!((56.0..62.0).contains(&fps), "received {fps:.2} FPS");
+        // A stalled scheduler sends one frame on wake and skips the other overdue ticks.
+        advance(100);
+        assert_eq!(read_frame_lv(&mut stream).frame_counter, FRAMES);
+        stream.set_read_timeout(early_timeout).unwrap();
+        assert_read_timeout(&mut stream);
         drop(stream);
 
         let health = http_get(control, "/healthz");
         let health: serde_json::Value = serde_json::from_str(http_body(&health)).unwrap();
-        assert!(health["metrics"]["liveview_frames"].as_u64().unwrap() >= u64::from(FRAMES));
+        assert_eq!(health["metrics"]["liveview_frames"], u64::from(FRAMES) + 1);
         assert_ne!(cycle[0], cycle[1]);
         for jpeg in cycle {
             assert_eq!(decode_jpeg_dimensions(&jpeg), (640, 480));

@@ -70,6 +70,8 @@ service accepts either `PTPSIM_LIVEVIEW_FPS=60` or `--liveview-fps 60`.
 The override applies to push connections and disables their simulated periodic
 pauses. With no override, the service follows the manifest's timing. Omit the
 override for poll connections, where the client requests each frame individually.
+If the control port already has a healthy instance, `./run` reuses it at its
+current cadence. The requested rate applies when starting a new instance.
 
 Read `metrics.liveview_frames` from `GET /healthz` twice and divide the frame
 count difference by the elapsed seconds to measure outgoing FPS. The TUI shows
@@ -86,11 +88,12 @@ Connect a PCSS client to `127.0.0.1:15740`. The discovery knock listener is
 at `127.0.0.1:51562`. Set `PTPSIM_KNOCK_BIND=''` for a TCP-only launch.
 The command session begins with an empty queue. Use the
 TUI's Shutter action (`1`) to enqueue each sample JPEG, or run the PCSS shutter
-sequence from the client. The client enumerates handles, reads the JPEG, and
-acknowledges it with `DeleteObject`. The TUI reports the transfer queue and
-completed count. The three bundled sample photos are copies of frames 01, 13,
-and 24 from the 640×480 live-view sequence. Set `PTPSIM_MEDIA_ROOT` to a media
-card directory containing your own JPEGs under `DCIM/`.
+sequence from the client. The client enumerates handles with `GetObjectHandles`,
+reads the JPEG, and acknowledges it with `DeleteObject`. The TUI reports the
+transfer queue and completed count. The three bundled sample photos are copies
+of frames 01, 13, and 24 from the 640×480 live-view sequence. Set
+`PTPSIM_MEDIA_ROOT` to a media card directory containing your own JPEGs under
+`DCIM/`.
 
 ### Automate the simulator
 

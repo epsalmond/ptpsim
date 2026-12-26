@@ -22,6 +22,7 @@ CONNECTION="${PTPSIM_CONNECTION:-app}"
 MANIFEST="${PTPSIM_MANIFEST:-$SCRIPT_DIR/packages/camera-config-data/fuji/gfx100ii/gfx100ii.consolidated.yaml}"
 MEDIA_ROOT="${PTPSIM_MEDIA_ROOT:-$SCRIPT_DIR/packages/fixtures/gfx100ii}"
 LIVEVIEW_DIR="${PTPSIM_LIVEVIEW_DIR:-$SCRIPT_DIR/packages/fixtures/liveview/640x480}"
+LIVEVIEW_FPS="${PTPSIM_LIVEVIEW_FPS:-}"
 STARTUP_STATE="${PTPSIM_STARTUP_STATE:-}"
 
 # Binds. Loopback by default so a local simulator reaches them; override to [::]:…
@@ -86,6 +87,9 @@ healthcheck() { curl -fsS --max-time 1 "$HEALTH_URL" >/dev/null 2>&1; }
 # Idempotency: bail out cleanly if an instance is already serving this control port.
 if healthcheck; then
   echo "ptpsim already healthy at $HEALTH_URL — not starting a second instance."
+  if [[ -n "$LIVEVIEW_FPS" ]]; then
+    echo "The running instance keeps its live-view cadence. Requested $LIVEVIEW_FPS FPS applies to a fresh launch." >&2
+  fi
   echo "Connect a PTP/IP client to ${COMMAND_HOST}:${COMMAND_PORT}"
   curl -fsS --max-time 1 "$HEALTH_URL" 2>/dev/null || true
   echo
@@ -156,6 +160,7 @@ echo "  connection: $CONNECTION"
 echo "  manifest:   $MANIFEST"
 echo "  media-root: $MEDIA_ROOT"
 echo "  control:    $HEALTH_URL"
+[[ -n "$LIVEVIEW_FPS" ]] && echo "  live view:  $LIVEVIEW_FPS FPS requested"
 [[ -n "$KNOCK_BIND" ]] && echo "  pcss knock: $KNOCK_BIND"
 [[ "$PCSS_INIT_FAILS" != "0" ]] && echo "  init fails: $PCSS_INIT_FAILS"
 [[ "$PCSS_SHUTTER_ENQUEUE_COUNT" != "0" ]] && echo "  pcss queue: $PCSS_SHUTTER_ENQUEUE_COUNT per shutter"
