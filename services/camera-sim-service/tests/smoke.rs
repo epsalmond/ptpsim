@@ -125,6 +125,7 @@ fn start_fault_server(
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -161,6 +162,7 @@ fn start_standard_fault_server(
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -315,6 +317,7 @@ fn simulator_rejects_unsupported_init_shape_before_listening() {
         knock_bind: None,
         pcss_init_fails: 0,
         pcss_shutter_enqueue_count: 0,
+        pcss_reusable_queue: false,
         control_bind: "127.0.0.1:0".parse().unwrap(),
         liveview_dir: None,
         state_callback: None,
@@ -369,6 +372,7 @@ properties: {}
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -528,6 +532,7 @@ properties: {}
         knock_bind: None,
         pcss_init_fails: 0,
         pcss_shutter_enqueue_count: 0,
+        pcss_reusable_queue: false,
         control_bind: ephemeral,
         liveview_dir: None,
         state_callback: None,
@@ -587,6 +592,7 @@ properties: {}
             knock_bind: None,
             pcss_init_fails: 1,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -817,6 +823,7 @@ fn service_drives_image_import_over_tcp() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -940,6 +947,7 @@ fn service_acknowledges_camera_initiated_queue_after_tcp_delivery() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -1034,6 +1042,7 @@ fn service_times_out_d620_until_image_import_bootstrap_completes() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -1179,6 +1188,7 @@ fn gfx_app_descriptor_snapshots_follow_the_stills_video_selector() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -1259,6 +1269,7 @@ fn service_delivers_gfx_stills_postview_and_autofocus_on_event_socket() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -1435,6 +1446,7 @@ async fn service_terminates_gfx_app_postview() {
         knock_bind: None,
         pcss_init_fails: 0,
         pcss_shutter_enqueue_count: 0,
+        pcss_reusable_queue: false,
         control_bind: "127.0.0.1:0".parse().unwrap(),
         liveview_dir: None,
         state_callback: None,
@@ -1538,6 +1550,7 @@ fn service_serves_a_large_object_in_a_single_frame() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -2310,6 +2323,7 @@ properties:
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -2406,6 +2420,7 @@ properties: {}
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: Some(lv_dir.clone()),
             state_callback: None,
@@ -2468,6 +2483,7 @@ async fn service_serves_builtin_wireless_tether_liveview() {
         knock_bind: None,
         pcss_init_fails: 0,
         pcss_shutter_enqueue_count: 0,
+        pcss_reusable_queue: false,
         control_bind: "127.0.0.1:0".parse().unwrap(),
         liveview_dir: None,
         state_callback: None,
@@ -2555,6 +2571,7 @@ async fn pcss_liveview_selects_configured_fixtures() {
         knock_bind: None,
         pcss_init_fails: 0,
         pcss_shutter_enqueue_count: 0,
+        pcss_reusable_queue: false,
         control_bind: "127.0.0.1:0".parse().unwrap(),
         liveview_dir: None,
         state_callback: None,
@@ -2673,6 +2690,7 @@ async fn pcss_poll_faults_apply_to_rendered_reply() {
         knock_bind: None,
         pcss_init_fails: 0,
         pcss_shutter_enqueue_count: 0,
+        pcss_reusable_queue: false,
         control_bind: "127.0.0.1:0".parse().unwrap(),
         liveview_dir: Some(frames.path().to_path_buf()),
         state_callback: None,
@@ -2859,6 +2877,7 @@ properties: {}
             knock_bind: None,
             pcss_init_fails: 1,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -2938,6 +2957,7 @@ fn pcss_startup_queue_downloads_and_delete_drains() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -3032,6 +3052,7 @@ fn pcss_startup_queue_excludes_movies_until_pcss_mov_transfer_is_captured() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -3062,6 +3083,161 @@ fn pcss_startup_queue_excludes_movies_until_pcss_mov_transfer_is_captured() {
 }
 
 #[test]
+fn pcss_reusable_queue_cli_requires_a_positive_shutter_count() {
+    let card = tmp_card();
+    let manifest = card.path().join("manifest.yaml");
+    std::fs::write(&manifest, real_gfx_manifest()).unwrap();
+    // Keep a regression that skips validation from entering the service loop.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let command_address = listener.local_addr().unwrap().to_string();
+
+    for from_environment in [false, true] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_camera-sim-service"));
+        command
+            .args(["--manifest", manifest.to_str().unwrap()])
+            .args(["--media-root", card.path().to_str().unwrap()])
+            .args(["--connection", "wireless-tether"])
+            .args(["--command-bind", &command_address])
+            .env_remove("PTPSIM_PCSS_REUSABLE_QUEUE");
+        if from_environment {
+            command.env("PTPSIM_PCSS_REUSABLE_QUEUE", "true");
+        } else {
+            command.arg("--pcss-reusable-queue");
+        }
+        let result = command.output().unwrap();
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains(
+                "--pcss-reusable-queue requires --pcss-shutter-enqueue-count to be positive"
+            ),
+            "unexpected diagnostic (from_environment={from_environment}): {error}"
+        );
+    }
+}
+
+#[test]
+fn pcss_reusable_queue_recaptures_and_isolates_sessions() {
+    use ptp_core::codes::resp;
+    use std::time::{Duration, Instant};
+
+    let card = tmp_card_with_sample_jpegs(&SAMPLE_CARD_JPEGS[..1]);
+    let (_, jpeg) = SAMPLE_CARD_JPEGS[0];
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (command_addr, shutdown_tx, server_task) = rt.block_on(async {
+        let server = Server::bind(Config {
+            instance_id: "reusable-queue".into(),
+            profile: "fuji/gfx100ii/fw0230".into(),
+            connection: "wireless-tether".into(),
+            manifest_yaml: real_gfx_manifest(),
+            media_root: card.path().to_path_buf(),
+            command_bind: Some("127.0.0.1:0".parse().unwrap()),
+            liveview_bind: None,
+            event_bind: None,
+            knock_bind: None,
+            pcss_init_fails: 0,
+            pcss_shutter_enqueue_count: 1,
+            pcss_reusable_queue: true,
+            control_bind: "127.0.0.1:0".parse().unwrap(),
+            liveview_dir: None,
+            state_callback: None,
+        })
+        .await
+        .unwrap();
+        let address = server.command_addr();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (address, tx, tokio::spawn(server.run(rx)))
+    });
+    let connect = |name| {
+        let stream = connect_pcss(command_addr, name);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+    };
+
+    let mut owner = connect("owner");
+    open_session(&mut owner);
+    assert!(read_handles(&mut owner, 2).is_empty());
+
+    // A probe between shutter steps must not discard the owner's progress.
+    set_prop(&mut owner, 3, 0xd039, &0x0001_0000u32.to_le_bytes());
+    write_frame(&mut owner, &op(0x100e, 4, vec![0, 0]));
+    read_ok(&mut owner);
+
+    let mut probe = connect("probe");
+    write_frame(&mut probe, &op(0x1001, 0, vec![]));
+    assert!(!read_data_reply(&mut probe).is_empty());
+    write_frame(&mut probe, &op(0x1002, 1, vec![2]));
+    assert_eq!(read_response_code(&mut probe), resp::SESSION_ALREADY_OPEN);
+
+    for (tid, phase) in [(5, 0x0002_0000u32), (7, 0x0000_0001)] {
+        set_prop(&mut owner, tid, 0xd039, &phase.to_le_bytes());
+        write_frame(&mut owner, &op(0x100e, tid + 1, vec![0, 0]));
+        read_ok(&mut owner);
+    }
+    let handles = read_handles(&mut owner, 9);
+    assert_eq!(handles.len(), 1);
+    let handle = handles[0];
+
+    write_frame(&mut probe, &op(0x1007, 2, vec![0xffff_ffff, 0]));
+    assert_eq!(read_response_code(&mut probe), resp::SESSION_NOT_OPEN);
+    write_frame(&mut probe, &op(0x100b, 3, vec![handle]));
+    assert_eq!(read_response_code(&mut probe), resp::SESSION_NOT_OPEN);
+    write_frame(&mut probe, &op(0x1003, 4, vec![]));
+    assert_eq!(read_response_code(&mut probe), resp::SESSION_NOT_OPEN);
+
+    pcss_shutter(&mut owner, 10);
+    assert_eq!(read_handles(&mut owner, 16), vec![handle]);
+    write_frame(&mut owner, &op(0x1009, 17, vec![handle]));
+    assert_eq!(&read_data_reply(&mut owner), jpeg);
+    write_frame(&mut owner, &op(0x100b, 18, vec![handle]));
+    read_ok(&mut owner);
+    assert!(read_handles(&mut owner, 19).is_empty());
+
+    pcss_shutter(&mut owner, 20);
+    assert_eq!(read_handles(&mut owner, 26), vec![handle]);
+
+    // Transport loss is observed by the server asynchronously. Wait for the
+    // existing owner to be released before checking the next session's queue.
+    drop(owner);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for tid in 5.. {
+        write_frame(&mut probe, &op(0x1002, tid, vec![2]));
+        let code = read_response_code(&mut probe);
+        if code == resp::OK {
+            break;
+        }
+        assert_eq!(code, resp::SESSION_ALREADY_OPEN);
+        assert!(Instant::now() < deadline, "old command session stayed open");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(read_handles(&mut probe, 400).is_empty());
+    pcss_shutter(&mut probe, 401);
+    assert_eq!(read_handles(&mut probe, 407), vec![handle]);
+
+    // A clean close followed by a successful OpenSession on the same command
+    // socket starts with an empty queue as well.
+    write_frame(&mut probe, &op(0x1003, 408, vec![]));
+    read_ok(&mut probe);
+    write_frame(&mut probe, &op(0x1002, 409, vec![3]));
+    read_ok(&mut probe);
+    assert!(read_handles(&mut probe, 410).is_empty());
+
+    drop(probe);
+    shutdown_tx.send(()).unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), server_task)
+            .await
+            .expect("server shutdown")
+            .unwrap();
+    });
+}
+
+#[test]
 fn pcss_shutter_fed_queue_enqueues_next_media_handles() {
     let _tmp_card = tmp_card_with_jpegs(3);
     let root = _tmp_card.path().to_path_buf();
@@ -3079,6 +3255,7 @@ fn pcss_shutter_fed_queue_enqueues_next_media_handles() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 2,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -3133,6 +3310,7 @@ async fn bind_rejects_pcss_shutter_enqueue_count_above_manifest_max() {
         knock_bind: None,
         pcss_init_fails: 0,
         pcss_shutter_enqueue_count: 4,
+        pcss_reusable_queue: false,
         control_bind: "127.0.0.1:0".parse().unwrap(),
         liveview_dir: None,
         state_callback: None,
@@ -3178,6 +3356,7 @@ properties: {}
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -3250,6 +3429,7 @@ properties: {{}}
             knock_bind: Some("127.0.0.1:0".parse().unwrap()),
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -3380,6 +3560,7 @@ properties: {{}}
             knock_bind: Some("127.0.0.1:0".parse().unwrap()),
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -3483,6 +3664,7 @@ properties: {}
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: Some(lv_dir.clone()),
             state_callback: None,
@@ -3544,6 +3726,7 @@ properties: {}
         knock_bind: None,
         pcss_init_fails: 0,
         pcss_shutter_enqueue_count: 0,
+        pcss_reusable_queue: false,
         control_bind: "127.0.0.1:0".parse().unwrap(),
         liveview_dir: None,
         state_callback: None,
@@ -3615,6 +3798,7 @@ properties:
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -3729,6 +3913,7 @@ where
         knock_bind: None,
         pcss_init_fails: 0,
         pcss_shutter_enqueue_count: 0,
+        pcss_reusable_queue: false,
         control_bind: "127.0.0.1:0".parse().unwrap(),
         liveview_dir: Some(liveview.path().to_path_buf()),
         state_callback: None,
@@ -3869,6 +4054,7 @@ async fn service_push_override_delivers_continuous_60_fps_over_tcp() {
         knock_bind: None,
         pcss_init_fails: 0,
         pcss_shutter_enqueue_count: 0,
+        pcss_reusable_queue: false,
         control_bind: "127.0.0.1:0".parse().unwrap(),
         liveview_dir: Some(liveview_fixture_dir("640x480")),
         state_callback: None,
@@ -4007,6 +4193,7 @@ properties:
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: Some(lv_dir.clone()),
             state_callback: None,
@@ -4128,6 +4315,7 @@ async fn bind_rejects_unsupported_manifest_schema() {
         knock_bind: None,
         pcss_init_fails: 0,
         pcss_shutter_enqueue_count: 0,
+        pcss_reusable_queue: false,
         control_bind: "127.0.0.1:0".parse().unwrap(),
         liveview_dir: None,
         state_callback: None,
@@ -4162,6 +4350,7 @@ async fn idle_control_connection_does_not_block_healthz() {
         knock_bind: None,
         pcss_init_fails: 0,
         pcss_shutter_enqueue_count: 0,
+        pcss_reusable_queue: false,
         control_bind: "127.0.0.1:0".parse().unwrap(),
         liveview_dir: None,
         state_callback: None,
@@ -4221,6 +4410,7 @@ async fn bind_teardown_loop_with_live_connections_is_clean() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -4287,6 +4477,7 @@ async fn idle_liveview_disconnects_are_reaped() {
         knock_bind: None,
         pcss_init_fails: 0,
         pcss_shutter_enqueue_count: 0,
+        pcss_reusable_queue: false,
         control_bind: "127.0.0.1:0".parse().unwrap(),
         liveview_dir: None,
         state_callback: None,
@@ -4335,6 +4526,7 @@ fn unarmed_engine_drops_init_command_request() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -4388,6 +4580,7 @@ fn mismatched_friendly_name_is_dropped_a_matching_one_is_acked() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -4498,6 +4691,7 @@ fn state_callback_posts_camera_state_on_change() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: Some(format!("http://{recv_addr}/state")),
@@ -4562,6 +4756,7 @@ fn runtime_callback_subscribe_posts_initial_and_later_state() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -5004,6 +5199,7 @@ fn control_patch_state_updates_shared_snapshot() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -5060,6 +5256,7 @@ fn failed_control_patch_state_is_atomic() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -5119,6 +5316,7 @@ fn control_patch_state_notifies_callback_observer() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: Some(format!("http://{recv_addr}/state")),
@@ -5171,6 +5369,7 @@ fn action_catalog_preflights_responder_mutation_and_exports_observation() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 1,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -5273,6 +5472,7 @@ fn responder_action_has_no_side_effect_when_observation_append_fails() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 1,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -5340,6 +5540,7 @@ fn property_transition_is_atomic_and_state_reads_do_not_advance_it() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -5447,6 +5648,7 @@ fn observation_cursor_survives_service_restart() {
         knock_bind: None,
         pcss_init_fails: 0,
         pcss_shutter_enqueue_count: 0,
+        pcss_reusable_queue: false,
         control_bind: "127.0.0.1:0".parse().unwrap(),
         liveview_dir: None,
         state_callback: None,
@@ -5538,6 +5740,7 @@ fn live_exposure_property_changes_mid_session() {
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -5642,6 +5845,7 @@ fn states_server_config(root: &std::path::Path) -> Config {
         knock_bind: None,
         pcss_init_fails: 0,
         pcss_shutter_enqueue_count: 0,
+        pcss_reusable_queue: false,
         control_bind: "127.0.0.1:0".parse().unwrap(),
         liveview_dir: None,
         state_callback: None,
@@ -5800,6 +6004,7 @@ properties:
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,

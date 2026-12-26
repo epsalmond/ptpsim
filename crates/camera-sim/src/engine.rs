@@ -63,6 +63,7 @@ struct TransferQueue {
     handles: Vec<u32>,
     available: BTreeSet<u32>,
     next_index: usize,
+    reusable: bool,
     enqueue_per_shutter: u32,
     shutter_sequence: Option<Vec<GateMatcher>>,
     shutter_progress: usize,
@@ -176,6 +177,7 @@ impl TransferQueue {
         TransferQueue {
             connection,
             next_index: handles.len(),
+            reusable: false,
             handles,
             available,
             enqueue_per_shutter: 0,
@@ -197,6 +199,7 @@ impl TransferQueue {
             handles,
             available: BTreeSet::new(),
             next_index: 0,
+            reusable: false,
             enqueue_per_shutter,
             shutter_sequence: Some(shutter_sequence),
             shutter_progress: 0,
@@ -225,20 +228,33 @@ impl TransferQueue {
         drained
     }
 
-    fn enqueue_count(&mut self, count: u32) -> usize {
-        let before = self.available.len();
-        for _ in 0..count {
-            let Some(handle) = self.handles.get(self.next_index).copied() else {
-                break;
-            };
-            self.available.insert(handle);
-            self.next_index += 1;
-        }
-        self.available.len() - before
+    fn pending_enqueue_count(&self, count: u32) -> usize {
+        let remaining = if self.reusable {
+            self.handles.len() - self.available.len()
+        } else {
+            self.handles.len() - self.next_index
+        };
+        usize::try_from(count).unwrap_or(usize::MAX).min(remaining)
     }
 
-    fn enqueue_next(&mut self) {
-        self.enqueue_count(self.enqueue_per_shutter);
+    fn enqueue(&mut self, count: u32) -> Vec<u32> {
+        let limit = self.pending_enqueue_count(count);
+        let mut added = Vec::with_capacity(limit);
+        // A full pass is enough even when most card handles are still queued.
+        for _ in 0..self.handles.len() {
+            if added.len() == limit {
+                break;
+            }
+            if self.next_index == self.handles.len() {
+                self.next_index = 0;
+            }
+            let handle = self.handles[self.next_index];
+            self.next_index += 1;
+            if self.available.insert(handle) {
+                added.push(handle);
+            }
+        }
+        added
     }
 }
 
@@ -785,22 +801,17 @@ impl Engine {
     ) -> Result<(), String> {
         match prepared {
             PreparedResponderMutation::EnqueueObjects { count, affected } => {
-                let applied = self.enqueue_standard_objects(*count)?;
-                debug_assert_eq!(applied, *affected, "preflighted responder mutation drifted");
-                if applied > 0
-                    && self
-                        .manifest
-                        .events
-                        .keys()
-                        .any(|k| k.eq_ignore_ascii_case("0x4002"))
-                {
-                    if let Some(queue) = &self.transfer_queue {
-                        let start = queue.next_index.saturating_sub(applied);
-                        for &handle in &queue.handles[start..queue.next_index] {
-                            self.state.push_event_with_params(0x4002, vec![handle]);
-                        }
-                    }
-                }
+                let queue = self
+                    .transfer_queue
+                    .as_mut()
+                    .ok_or_else(|| "standard object queue is not configured".to_string())?;
+                let added = queue.enqueue(*count);
+                debug_assert_eq!(
+                    added.len(),
+                    *affected,
+                    "preflighted responder mutation drifted"
+                );
+                self.record_object_added_events(added);
             }
             PreparedResponderMutation::PropertyTransition(transition) => {
                 let ptype = self
@@ -832,7 +843,7 @@ impl Engine {
             .transfer_queue
             .as_mut()
             .ok_or_else(|| "standard object queue is not configured".to_string())?;
-        Ok(queue.enqueue_count(count))
+        Ok(queue.enqueue(count).len())
     }
 
     /// Return the number of objects an enqueue would make available without
@@ -844,9 +855,7 @@ impl Engine {
             .transfer_queue
             .as_ref()
             .ok_or_else(|| "standard object queue is not configured".to_string())?;
-        Ok(usize::try_from(count)
-            .unwrap_or(usize::MAX)
-            .min(queue.handles.len().saturating_sub(queue.next_index)))
+        Ok(queue.pending_enqueue_count(count))
     }
 
     /// Seed an already configured shutter-driven queue before a session opens,
@@ -866,7 +875,7 @@ impl Engine {
                 queue.connection
             ));
         }
-        Ok(queue.enqueue_count(count))
+        Ok(queue.enqueue(count).len())
     }
 
     /// Seed field-observed Device Busy replies for repeated InitiateCapture
@@ -991,6 +1000,24 @@ impl Engine {
             )
         });
         Ok(())
+    }
+
+    /// Allow drained handles to be enqueued again and scope queued objects to
+    /// each successfully opened PTP session.
+    pub fn enable_standard_object_queue_reuse(&mut self) -> Result<(), String> {
+        let queue = self
+            .transfer_queue
+            .as_mut()
+            .filter(|queue| queue.shutter_sequence.is_some())
+            .ok_or_else(|| "a shutter-driven standard object queue is required".to_string())?;
+        queue.reusable = true;
+        Ok(())
+    }
+
+    pub fn standard_object_queue_is_reusable(&self) -> bool {
+        self.transfer_queue
+            .as_ref()
+            .is_some_and(|queue| queue.reusable)
     }
 
     fn ok(tid: u32) -> Reply {
@@ -1240,6 +1267,11 @@ impl Engine {
                 self.state.active_mode = None;
                 self.camera_initiated_pre_mode_probe_armed = false;
                 self.polled_live_view_armed = false;
+                if let Some(queue) = self.transfer_queue.as_mut().filter(|queue| queue.reusable) {
+                    queue.available.clear();
+                    queue.next_index = 0;
+                    queue.shutter_progress = 0;
+                }
                 self.state.session_open = true;
                 self.state.phase = Phase::SessionOpen;
                 self.record_lifecycle(ConnectionLifecycleTransition::PtpSessionOpened);
@@ -1592,6 +1624,10 @@ impl Engine {
         let Some(queue) = &mut self.transfer_queue else {
             return;
         };
+        // Identity reads on another socket can arrive between shutter steps.
+        if queue.reusable && req.code == op::GET_DEVICE_INFO {
+            return;
+        }
         let Some(sequence) = &queue.shutter_sequence else {
             return;
         };
@@ -1608,20 +1644,21 @@ impl Engine {
         }
         if queue.shutter_progress >= sequence.len() {
             queue.shutter_progress = 0;
-            let before = queue.available.len();
-            queue.enqueue_next();
-            let added = queue.available.len() - before;
-            if added > 0
-                && self
-                    .manifest
-                    .events
-                    .keys()
-                    .any(|k| k.eq_ignore_ascii_case("0x4002"))
-            {
-                let start = queue.next_index.saturating_sub(added);
-                for &handle in &queue.handles[start..queue.next_index] {
-                    self.state.push_event_with_params(0x4002, vec![handle]);
-                }
+            let added = queue.enqueue(queue.enqueue_per_shutter);
+            self.record_object_added_events(added);
+        }
+    }
+
+    fn record_object_added_events(&mut self, handles: Vec<u32>) {
+        if !handles.is_empty()
+            && self
+                .manifest
+                .events
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("0x4002"))
+        {
+            for handle in handles {
+                self.state.push_event_with_params(0x4002, vec![handle]);
             }
         }
     }

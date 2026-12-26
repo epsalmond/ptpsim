@@ -95,6 +95,17 @@ of frames 01, 13, and 24 from the 640×480 live-view sequence. Set
 `PTPSIM_MEDIA_ROOT` to a media card directory containing your own JPEGs under
 `DCIM/`.
 
+For a long-running demonstration, also set `PTPSIM_PCSS_REUSABLE_QUEUE=true`.
+A successful PTP `OpenSession` starts with an empty queue. After the client
+drains a capture with `DeleteObject`, a subsequent shutter can enqueue that
+card handle again. Each handle can appear only once in the queue at a time.
+Open the command session before using the TUI's Shutter action.
+
+When invoking the service binary directly, pass
+`--pcss-shutter-enqueue-count 1 --pcss-reusable-queue` to enable this behavior.
+Without the reusable option, each card handle is available for enqueue once
+per service run.
+
 ### Automate the simulator
 
 `camera-simctl` is a CLI over the control HTTP endpoint (default

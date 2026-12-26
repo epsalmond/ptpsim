@@ -214,6 +214,18 @@ impl ConnectionLifecycles {
         data: Option<&[u8]>,
         materialize_data: impl FnOnce() -> Option<Vec<u8>>,
     ) -> Reply {
+        // A reusable queue belongs to the command socket that opened the PTP session.
+        // Other sockets can still read identity and receive the normal duplicate-open reply.
+        if engine.standard_object_queue_is_reusable()
+            && owner.is_some_and(|sequence| sequence != sender)
+            && !matches!(request.code, op::OPEN_SESSION | op::GET_DEVICE_INFO)
+        {
+            return Reply::Response(ptp_core::OperationResponse {
+                code: resp::SESSION_NOT_OPEN,
+                transaction_id: request.transaction_id,
+                params: vec![],
+            });
+        }
         let mut state = self
             .state
             .lock()
@@ -417,6 +429,8 @@ pub struct Config {
     /// When nonzero, standard object queues start empty and enqueue this many
     /// media handles after each manifest shutter action with objectsAvailable.
     pub pcss_shutter_enqueue_count: u32,
+    /// Cycle drained media handles through a shutter-driven PCSS queue.
+    pub pcss_reusable_queue: bool,
     pub control_bind: SocketAddr,
     /// Overrides the selected connection's built-in live-view fixtures.
     /// The service loads JPEGs in filename order. An empty directory disables frames.
@@ -1342,6 +1356,18 @@ impl Server {
         } else {
             None
         };
+        if config.pcss_reusable_queue {
+            if config.pcss_shutter_enqueue_count == 0 {
+                return Err(invalid_config(
+                    "--pcss-reusable-queue requires --pcss-shutter-enqueue-count to be positive",
+                ));
+            }
+            if init_shape != "pcssKnock" {
+                return Err(invalid_config(
+                    "--pcss-reusable-queue requires a PCSS connection",
+                ));
+            }
+        }
         let event_framing = connection.event_framing;
         let observations = observation_recorder(&config, &manifest)?;
         let mut engine_value = Engine::new(manifest, store);
@@ -1349,6 +1375,11 @@ impl Server {
         engine_value
             .configure_standard_object_queue(&config.connection, config.pcss_shutter_enqueue_count)
             .map_err(invalid_config)?;
+        if config.pcss_reusable_queue {
+            engine_value
+                .enable_standard_object_queue_reuse()
+                .map_err(invalid_config)?;
+        }
         let engine = Arc::new(Mutex::new(engine_value));
         let frame_bytes = load_liveview_frames(config.liveview_dir.as_deref(), liveview_fixture)?;
         let frame_count = frame_bytes.len();
@@ -3942,6 +3973,7 @@ properties:
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -4924,6 +4956,7 @@ properties:
             media_root: root.path().into(), command_bind: Some("127.0.0.1:0".parse().unwrap()),
             liveview_bind: None, event_bind: None, knock_bind: None,
             pcss_init_fails: 0, pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(), liveview_dir: None, state_callback: None,
         }).await.unwrap();
         let command = server.command_addr();
@@ -5058,6 +5091,7 @@ properties: {}
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: addr,
             liveview_dir: None,
             state_callback: None,
@@ -5159,6 +5193,7 @@ properties: {}
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
+            pcss_reusable_queue: false,
             control_bind: addr,
             liveview_dir: None,
             state_callback: None,

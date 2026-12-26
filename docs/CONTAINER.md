@@ -57,6 +57,15 @@ stream at 60 FPS continuously.
 With this option, the service bypasses the manifest's synthetic pauses and
 skips missed intervals when a client falls behind.
 
+For a reusable transfer demonstration on the `wireless-tether` connection,
+pass `--pcss-shutter-enqueue-count 1 --pcss-reusable-queue`. You can also set
+`PTPSIM_PCSS_REUSABLE_QUEUE=true` in the container environment and pass the
+positive enqueue count on the command line. Use transferable card media under
+the media root. Each successful PTP session starts with an empty queue, and
+later shutters can enqueue media handles that were drained. The default
+startup-seeded and finite shutter-fed queue policies keep their existing
+behavior.
+
 ## Startup state
 
 `--startup-state` accepts a read-only bind-mounted YAML or JSON state overlay.

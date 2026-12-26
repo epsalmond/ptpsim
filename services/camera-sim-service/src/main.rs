@@ -52,6 +52,9 @@ struct Args {
     /// PCSS handles to enqueue after each shutter sequence; 0 seeds all at startup.
     #[arg(long, default_value_t = 0)]
     pcss_shutter_enqueue_count: u32,
+    /// Allow drained card handles to be enqueued again in a shutter-driven PCSS queue.
+    #[arg(long, env = "PTPSIM_PCSS_REUSABLE_QUEUE")]
+    pcss_reusable_queue: bool,
     /// Control HTTP bind (loopback by default).
     #[arg(long, default_value = "127.0.0.1:8080")]
     control_bind: SocketAddr,
@@ -116,6 +119,7 @@ async fn main() -> anyhow::Result<()> {
         knock_bind: args.knock_bind,
         pcss_init_fails: args.pcss_init_fails,
         pcss_shutter_enqueue_count: args.pcss_shutter_enqueue_count,
+        pcss_reusable_queue: args.pcss_reusable_queue,
         control_bind: args.control_bind,
         liveview_dir: args.liveview_dir,
         state_callback: args.state_callback,
