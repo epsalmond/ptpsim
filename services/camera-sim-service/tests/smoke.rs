@@ -2987,6 +2987,8 @@ fn pcss_startup_queue_downloads_and_delete_drains() {
     write_frame(&mut s, &op(0x100a, 6, vec![handle_id]));
     let thumb = read_data_reply(&mut s);
     assert_eq!(decode_jpeg_dimensions(&thumb), (640, 480));
+    assert_eq!(oi.thumb_format, 0x3801);
+    assert_eq!(oi.thumb_compressed_size as usize, thumb.len());
 
     write_frame(&mut s, &op(0x1009, 7, vec![handle_id]));
     let object = read_data_reply(&mut s);

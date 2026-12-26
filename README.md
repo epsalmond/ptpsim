@@ -99,6 +99,12 @@ of frames 01, 13, and 24 from the 640×480 live-view sequence. Set
 `PTPSIM_MEDIA_ROOT` to a media card directory containing your own JPEGs under
 `DCIM/`.
 
+For gallery previews, `GetObjectInfo` advertises the byte count returned by
+`GetThumb`. The simulator looks for an embedded EXIF thumbnail near the start
+of a JPEG or RAF preview. It can also use a small JPEG (up to 256 KiB) as its
+own preview. A large JPEG without an embedded thumbnail stays available for
+download without triggering an automatic full-size gallery fetch.
+
 For a long-running demonstration, also set `PTPSIM_PCSS_REUSABLE_QUEUE=true`.
 A successful PTP `OpenSession` starts with an empty queue. After the client
 drains a capture with `DeleteObject`, a subsequent shutter can enqueue that
