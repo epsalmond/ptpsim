@@ -265,11 +265,14 @@ fn real_gfx_manifest() -> String {
 
 fn connect_ptpip(command_addr: std::net::SocketAddr, friendly_name: &str) -> TcpStream {
     let mut s = TcpStream::connect(command_addr).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
     write_frame(&mut s, &app_init_frame(1, friendly_name));
     match PtpIpPacket::decode(&read_frame(&mut s)).unwrap() {
         PtpIpPacket::InitCommandAck(_) => {}
         other => panic!("expected InitCommandAck, got {other:?}"),
     }
+    s.set_read_timeout(None).unwrap();
     s
 }
 
@@ -672,9 +675,12 @@ properties: {}
 
 fn connect_pcss(command_addr: std::net::SocketAddr, hostname: &str) -> TcpStream {
     let mut s = TcpStream::connect(command_addr).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
     write_frame(&mut s, &pcss_init_frame(hostname));
     let ack = parse_pcss_init_ack(&read_frame(&mut s)).expect("fixed PCSS InitCommandAck");
     assert_eq!(ack.connection_number, 0);
+    s.set_read_timeout(None).unwrap();
     s
 }
 
@@ -2466,12 +2472,17 @@ async fn service_serves_builtin_wireless_tether_liveview() {
         liveview_dir: None,
         state_callback: None,
     };
-    let server = Server::bind_with_liveview_fixtures(
+    let mut server = Server::bind_with_liveview_fixtures(
         config,
         vec![("4x3".into(), liveview_fixture_dir("640x480"))],
     )
     .await
     .unwrap();
+    let error = server.set_liveview_fps(60).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(error
+        .to_string()
+        .contains("requires a push live-view socket"));
     let command_addr = server.command_addr();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(server.run(shutdown_rx));
