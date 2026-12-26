@@ -22,6 +22,7 @@ CONNECTION="${PTPSIM_CONNECTION:-app}"
 MANIFEST="${PTPSIM_MANIFEST:-$SCRIPT_DIR/packages/camera-config-data/fuji/gfx100ii/gfx100ii.consolidated.yaml}"
 MEDIA_ROOT="${PTPSIM_MEDIA_ROOT:-$SCRIPT_DIR/packages/fixtures/gfx100ii}"
 LIVEVIEW_DIR="${PTPSIM_LIVEVIEW_DIR:-$SCRIPT_DIR/packages/fixtures/liveview/640x480}"
+STARTUP_STATE="${PTPSIM_STARTUP_STATE:-}"
 
 # Binds. Loopback by default so a local simulator reaches them; override to [::]:…
 # / 0.0.0.0:… to expose to other hosts. Control stays loopback unless overridden.
@@ -48,7 +49,8 @@ esac
 COMMAND_BIND="${PTPSIM_COMMAND_BIND:-$DEFAULT_COMMAND_BIND}"
 EVENT_BIND="${PTPSIM_EVENT_BIND:-$DEFAULT_EVENT_BIND}"
 LIVEVIEW_BIND="${PTPSIM_LIVEVIEW_BIND:-$DEFAULT_LIVEVIEW_BIND}"
-KNOCK_BIND="${PTPSIM_KNOCK_BIND:-$DEFAULT_KNOCK_BIND}"
+# An explicitly empty value disables discovery for a direct TCP connection.
+KNOCK_BIND="${PTPSIM_KNOCK_BIND-$DEFAULT_KNOCK_BIND}"
 PCSS_INIT_FAILS="${PTPSIM_PCSS_INIT_FAILS:-0}"
 PCSS_SHUTTER_ENQUEUE_COUNT="${PTPSIM_PCSS_SHUTTER_ENQUEUE_COUNT:-0}"
 CONTROL_BIND="${PTPSIM_CONTROL_BIND:-127.0.0.1:8080}"
@@ -114,6 +116,9 @@ run_args=(
   --media-root "$MEDIA_ROOT"
   --control-bind "$CONTROL_BIND"
 )
+if [[ -n "$STARTUP_STATE" ]]; then
+  run_args+=(--startup-state "$STARTUP_STATE")
+fi
 if [[ -n "$COMMAND_BIND" ]]; then
   run_args+=(--command-bind "$COMMAND_BIND")
 fi

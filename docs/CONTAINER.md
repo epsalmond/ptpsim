@@ -32,7 +32,8 @@ manifest connection and command-line options require it.
 
 The process runs as numeric uid/gid `65532`. `GET /healthz` returns HTTP 200
 after the service is ready. The image healthcheck calls that endpoint on its
-default loopback control bind.
+default loopback control bind. The default media root contains the three JPEGs
+from `packages/fixtures/gfx100ii/`, also used by the local launcher.
 
 The default control bind is container-local. Publish the port and override the
 bind when the host or another container must reach it:
@@ -50,6 +51,11 @@ docker run --rm \
     --control-bind '0.0.0.0:8080' \
     --liveview-dir /etc/ptpsim/liveview/640x480
 ```
+
+Set `PTPSIM_LIVEVIEW_FPS=60` or add `--liveview-fps 60` to run the App push
+stream at 60 FPS continuously.
+With this option, the service bypasses the manifest's synthetic pauses and
+skips missed intervals when a client falls behind.
 
 ## Startup state
 

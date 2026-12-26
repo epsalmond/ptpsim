@@ -89,7 +89,7 @@ COPY --from=builder /build/camera-sim-service /usr/local/bin/camera-sim-service
 COPY --chmod=0555 ci/container-healthcheck /usr/local/bin/container-healthcheck
 COPY packages/camera-config-data/fuji/gfx100ii/gfx100ii.consolidated.yaml /etc/ptpsim/gfx100ii.consolidated.yaml
 COPY packages/fixtures/liveview/640x480 /etc/ptpsim/liveview/640x480
-COPY --chown=65532:65532 packages/fixtures/.gitkeep /var/lib/ptpsim/media-root/.keep
+COPY --chown=65532:65532 packages/fixtures/gfx100ii/ /var/lib/ptpsim/media-root/
 
 USER 65532:65532
 WORKDIR /var/lib/ptpsim

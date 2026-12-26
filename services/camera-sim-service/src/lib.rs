@@ -62,7 +62,7 @@ fn unique_temp_root(prefix: &str) -> std::path::PathBuf {
 use inbound::{Admission, FrameReadPolicy, FrameReader};
 use tokio::sync::broadcast;
 use tokio::sync::{Mutex, MutexGuard, Notify};
-use tokio::time::{timeout_at, Duration, Instant};
+use tokio::time::{timeout_at, Duration, Instant, MissedTickBehavior};
 
 pub const SERVICE_CONNECTION_LIFECYCLES_SCHEMA_VERSION: &str =
     "ptpsim-service-connection-lifecycles/v1";
@@ -427,8 +427,42 @@ pub struct Config {
     pub state_callback: Option<String>,
 }
 
-/// Live-view frame pacing (~30 fps).
-const DEFAULT_FRAME_INTERVAL_MS: u64 = 33;
+/// Upper bound for the push live-view override, matching the millisecond timer resolution.
+pub const MAX_LIVEVIEW_FPS: u32 = 1000;
+
+#[derive(Clone, Copy)]
+struct LiveViewPacing {
+    interval: Duration,
+    pause: Option<(Duration, Duration)>,
+    missed_tick_behavior: MissedTickBehavior,
+}
+
+impl LiveViewPacing {
+    fn from_manifest(timing: Option<LiveViewSimulationTiming>) -> Self {
+        let Some(timing) = timing else {
+            return Self {
+                interval: Duration::from_millis(33),
+                pause: None,
+                missed_tick_behavior: MissedTickBehavior::Burst,
+            };
+        };
+        let interval_ms = u64::from(timing.frame_interval_ms.get());
+        let pause = timing.periodic_pause.map(|pause| {
+            // Round pauses to the next full tick so emission resumes on the frame grid.
+            let round_to_tick =
+                |ms: u64| Duration::from_millis(ms.div_ceil(interval_ms) * interval_ms);
+            (
+                round_to_tick(u64::from(pause.every_ms.get())),
+                round_to_tick(u64::from(pause.duration_ms.get())),
+            )
+        });
+        Self {
+            interval: Duration::from_millis(interval_ms),
+            pause,
+            missed_tick_behavior: MissedTickBehavior::Skip,
+        }
+    }
+}
 
 /// Load the selected connection's frame set once at bind.
 fn load_liveview_frames(
@@ -590,7 +624,7 @@ pub struct Server {
     config: Config,
     command: TcpListener,
     liveview: Option<AuxListener>,
-    liveview_timing: Option<LiveViewSimulationTiming>,
+    liveview_pacing: LiveViewPacing,
     event: Option<AuxListener>,
     shared_standard_event_listener: bool,
     knock: Option<UdpSocket>,
@@ -1234,10 +1268,12 @@ impl Server {
             .as_ref()
             .and_then(|retries| retries.when_reasons.first())
             .and_then(|reason| parse_hex_u32(reason));
-        let liveview_timing = connection
-            .live_view_delivery
-            .as_ref()
-            .and_then(|delivery| delivery.simulation_timing);
+        let liveview_pacing = LiveViewPacing::from_manifest(
+            connection
+                .live_view_delivery
+                .as_ref()
+                .and_then(|delivery| delivery.simulation_timing),
+        );
         let liveview_fixture = connection
             .live_view_delivery
             .as_ref()
@@ -1341,7 +1377,7 @@ impl Server {
             config,
             command,
             liveview,
-            liveview_timing,
+            liveview_pacing,
             event,
             shared_standard_event_listener,
             knock,
@@ -1360,6 +1396,27 @@ impl Server {
             observations,
             ble: None,
         })
+    }
+
+    /// Override manifest push pacing with a continuous frame rate before serving.
+    pub fn set_liveview_fps(&mut self, fps: u32) -> std::io::Result<()> {
+        if !(1..=MAX_LIVEVIEW_FPS).contains(&fps) {
+            return Err(invalid_config(format!(
+                "live-view FPS must be between 1 and {MAX_LIVEVIEW_FPS}"
+            )));
+        }
+        if self.liveview.is_none() || self.poll_live_view_op.is_some() {
+            return Err(invalid_config(format!(
+                "--liveview-fps requires a push live-view socket on connection '{}'",
+                self.config.connection
+            )));
+        }
+        self.liveview_pacing = LiveViewPacing {
+            interval: Duration::from_secs(1) / fps,
+            pause: None,
+            missed_tick_behavior: MissedTickBehavior::Skip,
+        };
+        Ok(())
     }
 
     /// Serve the BLE socket on `bind` from the scenario at `scenario`. Each
@@ -1479,7 +1536,7 @@ impl Server {
             config,
             command,
             liveview,
-            liveview_timing,
+            liveview_pacing,
             event,
             shared_standard_event_listener,
             knock,
@@ -1709,7 +1766,7 @@ impl Server {
                                     let metrics = metrics.clone();
                                     conns.spawn(async move {
                                         let _permit = permit;
-                                        stream_liveview(stream, engine, frames, metrics, liveview_timing).await;
+                                        stream_liveview(stream, engine, frames, metrics, liveview_pacing).await;
                                     });
                                 }
                                 Ok(AuxAccepted::Rearmed) => conns.shutdown().await,
@@ -1892,33 +1949,12 @@ async fn stream_liveview(
     engine: Arc<Mutex<Engine>>,
     frames: Arc<LiveViewFrames>,
     metrics: Metrics,
-    timing: Option<LiveViewSimulationTiming>,
+    pacing: LiveViewPacing,
 ) {
-    use tokio::time::{Duration, Instant, MissedTickBehavior};
-
     let (mut rd, mut wr) = stream.split();
-    let interval_ms = timing.map_or(DEFAULT_FRAME_INTERVAL_MS, |timing| {
-        u64::from(timing.frame_interval_ms.get())
-    });
-    let pause = timing
-        .and_then(|timing| timing.periodic_pause)
-        .map(|pause| {
-            let period_ms = u64::from(pause.every_ms.get()).div_ceil(interval_ms) * interval_ms;
-            // Pauses start on a frame tick, and emission resumes on the first
-            // tick at or after the pause has elapsed. Rounding the duration up
-            // to whole ticks puts every resume deadline on that tick.
-            let duration_ms =
-                u64::from(pause.duration_ms.get()).div_ceil(interval_ms) * interval_ms;
-            (
-                Duration::from_millis(period_ms),
-                Duration::from_millis(duration_ms),
-            )
-        });
     let mut pause_window = None;
-    let mut tick = tokio::time::interval(Duration::from_millis(interval_ms));
-    if timing.is_some() {
-        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    }
+    let mut tick = tokio::time::interval(pacing.interval);
+    tick.set_missed_tick_behavior(pacing.missed_tick_behavior);
     let mut probe = [0u8; 64];
     let mut frame_counter = 0u32;
     loop {
@@ -1928,7 +1964,7 @@ async fn stream_liveview(
                     pause_window = None;
                     continue;
                 }
-                if let Some((period, duration)) = pause {
+                if let Some((period, duration)) = pacing.pause {
                     let (next_pause_at, resume_at) = pause_window.get_or_insert((tick_at + period, None));
                     // Compare the wake time, not the tick's scheduled instant.
                     // Skip returns the scheduled instant of a missed tick, which

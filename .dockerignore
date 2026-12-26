@@ -11,6 +11,7 @@
 **/.DS_Store
 **/.vscode
 **/.idea
+**/.ptpsim
 
 # Dev-only docs are not part of the runtime image. Keep tools/ in the build
 # context because Cargo metadata requires every workspace member to exist.

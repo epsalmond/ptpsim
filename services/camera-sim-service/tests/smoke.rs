@@ -183,6 +183,31 @@ fn tmp_card() -> tempfile::TempDir {
     dir
 }
 
+const SAMPLE_CARD_JPEGS: [(&str, &[u8]); 3] = [
+    (
+        "DSCF0001.JPG",
+        include_bytes!("../../../packages/fixtures/gfx100ii/DCIM/100_FUJI/DSCF0001.JPG"),
+    ),
+    (
+        "DSCF0002.JPG",
+        include_bytes!("../../../packages/fixtures/gfx100ii/DCIM/100_FUJI/DSCF0002.JPG"),
+    ),
+    (
+        "DSCF0003.JPG",
+        include_bytes!("../../../packages/fixtures/gfx100ii/DCIM/100_FUJI/DSCF0003.JPG"),
+    ),
+];
+
+fn tmp_card_with_sample_jpegs(files: &[(&str, &[u8])]) -> tempfile::TempDir {
+    let card = tempfile::tempdir().unwrap();
+    let card_dir = card.path().join("DCIM/100_FUJI");
+    std::fs::create_dir_all(&card_dir).unwrap();
+    for (name, bytes) in files {
+        std::fs::write(card_dir.join(name), bytes).unwrap();
+    }
+    card
+}
+
 fn tmp_card_with_jpegs(count: usize) -> tempfile::TempDir {
     let dir = tmp_card();
     for i in 2..=count {
@@ -708,25 +733,11 @@ fn read_handles(s: &mut TcpStream, tid: u32) -> Vec<u32> {
     r.ptp_array(|r| r.u32()).unwrap()
 }
 
-fn read_d620_count(s: &mut TcpStream, tid: u32) -> u32 {
-    write_frame(s, &op(0x1015, tid, vec![0xd620]));
-    let bytes = read_data_reply(s);
-    let mut r = ptp_core::Reader::new(&bytes);
-    r.u32().unwrap()
-}
-
 fn read_u16_prop(s: &mut TcpStream, tid: u32, property: u16) -> u16 {
     write_frame(s, &op(0x1015, tid, vec![u32::from(property)]));
     let bytes = read_data_reply(s);
     let mut reader = ptp_core::Reader::new(&bytes);
     reader.u16().unwrap()
-}
-
-fn read_d621_handles(s: &mut TcpStream, tid: u32) -> Vec<u32> {
-    write_frame(s, &op(0x1015, tid, vec![0xd621]));
-    let bytes = read_data_reply(s);
-    let mut r = ptp_core::Reader::new(&bytes);
-    r.ptp_array(|r| r.u32()).unwrap()
 }
 
 fn read_reserved_count(s: &mut TcpStream, tid: u32) -> u32 {
@@ -1001,8 +1012,8 @@ fn service_acknowledges_camera_initiated_queue_after_tcp_delivery() {
 
 #[test]
 fn service_times_out_d620_until_image_import_bootstrap_completes() {
-    let _tmp_card = tmp_card();
-    let root = _tmp_card.path().to_path_buf();
+    let card = tmp_card_with_sample_jpegs(&SAMPLE_CARD_JPEGS);
+    let root = card.path().to_path_buf();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (command_addr, shutdown_tx, handle) = rt.block_on(async {
         let config = Config {
@@ -1083,25 +1094,41 @@ fn service_times_out_d620_until_image_import_bootstrap_completes() {
     write_frame(&mut s, &op(0x1015, 18, vec![0xd620]));
     let count = read_data_reply(&mut s);
     let mut r = ptp_core::Reader::new(&count);
-    assert_eq!(r.u32().unwrap(), 1);
+    assert_eq!(r.u32().unwrap() as usize, SAMPLE_CARD_JPEGS.len());
     write_frame(&mut s, &op(0x1015, 19, vec![0xd621]));
     let handles_bytes = read_data_reply(&mut s);
     let mut r = ptp_core::Reader::new(&handles_bytes);
     let handles = r.ptp_array(|r| r.u32()).unwrap();
-    assert_eq!(handles.len(), 1);
-
-    write_frame(&mut s, &op(0x1008, 21, vec![handles[0]]));
-    let info = read_data_reply(&mut s);
-    let oi = ptp_core::ObjectInfo::decode(&info).unwrap();
-    assert_eq!(oi.object_format, 0x3801);
+    assert_eq!(handles.len(), SAMPLE_CARD_JPEGS.len());
 
     write_frame(&mut s, &op(0x1015, 22, vec![0xd235]));
     let chunk = read_data_reply(&mut s);
     let mut r = ptp_core::Reader::new(&chunk);
     assert_eq!(r.u32().unwrap(), 0x00bfffe0);
 
-    write_frame(&mut s, &op(0x101b, 23, vec![handles[0], 0, 7, 0]));
-    assert_eq!(read_data_reply(&mut s), b"\xFF\xD8HELLO");
+    let mut expected = std::collections::BTreeMap::from(SAMPLE_CARD_JPEGS);
+    let mut tid = 23;
+    for handle in handles {
+        write_frame(&mut s, &op(0x1008, tid, vec![handle]));
+        let oi = ptp_core::ObjectInfo::decode(&read_data_reply(&mut s)).unwrap();
+        assert_eq!(oi.object_format, 0x3801);
+        let jpeg = expected
+            .remove(oi.filename.as_str())
+            .expect("expected sample JPEG");
+
+        write_frame(&mut s, &op(0x100a, tid + 1, vec![handle]));
+        assert_eq!(decode_jpeg_dimensions(&read_data_reply(&mut s)), (640, 480));
+
+        write_frame(
+            &mut s,
+            &op(0x101b, tid + 2, vec![handle, 0, jpeg.len() as u32, 0]),
+        );
+        let object = read_data_reply(&mut s);
+        assert_eq!(&object, jpeg);
+        assert_eq!(decode_jpeg_dimensions(&object), (640, 480));
+        tid += 3;
+    }
+    assert!(expected.is_empty());
 
     let _ = shutdown_tx.send(());
     rt.block_on(handle).unwrap();
@@ -2880,10 +2907,10 @@ properties: {}
 }
 
 #[test]
-#[ignore = "hangs with current disposition fix, see #493"]
 fn pcss_startup_queue_downloads_and_delete_drains() {
-    let _tmp_card = tmp_card();
-    let root = _tmp_card.path().to_path_buf();
+    let card = tmp_card_with_sample_jpegs(&SAMPLE_CARD_JPEGS[..1]);
+    let root = card.path().to_path_buf();
+    let (name, jpeg) = SAMPLE_CARD_JPEGS[0];
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (command_addr, control_addr, shutdown_tx, handle) = rt.block_on(async {
         let config = Config {
@@ -2916,43 +2943,42 @@ fn pcss_startup_queue_downloads_and_delete_drains() {
     assert_eq!(state["transfer_queues"]["standard"]["queued"], 1);
     assert_eq!(state["transfer_queues"]["standard"]["completed"], 0);
 
-    let mut s = connect_pcss(command_addr, "mbp");
+    let mut s = connect_pcss(command_addr, "sim");
+    s.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
     open_session(&mut s);
 
     let handles = read_handles(&mut s, 2);
     assert_eq!(handles.len(), 1);
     let handle_id = handles[0];
-    assert_eq!(read_d620_count(&mut s, 3), 1);
-    assert_eq!(read_d621_handles(&mut s, 4), handles);
-
-    write_frame(&mut s, &op(0x1008, 5, vec![handle_id]));
+    write_frame(&mut s, &op(0x1008, 3, vec![handle_id]));
     let info = read_data_reply(&mut s);
     let oi = ptp_core::ObjectInfo::decode(&info).unwrap();
     assert_eq!(oi.object_format, 0x3801);
+    assert_eq!(oi.filename, name);
 
-    write_frame(&mut s, &op(0x100a, 6, vec![handle_id]));
+    write_frame(&mut s, &op(0x100a, 4, vec![handle_id]));
     let thumb = read_data_reply(&mut s);
-    assert!(thumb.starts_with(b"\xFF\xD8"));
+    assert_eq!(decode_jpeg_dimensions(&thumb), (640, 480));
 
-    write_frame(&mut s, &op(0x1009, 7, vec![handle_id]));
+    write_frame(&mut s, &op(0x1009, 5, vec![handle_id]));
     let object = read_data_reply(&mut s);
-    assert_eq!(&object, b"\xFF\xD8HELLOJPEG\xFF\xD9");
+    assert_eq!(&object, jpeg);
+    assert_eq!(decode_jpeg_dimensions(&object), (640, 480));
 
-    write_frame(&mut s, &op(0x100b, 8, vec![handle_id]));
+    write_frame(&mut s, &op(0x100b, 6, vec![handle_id]));
     read_ok(&mut s);
-    assert!(read_handles(&mut s, 9).is_empty());
-    assert_eq!(read_d620_count(&mut s, 10), 0);
-    assert!(read_d621_handles(&mut s, 11).is_empty());
+    assert!(read_handles(&mut s, 7).is_empty());
     let state = http_get(control_addr, "/state");
     let state: serde_json::Value =
         serde_json::from_str(state.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(state["transfer_queues"]["standard"]["queued"], 0);
     assert_eq!(state["transfer_queues"]["standard"]["completed"], 1);
 
-    write_frame(&mut s, &op(0x1008, 12, vec![handle_id]));
+    write_frame(&mut s, &op(0x1008, 8, vec![handle_id]));
     assert_eq!(read_response_code(&mut s), 0x2009);
 
-    write_frame(&mut s, &op(0x101b, 13, vec![handle_id, 0, 1, 0]));
+    write_frame(&mut s, &op(0x101b, 9, vec![handle_id, 0, 1, 0]));
     assert_eq!(
         read_response_code(&mut s),
         0x2005,
@@ -2966,7 +2992,6 @@ fn pcss_startup_queue_downloads_and_delete_drains() {
 }
 
 #[test]
-#[ignore = "hangs with current disposition fix, see #493"]
 fn pcss_startup_queue_excludes_movies_until_pcss_mov_transfer_is_captured() {
     let _tmp_card = tmp_card_with_movie();
     let root = _tmp_card.path().to_path_buf();
@@ -2995,15 +3020,14 @@ fn pcss_startup_queue_excludes_movies_until_pcss_mov_transfer_is_captured() {
         (cmd, tx, h)
     });
 
-    let mut s = connect_pcss(command_addr, "mbp");
+    let mut s = connect_pcss(command_addr, "sim");
+    s.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
     open_session(&mut s);
 
     let handles = read_handles(&mut s, 2);
     assert_eq!(handles.len(), 1);
-    assert_eq!(read_d620_count(&mut s, 3), 1);
-    assert_eq!(read_d621_handles(&mut s, 4), handles);
-
-    write_frame(&mut s, &op(0x1008, 5, vec![handles[0]]));
+    write_frame(&mut s, &op(0x1008, 3, vec![handles[0]]));
     let info = read_data_reply(&mut s);
     let oi = ptp_core::ObjectInfo::decode(&info).unwrap();
     assert_eq!(oi.object_format, 0x3801);
@@ -3795,6 +3819,86 @@ async fn service_resumes_off_grid_push_stream_pause_on_next_tick() {
         assert_read_timeout(stream);
     })
     .await;
+}
+
+#[tokio::test]
+async fn service_push_override_delivers_continuous_60_fps_over_tcp() {
+    use ptp_core::codes::op as code;
+    use std::time::{Duration, Instant};
+
+    const FRAMES: u32 = 181;
+    let card = tmp_card();
+    let mut server = Server::bind(Config {
+        instance_id: "push-60".into(),
+        profile: "fuji/gfx100ii/fw0230".into(),
+        connection: "app".into(),
+        // Put a simulated pause within the sample window to verify it is bypassed.
+        manifest_yaml: real_gfx_manifest().replace("everyMs: 13000", "everyMs: 2000"),
+        media_root: card.path().to_path_buf(),
+        command_bind: Some("127.0.0.1:0".parse().unwrap()),
+        liveview_bind: Some("127.0.0.1:0".parse().unwrap()),
+        event_bind: Some("127.0.0.1:0".parse().unwrap()),
+        knock_bind: None,
+        pcss_init_fails: 0,
+        pcss_shutter_enqueue_count: 0,
+        control_bind: "127.0.0.1:0".parse().unwrap(),
+        liveview_dir: Some(liveview_fixture_dir("640x480")),
+        state_callback: None,
+    })
+    .await
+    .unwrap();
+    server.set_liveview_fps(60).unwrap();
+    let command = server.command_addr();
+    let liveview = server.liveview_addr_opt().unwrap();
+    let control = server.control_addr();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(server.run(shutdown_rx));
+
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = connect_ptpip(command, "push-60");
+        cmd.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        open_session(&mut cmd);
+        set_prop(&mut cmd, 2, 0xdf01, &0x16u16.to_le_bytes());
+        write_frame(&mut cmd, &op(code::INITIATE_OPEN_CAPTURE, 3, vec![0, 0]));
+        read_ok(&mut cmd);
+
+        let mut stream = TcpStream::connect(liveview).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(800)))
+            .unwrap();
+        let first = read_frame_lv(&mut stream);
+        let start = Instant::now();
+        assert_eq!(first.frame_counter, 0);
+        let mut cycle = vec![first.jpeg];
+        for counter in 1..FRAMES {
+            let frame = read_frame_lv(&mut stream);
+            assert_eq!(frame.frame_counter, counter);
+            assert_eq!(frame.reserved0, 0);
+            assert_eq!(frame.jpeg_body_offset_adjust, 0);
+            assert_eq!(frame.reserved_pad, 0);
+            if counter < 30 {
+                cycle.push(frame.jpeg);
+            } else {
+                assert_eq!(frame.jpeg, cycle[counter as usize % cycle.len()]);
+            }
+        }
+        let fps = f64::from(FRAMES - 1) / start.elapsed().as_secs_f64();
+        assert!((56.0..62.0).contains(&fps), "received {fps:.2} FPS");
+        drop(stream);
+
+        let health = http_get(control, "/healthz");
+        let health: serde_json::Value = serde_json::from_str(http_body(&health)).unwrap();
+        assert!(health["metrics"]["liveview_frames"].as_u64().unwrap() >= u64::from(FRAMES));
+        assert_ne!(cycle[0], cycle[1]);
+        for jpeg in cycle {
+            assert_eq!(decode_jpeg_dimensions(&jpeg), (640, 480));
+        }
+    })
+    .await
+    .unwrap();
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap();
 }
 
 /// Live-view smoke: the declared operation controls TCP availability, then
