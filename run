@@ -21,7 +21,7 @@ INSTANCE_ID="${PTPSIM_INSTANCE_ID:-local}"
 CONNECTION="${PTPSIM_CONNECTION:-app}"
 MANIFEST="${PTPSIM_MANIFEST:-$SCRIPT_DIR/packages/camera-config-data/fuji/gfx100ii/gfx100ii.consolidated.yaml}"
 MEDIA_ROOT="${PTPSIM_MEDIA_ROOT:-$SCRIPT_DIR/packages/fixtures/gfx100ii}"
-LIVEVIEW_DIR="${PTPSIM_LIVEVIEW_DIR:-$SCRIPT_DIR/packages/fixtures/liveview/640x480}"
+LIVEVIEW_DIR="${PTPSIM_LIVEVIEW_DIR-$SCRIPT_DIR/packages/fixtures/liveview/640x480}"
 LIVEVIEW_FPS="${PTPSIM_LIVEVIEW_FPS:-}"
 STARTUP_STATE="${PTPSIM_STARTUP_STATE:-}"
 
@@ -141,7 +141,9 @@ fi
 if [[ "$PCSS_SHUTTER_ENQUEUE_COUNT" != "0" ]]; then
   run_args+=(--pcss-shutter-enqueue-count "$PCSS_SHUTTER_ENQUEUE_COUNT")
 fi
-if [[ -d "$LIVEVIEW_DIR" ]]; then
+if [[ -z "$LIVEVIEW_DIR" ]]; then
+  echo "Using manifest live-view fixtures."
+elif [[ -d "$LIVEVIEW_DIR" ]]; then
   run_args+=(--liveview-dir "$LIVEVIEW_DIR")
 else
   echo "Note: live-view dir not found ($LIVEVIEW_DIR); serving without live-view frames."

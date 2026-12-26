@@ -119,13 +119,19 @@ async fn main() -> anyhow::Result<()> {
         knock_bind: args.knock_bind,
         pcss_init_fails: args.pcss_init_fails,
         pcss_shutter_enqueue_count: args.pcss_shutter_enqueue_count,
-        pcss_reusable_queue: args.pcss_reusable_queue,
         control_bind: args.control_bind,
         liveview_dir: args.liveview_dir,
         state_callback: args.state_callback,
     };
 
-    let mut server = Server::bind_with_liveview_fixtures(config, args.liveview_fixtures).await?;
+    let mut server = Server::bind_with_options(
+        config,
+        camera_sim_service::SimulationOptions {
+            liveview_fixtures: args.liveview_fixtures,
+            pcss_reusable_queue: args.pcss_reusable_queue,
+        },
+    )
+    .await?;
     if let Some(fps) = args.liveview_fps {
         server.set_liveview_fps(fps)?;
         tracing::info!(fps, "continuous live-view pacing configured");

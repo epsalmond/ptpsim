@@ -86,6 +86,9 @@ PTPSIM_CONNECTION=wireless-tether PTPSIM_CONTROL_BIND=127.0.0.1:8081 \
 
 Connect a PCSS client to `127.0.0.1:15740`. The discovery knock listener is
 at `127.0.0.1:51562`. Set `PTPSIM_KNOCK_BIND=''` for a TCP-only launch.
+Set `PTPSIM_LIVEVIEW_DIR=''` to let the selected connection supply its built-in
+frames. The wireless-tether manifest provides 1024×768 JPEGs.
+
 The command session begins with an empty queue. Use the
 TUI's Shutter action (`1`) to enqueue each sample JPEG, or run the PCSS shutter
 sequence from the client. The client enumerates handles with `GetObjectHandles`,

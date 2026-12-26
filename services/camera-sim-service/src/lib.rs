@@ -429,8 +429,6 @@ pub struct Config {
     /// When nonzero, standard object queues start empty and enqueue this many
     /// media handles after each manifest shutter action with objectsAvailable.
     pub pcss_shutter_enqueue_count: u32,
-    /// Cycle drained media handles through a shutter-driven PCSS queue.
-    pub pcss_reusable_queue: bool,
     pub control_bind: SocketAddr,
     /// Overrides the selected connection's built-in live-view fixtures.
     /// The service loads JPEGs in filename order. An empty directory disables frames.
@@ -1172,6 +1170,14 @@ fn bind_declared_socket(addr: SocketAddr) -> std::io::Result<TcpSocket> {
     Ok(socket)
 }
 
+/// Optional simulator features. Plain Config literals keep their existing behavior.
+#[derive(Default)]
+pub struct SimulationOptions {
+    pub liveview_fixtures: Vec<(String, PathBuf)>,
+    /// Cycle drained media handles through a shutter-driven PCSS queue.
+    pub pcss_reusable_queue: bool,
+}
+
 impl Server {
     pub async fn bind(config: Config) -> std::io::Result<Self> {
         Self::bind_with_liveview_fixtures(config, Vec::new()).await
@@ -1181,6 +1187,20 @@ impl Server {
     pub async fn bind_with_liveview_fixtures(
         config: Config,
         fixture_directories: Vec<(String, PathBuf)>,
+    ) -> std::io::Result<Self> {
+        Self::bind_with_options(
+            config,
+            SimulationOptions {
+                liveview_fixtures: fixture_directories,
+                ..SimulationOptions::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn bind_with_options(
+        config: Config,
+        options: SimulationOptions,
     ) -> std::io::Result<Self> {
         let manifest = CameraManifest::from_yaml(&config.manifest_yaml)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
@@ -1356,7 +1376,7 @@ impl Server {
         } else {
             None
         };
-        if config.pcss_reusable_queue {
+        if options.pcss_reusable_queue {
             if config.pcss_shutter_enqueue_count == 0 {
                 return Err(invalid_config(
                     "--pcss-reusable-queue requires --pcss-shutter-enqueue-count to be positive",
@@ -1375,7 +1395,7 @@ impl Server {
         engine_value
             .configure_standard_object_queue(&config.connection, config.pcss_shutter_enqueue_count)
             .map_err(invalid_config)?;
-        if config.pcss_reusable_queue {
+        if options.pcss_reusable_queue {
             engine_value
                 .enable_standard_object_queue_reuse()
                 .map_err(invalid_config)?;
@@ -1383,7 +1403,7 @@ impl Server {
         let engine = Arc::new(Mutex::new(engine_value));
         let frame_bytes = load_liveview_frames(config.liveview_dir.as_deref(), liveview_fixture)?;
         let frame_count = frame_bytes.len();
-        let fixtures = load_liveview_fixtures(fixture_directories)?;
+        let fixtures = load_liveview_fixtures(options.liveview_fixtures)?;
         let frames = Arc::new(LiveViewFrames {
             source: Mutex::new(LoopingFrameSource::new(frame_bytes)),
             fixtures,
@@ -3973,7 +3993,6 @@ properties:
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
-            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(),
             liveview_dir: None,
             state_callback: None,
@@ -4956,7 +4975,6 @@ properties:
             media_root: root.path().into(), command_bind: Some("127.0.0.1:0".parse().unwrap()),
             liveview_bind: None, event_bind: None, knock_bind: None,
             pcss_init_fails: 0, pcss_shutter_enqueue_count: 0,
-            pcss_reusable_queue: false,
             control_bind: "127.0.0.1:0".parse().unwrap(), liveview_dir: None, state_callback: None,
         }).await.unwrap();
         let command = server.command_addr();
@@ -5091,7 +5109,6 @@ properties: {}
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
-            pcss_reusable_queue: false,
             control_bind: addr,
             liveview_dir: None,
             state_callback: None,
@@ -5193,7 +5210,6 @@ properties: {}
             knock_bind: None,
             pcss_init_fails: 0,
             pcss_shutter_enqueue_count: 0,
-            pcss_reusable_queue: false,
             control_bind: addr,
             liveview_dir: None,
             state_callback: None,
