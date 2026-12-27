@@ -20,6 +20,8 @@ stable manifest `model_id`, transport, connection, mode, and ceremony. The
 ceremony gives the mechanism, activity ID, activity version, and framing. Read
 each plan's guidance. A screen marked `unknown` needs confirmation from the
 operator before screen prompts can appear.
+The daemon-attached plan has no manifest activity and uses the typed
+`transaction` seam.
 Each step has a stable lower-hyphen `step_id`, phase, kind and expected shape.
 The first step records whether the normal connection succeeded. An optional
 step covers a descriptor read and can be skipped if the selected manifest
@@ -143,6 +145,19 @@ version with `--firmware`.
 cargo run -q -p camera-initiator -- --run-id usb-a experiment from-usb \
   inventory/report.json --target camera --confirm-mode tether-auto > usb-a.json
 ```
+
+On Apple platforms, the daemon-attached USB plan uses an ImageCapture session
+already attached through the `usb-passthrough` manifest connection. Confirm
+`image-transfer` mode and record attachment readiness as the connection step.
+The `session-open` observation and success code represent the host's
+attachment result for this step. The daemon supplies the actual DeviceInfo
+response code.
+Run the manifest's `readDeviceInfo` action through
+[`run_initiator_action_txn`](INTEGRATION.md#94-walking-ptp-entry-and-action-plans)
+with its declared action mode (the empty string). Record the response and use
+the existing DeviceInfo codec to confirm the device identity. The Apple host
+owns attachment and detachment. The result can be imported into the offline
+comparison CLI using the daemon-attached plan ID.
 
 The App and X-A7 legacy plans use sessions already in their declared feature
 modes. A client that owns that command lane can use the catalog and existing

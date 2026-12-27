@@ -256,6 +256,55 @@
         "packages/camera-config-data/fuji/xa7/evidence/LEGACY_APP_4_10_2.md"
       ],
       "model_id": "xa7"
+    },
+    {
+      "id": "fujifilm-usb-passthrough-device-info-v1",
+      "title": "Daemon-attached USB device information",
+      "manufacturer": "FUJIFILM",
+      "model": "GFX100 II",
+      "firmware": null,
+      "transport": "usb",
+      "connection": "usb-passthrough",
+      "mode": "image-transfer",
+      "ceremony": {
+        "mechanism": "daemon-attached",
+        "activity_id": null,
+        "activity_version": null,
+        "framing": "transaction"
+      },
+      "camera_screen": "unknown",
+      "guidance": [
+        "Use the existing Apple ImageCapture USB attachment in image-transfer mode. Record attachment readiness as the connection result.",
+        "The daemon owns the session and transaction IDs. Use the manifest readDeviceInfo action over the typed transaction transport, then keep only the decoded identity shape and reduced protocol version."
+      ],
+      "steps": [
+        {
+          "step_id": "connect",
+          "phase": "connect",
+          "kind": "connection",
+          "operation_code": null,
+          "parameter_code": null,
+          "expected_response_code": 8193,
+          "expected_shape": "session-open",
+          "optional": false
+        },
+        {
+          "step_id": "read-device-info",
+          "phase": "before",
+          "kind": "read",
+          "operation_code": 4097,
+          "parameter_code": null,
+          "expected_response_code": 8193,
+          "expected_shape": "device-info",
+          "optional": false
+        }
+      ],
+      "sources": [
+        "packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml",
+        "crates/camera-protocol-ffi/tests/ptp_transaction_seam.rs",
+        "docs/INTEGRATION.md"
+      ],
+      "model_id": "gfx100ii"
     }
   ]
 }

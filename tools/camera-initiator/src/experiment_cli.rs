@@ -159,26 +159,8 @@ async fn capture(cli: &Cli, args: &CaptureArgs) -> Result<()> {
     let store = load_store(cli)?;
     let identity = store.camera_identity();
     let runtime = RuntimeParams::parse(&cli.params)?;
-    let (firmware, firmware_source) = match args.target {
-        TargetKind::Camera => (
-            args.firmware.clone(),
-            args.firmware.as_ref().map(|_| FirmwareSource::Operator),
-        ),
-        TargetKind::Simulator => {
-            if let Some(declared) = &args.firmware {
-                if declared != &identity.firmware {
-                    bail!(
-                        "declared simulator firmware {declared} conflicts with loaded manifest firmware {}",
-                        identity.firmware
-                    );
-                }
-            }
-            (
-                Some(identity.firmware),
-                Some(FirmwareSource::SimulatorManifest),
-            )
-        }
-    };
+    let (firmware, firmware_source) =
+        capture_firmware(args.target, args.firmware.as_deref(), &identity.firmware)?;
     let mut run = Run::new(
         plan,
         cli.run_id.clone(),
@@ -284,6 +266,30 @@ async fn capture(cli: &Cli, args: &CaptureArgs) -> Result<()> {
         bail!("an experiment step or session cleanup failed");
     }
     Ok(())
+}
+
+fn capture_firmware(
+    target: TargetKind,
+    declared: Option<&str>,
+    manifest: &str,
+) -> Result<(Option<String>, Option<FirmwareSource>)> {
+    match target {
+        TargetKind::Camera => Ok((
+            declared.map(str::to_owned),
+            declared.map(|_| FirmwareSource::Operator),
+        )),
+        TargetKind::Simulator => {
+            if let Some(declared) = declared.filter(|version| *version != manifest) {
+                bail!(
+                    "declared simulator firmware {declared} conflicts with loaded manifest firmware {manifest}"
+                );
+            }
+            Ok((
+                Some(manifest.to_owned()),
+                Some(FirmwareSource::SimulatorManifest),
+            ))
+        }
+    }
 }
 
 async fn open_session(transport: &NativePtpTransport, plan: &Plan) -> Measurement {
@@ -551,6 +557,35 @@ fn write_json(mut output: impl Write, value: &impl Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_the_native_simulator_manifest_firmware_declaration() {
+        let store = camera_protocol_ffi::ConfigStore::from_tiers(
+            include_str!("../../../packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml").into(),
+            Some(include_str!("../../../packages/camera-config-data/fuji/fuji.yaml").into()),
+            vec![],
+        )
+        .unwrap();
+        let firmware = store.camera_identity().firmware;
+        assert!(capture_firmware(TargetKind::Simulator, Some("2.10"), &firmware).is_err());
+        for declared in [Some(firmware.as_str()), None] {
+            assert_eq!(
+                capture_firmware(TargetKind::Simulator, declared, &firmware).unwrap(),
+                (
+                    Some(firmware.clone()),
+                    Some(FirmwareSource::SimulatorManifest)
+                )
+            );
+        }
+        assert_eq!(
+            capture_firmware(TargetKind::Camera, Some("2.10"), &firmware).unwrap(),
+            (Some("2.10".into()), Some(FirmwareSource::Operator))
+        );
+        assert_eq!(
+            capture_firmware(TargetKind::Camera, None, &firmware).unwrap(),
+            (None, None)
+        );
+    }
 
     #[test]
     fn reduces_usb_inventory_without_retaining_private_fields() {
