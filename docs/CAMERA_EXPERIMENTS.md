@@ -17,14 +17,15 @@ comparison against another camera does not extend that scope.
 The catalog uses schema `camera-experiment-plans/v1`. Each plan has an immutable
 `id`, a reference manufacturer, model and firmware (null when unspecified), a
 stable manifest `model_id`, transport, connection, mode, and ceremony. The
-ceremony gives the mechanism, activity ID, activity version, and framing. Read each plan's guidance. A screen marked
-`unknown` needs confirmation from the operator before screen prompts can appear.
+ceremony gives the mechanism, activity ID, activity version, and framing. Read
+each plan's guidance. A screen marked `unknown` needs confirmation from the
+operator before screen prompts can appear.
 Each step has a stable lower-hyphen `step_id`, phase, kind and expected shape.
 The first step records whether the normal connection succeeded. An optional
 step covers a descriptor read and can be skipped if the selected manifest
-does not declare it. Read steps carry PTP operation and parameter codes as JSON integers. Keep commands
-allowlisted independently of imported documents. A revised experiment with
-different reads or expected observations gets a new ID.
+does not declare it. Read steps carry PTP operation and parameter codes as JSON
+integers. Keep commands allowlisted independently of imported documents. A
+revised experiment with different reads or expected observations gets a new ID.
 
 The aperture experiment samples the setting before a physical adjustment,
 after the adjustment, and after the operator restores the original value.
@@ -37,12 +38,19 @@ successful reply.
 
 A `camera-experiment-run/v1` result records a plan ID, a run ID, target kind
 (`camera` or `simulator`), target identity and scope, and reduced measurements
-keyed by step ID. Capture response codes and decoded shapes. Store only the
-aperture value when required for the three-phase comparison. Do not include
-device serials, raw payloads, network addresses, or image data. Status
+keyed by step ID. Capture response codes, decoded shapes, and the aperture
+values needed for the three-phase comparison. The optional
+`ptp_device_version` on a DeviceInfo step is the protocol dataset's version
+string. Camera firmware has its own source. A supplied camera firmware comes
+from the operator, and the native simulator uses its loaded manifest. Without
+a verified camera firmware declaration, that scope stays unknown. See the
+[USB inventory guide](USB_INVENTORY.md) for the DeviceInfo distinction. Do not
+include device serials, raw payloads, network addresses, or image data. Status
 `missing` covers a skipped measurement. Transport and decoding errors remain
 visible as distinct statuses. A cancellation can leave partial measurements.
-Separate fields record the reason the run ended and the cleanup result.
+Separate fields record the reason the run ended and the cleanup result. A
+`restoration_pending` checkpoint means the original aperture may still need
+to be restored.
 Keep optional operator answers in separate records linked to the run and
 step, with the observer and any uncertainty identified. A screen photo can
 inform the operator's local answer. Keep the photo outside the run artifact.
@@ -79,6 +87,7 @@ manifest=packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml
 mkdir -p experiment-media
 cargo run -q -p camera-sim-service -- \
   --manifest "$manifest" --connection wireless-tether \
+  --command-bind 127.0.0.1:15740 \
   --knock-bind 127.0.0.1:51562 --control-bind 127.0.0.1:8080 \
   --media-root experiment-media
 ```
@@ -92,7 +101,7 @@ cargo run -q -p camera-initiator -- \
   --manifest packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml \
   --manufacturer packages/camera-config-data/fuji/fuji.yaml \
   --camera 127.0.0.1 --connection wireless-tether \
-  --param terminalName=experiment-host --run-id simulation-a \
+  --param terminalName=ptpsim --run-id simulation-a \
   experiment run fujifilm-wireless-tether-aperture-v1 \
   --target simulator --confirm-mode shooting/stills \
   --guide-aperture --output-dir simulation-a
@@ -113,17 +122,22 @@ curl -fsS -X PATCH http://127.0.0.1:8080/state \
 
 For a physical target, select its explicit address and manifest, use
 `--target camera`, and confirm stills mode. Supply `--firmware` if verified.
+Set `terminalName` to your PCSS host name. The wire field allows up to 12 UTF-16
+code units.
 The prompt checks that the setting is visible and controllable before asking for
 a physical change. Drop `--guide-aperture` to capture a baseline-only run.
 The initiator keeps a local canonical observation bundle for camera runs. Its
 `runId` and transaction IDs match the reduced run. The checkpointed
 `run.json` remains available if the session drops or the process is interrupted.
-If interrupted after an adjustment, restore the setting at the camera.
+Ctrl-C attempts bounded session cleanup. It sends CloseSession only while
+the command stream is synchronized. If the report shows pending restoration,
+restore the original setting at the camera before starting another run.
 
 Use the native [USB inventory](USB_INVENTORY.md) for automatic USB tether
 DeviceInfo. Reduce its successful local report with an explicit target kind,
 mode, and run ID. This copies only protocol success and camera scope to the
-experiment output.
+experiment output. For USB simulator reports, supply the fixture's confirmed
+version with `--firmware`.
 
 ```sh
 cargo run -q -p camera-initiator -- --run-id usb-a experiment from-usb \
@@ -133,10 +147,13 @@ cargo run -q -p camera-initiator -- --run-id usb-a experiment from-usb \
 The App and X-A7 legacy plans use sessions already in their declared feature
 modes. A client that owns that command lane can use the catalog and existing
 PTP codecs. A Rust host can call `camera_initiator::experiment::capture_read`
-on its retained transport. Use the normal feature-mode transition before taking measurements.
+on its retained transport. Use the normal feature-mode transition before
+taking measurements.
 
 Compare a saved run against the reviewed expectations or against a reference
-run from the same plan. The profile lists each difference and missing step.
+run from the same plan. A plan with unspecified firmware accepts a reference
+with its own recorded firmware. The profile lists each difference and
+missing step.
 
 ```sh
 cargo run -q -p camera-initiator -- experiment compare simulation-a/run.json

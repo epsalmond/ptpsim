@@ -8,8 +8,8 @@ use camera_protocol_ffi::{
 use ptp_core::codes::datatype_code::UINT16;
 
 use super::{
-    catalog, read_request, Framing, Measurement, Plan, Shape, Status, Step, Target, TargetKind,
-    Transport, OK,
+    catalog, read_request, reduced_ptp_device_version, Framing, Measurement, Plan, Shape, Status,
+    Step, Target, TargetKind, Transport, OK,
 };
 use crate::probe::exchange_single_data_frame;
 use crate::transport::current_platform;
@@ -101,6 +101,8 @@ fn read_available(plan: &Plan, step: &Step, store: &ConfigStore) -> Result<bool>
 
 /// Execute one reviewed read on the caller's exclusive, already established
 /// command session. The caller owns mode entry, stop conditions, and closure.
+/// Discard the transport on a transport error or cancellation. A late reply
+/// can leave the command stream out of sync.
 pub async fn capture_read(
     plan_id: &str,
     step_id: &str,
@@ -141,12 +143,15 @@ pub async fn capture_read(
                     reply.saw_data,
                     reply.payload,
                 ) {
-                    Ok(value) => Measurement::observed(
-                        step,
-                        reply.response,
-                        Some(step.expected_shape),
-                        value,
-                    ),
+                    Ok(decoded) => Measurement {
+                        ptp_device_version: decoded.ptp_device_version,
+                        ..Measurement::observed(
+                            step,
+                            reply.response,
+                            Some(step.expected_shape),
+                            decoded.value,
+                        )
+                    },
                     Err(status) => Measurement {
                         response_code: Some(OK),
                         ..Measurement::new(step, status)
@@ -162,13 +167,19 @@ pub async fn capture_read(
     Ok(measurement)
 }
 
+#[derive(Debug, Default)]
+struct DecodedRead {
+    value: Option<u16>,
+    ptp_device_version: Option<String>,
+}
+
 fn decode(
     shape: Shape,
     target: &Target,
     store: &ConfigStore,
     saw_data: bool,
     data: Vec<u8>,
-) -> Result<Option<u16>, Status> {
+) -> Result<DecodedRead, Status> {
     let malformed = Status::Malformed;
     if !saw_data || data.len() > MAX_PAYLOAD_BYTES {
         return Err(malformed);
@@ -182,6 +193,10 @@ fn decode(
             {
                 return Err(Status::IdentityMismatch);
             }
+            return Ok(DecodedRead {
+                ptp_device_version: reduced_ptp_device_version(&info.device_version),
+                ..DecodedRead::default()
+            });
         }
         Shape::ApertureDescriptor => {
             let descriptor = parse_device_prop_desc(data).map_err(|_| malformed)?;
@@ -191,7 +206,10 @@ fn decode(
         }
         Shape::Uint16Le => {
             let bytes: [u8; 2] = data.try_into().map_err(|_| malformed)?;
-            return Ok(Some(u16::from_le_bytes(bytes)));
+            return Ok(DecodedRead {
+                value: Some(u16::from_le_bytes(bytes)),
+                ..DecodedRead::default()
+            });
         }
         Shape::PropertyDescriptorList => {
             let descriptors = parse_device_prop_desc_list(data).map_err(|_| malformed)?;
@@ -207,7 +225,7 @@ fn decode(
             parse_record_stream(data, descriptor).map_err(|_| malformed)?;
         }
     }
-    Ok(None)
+    Ok(DecodedRead::default())
 }
 
 #[cfg(test)]
@@ -240,15 +258,45 @@ mod tests {
             validate_connection(legacy, &store, &target),
             Ok(PtpFraming::Usb)
         ));
-        assert_eq!(
-            decode(
-                Shape::PropertyRecordStream,
-                &target,
-                &store,
-                true,
-                vec![0, 0]
-            ),
-            Ok(None)
-        );
+        let status = decode(
+            Shape::PropertyRecordStream,
+            &target,
+            &store,
+            true,
+            vec![0, 0],
+        )
+        .unwrap();
+        assert!(status.value.is_none());
+    }
+
+    #[test]
+    fn retains_protocol_version_separately_from_camera_firmware() {
+        let plan = catalog()
+            .plan("fujifilm-wireless-tether-aperture-v1")
+            .unwrap();
+        let store = ConfigStore::from_tiers(
+            include_str!("../../../../packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml")
+                .into(),
+            Some(include_str!("../../../../packages/camera-config-data/fuji/fuji.yaml").into()),
+            vec![],
+        )
+        .unwrap();
+        let mut target = Target::reference(plan, TargetKind::Camera);
+        let info = ptp_core::DeviceInfo {
+            manufacturer: "FUJIFILM".into(),
+            model: "GFX100 II".into(),
+            device_version: "2.10".into(),
+            serial_number: "omit-me".into(),
+            ..ptp_core::DeviceInfo::default()
+        };
+        let mut data = ptp_core::Writer::new();
+        info.encode(&mut data).unwrap();
+        let bytes = data.into_vec();
+        for firmware in [Some("2.30".to_owned()), None] {
+            target.firmware.clone_from(&firmware);
+            let decoded = decode(Shape::DeviceInfo, &target, &store, true, bytes.clone()).unwrap();
+            assert_eq!(decoded.ptp_device_version.as_deref(), Some("2.10"));
+            assert_eq!(target.firmware, firmware);
+        }
     }
 }

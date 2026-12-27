@@ -2,7 +2,8 @@ use anyhow::{bail, Result};
 use serde::Serialize;
 
 use super::{
-    catalog, Annotation, Measurement, Phase, Plan, Run, RunEnd, Shape, Status, Step, Target,
+    catalog, Annotation, FirmwareSource, Measurement, Phase, Plan, Run, RunEnd, Shape, Status,
+    Step, Target,
 };
 
 #[derive(Debug, Serialize)]
@@ -13,10 +14,14 @@ pub struct Profile<'a> {
     reference_run_id: Option<&'a str>,
     target: &'a Target,
     reference_target: Option<&'a Target>,
+    firmware_source: Option<FirmwareSource>,
+    reference_firmware_source: Option<FirmwareSource>,
     run_end: RunEnd,
     cleanup_succeeded: Option<bool>,
+    restoration_pending: bool,
     reference_end: Option<RunEnd>,
     reference_cleanup_succeeded: Option<bool>,
+    reference_restoration_pending: Option<bool>,
     pub checks: Vec<Check<'a>>,
     pub score: Score,
     annotations: &'a [Annotation],
@@ -74,9 +79,11 @@ pub fn compare<'a>(run: &'a Run, reference: Option<&'a Run>) -> Result<Profile<'
     run.validate(plan)?;
     if let Some(reference) = reference {
         reference.validate(plan)?;
-        if reference.run_id == run.run_id
-            || reference.target != Target::reference(plan, reference.target.kind)
-        {
+        let mut expected = Target::reference(plan, reference.target.kind);
+        if expected.firmware.is_none() {
+            expected.firmware.clone_from(&reference.target.firmware);
+        }
+        if reference.run_id == run.run_id || reference.target != expected {
             bail!("reference run must have a distinct ID and match the plan's reference scope");
         }
     }
@@ -111,10 +118,14 @@ pub fn compare<'a>(run: &'a Run, reference: Option<&'a Run>) -> Result<Profile<'
         reference_run_id: reference.map(|run| run.run_id.as_str()),
         target: &run.target,
         reference_target: reference.map(|run| &run.target),
+        firmware_source: run.firmware_source,
+        reference_firmware_source: reference.and_then(|run| run.firmware_source),
         run_end: run.end,
         cleanup_succeeded: run.cleanup_succeeded,
+        restoration_pending: run.restoration_pending,
         reference_end: reference.map(|run| run.end),
         reference_cleanup_succeeded: reference.and_then(|run| run.cleanup_succeeded),
+        reference_restoration_pending: reference.map(|run| run.restoration_pending),
         checks,
         score,
         annotations: &run.annotations,
@@ -250,6 +261,7 @@ mod tests {
 
         run.measurements[4].value = Some(250);
         run.measurements.pop();
+        run.end = RunEnd::Interrupted;
         let profile = compare(&run, Some(&reference)).unwrap();
         assert_eq!(
             profile.score,
@@ -264,6 +276,7 @@ mod tests {
 
         let mut reference = reference;
         reference.measurements.pop();
+        reference.end = RunEnd::Interrupted;
         assert_eq!(
             compare(&run, Some(&reference)).unwrap().checks[5].outcome,
             Outcome::Missing
@@ -282,5 +295,45 @@ mod tests {
         let mut reference = captured("reference", [400, 450, 400]);
         reference.target.firmware = Some("2.40".into());
         assert!(compare(&run, Some(&reference)).is_err());
+        reference.target.firmware = None;
+        assert!(compare(&run, Some(&reference)).is_err());
+    }
+
+    #[test]
+    fn accepts_reference_when_the_plan_leaves_firmware_unspecified() {
+        let plan = catalog()
+            .plan("fujifilm-x-a7-legacy-photo-viewer-v1")
+            .unwrap();
+        let target = Target::reference(plan, TargetKind::Camera);
+        let run = Run::new(plan, "test-target".into(), target.clone()).unwrap();
+        let mut reference = Run::new(plan, "reference".into(), target).unwrap();
+        assert!(compare(&run, Some(&reference)).is_ok());
+        reference.target.firmware = Some("1.32".into());
+        let profile = compare(&run, Some(&reference)).unwrap();
+        assert_eq!(
+            profile.reference_target.unwrap().firmware.as_deref(),
+            Some("1.32")
+        );
+    }
+
+    #[test]
+    fn rejects_completed_runs_with_gaps_and_reads_without_connection() {
+        let plan = catalog()
+            .plan("fujifilm-wireless-tether-aperture-v1")
+            .unwrap();
+        let mut run = captured("test-target", [400, 450, 400]);
+        run.measurements.pop();
+        assert!(run.validate(plan).is_err());
+        run.end = RunEnd::Interrupted;
+        assert!(run.validate(plan).is_ok());
+        run.measurements[0] = Measurement::new(&plan.steps[0], Status::TransportError);
+        assert!(run.validate(plan).is_err());
+        run.measurements.truncate(1);
+        run.end = RunEnd::SessionFailed;
+        assert!(run.validate(plan).is_ok());
+        run.measurements.clear();
+        run.end = RunEnd::Complete;
+        run.cleanup_succeeded = Some(true);
+        assert!(run.validate(plan).is_err());
     }
 }

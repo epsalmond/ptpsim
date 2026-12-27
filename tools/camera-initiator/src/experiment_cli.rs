@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use camera_config::{CameraContext, CaptureInterfaceType};
 use camera_initiator::experiment::{
-    capture_read, catalog, compare, validate_connection, Annotation, AnnotationSource, Answer,
-    Measurement, Phase, Plan, Run, RunEnd, Shape, Status, Target, TargetKind, Transport,
-    CATALOG_JSON,
+    capture_read, catalog, compare, reduced_ptp_device_version, validate_connection, Annotation,
+    AnnotationSource, Answer, FirmwareSource, Measurement, Phase, Plan, Run, RunEnd, Shape, Status,
+    Target, TargetKind, CATALOG_JSON,
 };
 use camera_initiator::{NativePtpTransport, TraceWriter, TransportConfig};
+use camera_protocol_ffi::PtpStreamingTransport;
 use clap::{Args, Subcommand};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -56,7 +57,7 @@ pub(super) enum ExperimentCommand {
         target: TargetKind,
         #[arg(long)]
         confirm_mode: String,
-        /// Camera firmware independently verified by the operator.
+        /// Independently verified camera or simulator fixture firmware.
         #[arg(long)]
         firmware: Option<String>,
     },
@@ -70,7 +71,7 @@ pub(super) struct CaptureArgs {
     /// Exact mode observed on the target before running the experiment.
     #[arg(long)]
     confirm_mode: String,
-    /// Camera firmware independently verified by the operator.
+    /// Independently verified camera firmware or a check against the simulator manifest.
     #[arg(long)]
     firmware: Option<String>,
     /// Prompt for an operator-controlled change and restoration.
@@ -158,9 +159,25 @@ async fn capture(cli: &Cli, args: &CaptureArgs) -> Result<()> {
     let store = load_store(cli)?;
     let identity = store.camera_identity();
     let runtime = RuntimeParams::parse(&cli.params)?;
-    let firmware = match args.target {
-        TargetKind::Camera => args.firmware.clone(),
-        TargetKind::Simulator => Some(identity.firmware),
+    let (firmware, firmware_source) = match args.target {
+        TargetKind::Camera => (
+            args.firmware.clone(),
+            args.firmware.as_ref().map(|_| FirmwareSource::Operator),
+        ),
+        TargetKind::Simulator => {
+            if let Some(declared) = &args.firmware {
+                if declared != &identity.firmware {
+                    bail!(
+                        "declared simulator firmware {declared} conflicts with loaded manifest firmware {}",
+                        identity.firmware
+                    );
+                }
+            }
+            (
+                Some(identity.firmware),
+                Some(FirmwareSource::SimulatorManifest),
+            )
+        }
     };
     let mut run = Run::new(
         plan,
@@ -175,6 +192,7 @@ async fn capture(cli: &Cli, args: &CaptureArgs) -> Result<()> {
             mode: args.confirm_mode.clone(),
         },
     )?;
+    run.firmware_source = firmware_source;
     validate_connection(plan, &store, &run.target)?;
 
     // Simulator results never enter the hardware evidence intake.
@@ -223,6 +241,52 @@ async fn capture(cli: &Cli, args: &CaptureArgs) -> Result<()> {
     for guidance in &plan.guidance {
         eprintln!("{guidance}");
     }
+    let mut opened = false;
+    let mut unsynchronized = false;
+    let result = tokio::select! {
+        biased;
+        signal = tokio::signal::ctrl_c() => {
+            run.end = RunEnd::Interrupted;
+            signal.context("listen for Ctrl-C")
+        }
+        result = async {
+            let connection = open_session(transport.as_ref(), plan).await;
+            opened = connection.succeeds(&plan.steps[0]);
+            run.measurements.push(connection);
+            if !opened {
+                run.end = RunEnd::SessionFailed;
+            }
+            save_run(&report, plan, &run)?;
+            if opened {
+                capture_session(
+                    args, plan, &mut run, &report, &store, transport.as_ref(), &mut unsynchronized,
+                ).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        } => result,
+    };
+
+    if unsynchronized {
+        transport.invalidate_command_session("experiment read was interrupted".into());
+    }
+    let closed = tokio::time::timeout(CLOSE_DEADLINE, transport.close_session_if_open()).await;
+    run.cleanup_succeeded = opened.then_some(!unsynchronized && matches!(closed, Ok(Ok(()))));
+    if run.restoration_pending {
+        eprintln!("Check and restore the original aperture at the target before continuing.");
+    }
+    save_run(&report, plan, &run)?;
+    eprintln!("Experiment report written to {}", report.display());
+    result?;
+    if run.end == RunEnd::Interrupted {
+        bail!("experiment interrupted");
+    }
+    if run.end == RunEnd::SessionFailed || run.cleanup_succeeded == Some(false) {
+        bail!("an experiment step or session cleanup failed");
+    }
+    Ok(())
+}
+
+async fn open_session(transport: &NativePtpTransport, plan: &Plan) -> Measurement {
     let started = Instant::now();
     let opener = &plan.steps[0];
     let mut connection =
@@ -237,88 +301,133 @@ async fn capture(cli: &Cli, args: &CaptureArgs) -> Result<()> {
                     None,
                 )
             },
-            _ => Measurement::new(opener, Status::TransportError),
+            Ok(Err(error)) => {
+                eprintln!("Could not open the experiment session: {error}");
+                Measurement::new(opener, Status::TransportError)
+            }
+            Err(_) => {
+                eprintln!("Timed out opening the experiment session");
+                Measurement::new(opener, Status::TransportError)
+            }
         };
     connection.elapsed_ms = Some(started.elapsed().as_millis() as u64);
-    let opened = connection.succeeds(opener);
-    run.measurements.push(connection);
+    connection
+}
 
-    let result = async {
-        save_run(&report, plan, &run)?;
-        if !opened {
-            run.end = RunEnd::SessionFailed;
-            return Ok(());
-        }
-        let mut adjustment_possible = false;
-        let mut restoration_pending = false;
-        let mut failed = false;
-        for step in &plan.steps[1..] {
-            if step.phase == Phase::Changed && args.guide_aperture && !failed {
-                let observed = if args.target == TargetKind::Camera {
-                    let answer = confirm("Can you see the original aperture and move its physical control without leaving the current mode?")?;
-                    annotate(&mut run, "connect", "aperture-visible", confirmation(answer));
-                    answer
-                } else {
-                    confirm("Can you change aperture in the simulator's control interface?")?
-                };
-                if observed {
-                    eprintln!("Record the original setting. If the run stops, restore that setting at the camera or simulator before continuing.");
-                    restoration_pending = true;
-                    adjustment_possible = confirm("Change aperture one step now. Is the adjustment complete?")?;
-                    if args.target == TargetKind::Camera {
-                        annotate(&mut run, &step.step_id, "physical-change", confirmation(adjustment_possible));
-                    }
-                }
-                save_run(&report, plan, &run)?;
-            }
-            if step.phase == Phase::Restored && restoration_pending {
-                let restored = confirm("Restore the original aperture. Is restoration complete?")?;
-                if args.target == TargetKind::Camera {
-                    annotate(&mut run, &step.step_id, "physical-restoration", confirmation(restored));
-                }
-                adjustment_possible &= restored;
-                if !restored {
-                    run.end = RunEnd::Interrupted;
-                    return Ok(());
-                }
-            }
-            let skip = failed || (step.phase > Phase::Before && !adjustment_possible);
-            let measurement = if skip {
-                Measurement::new(step, Status::Missing)
+async fn capture_session(
+    args: &CaptureArgs,
+    plan: &Plan,
+    run: &mut Run,
+    report: &Path,
+    store: &camera_protocol_ffi::ConfigStore,
+    transport: &NativePtpTransport,
+    unsynchronized: &mut bool,
+) -> Result<()> {
+    let camera = args.target == TargetKind::Camera;
+    let mut adjusted = false;
+    let mut failed = false;
+    let mut original_aperture = None;
+    for step in &plan.steps[1..] {
+        if step.phase == Phase::Changed && args.guide_aperture && !failed {
+            let available = if camera {
+                let answer = confirm(
+                    "Can you see the original aperture and move its physical control without leaving the current mode?",
+                ).await?;
+                annotate(run, "connect", "aperture-visible", confirmation(answer));
+                answer
             } else {
-                capture_read(&plan.id, &step.step_id, &run.target, &store, transport.as_ref()).await?
+                confirm("Can you change aperture in the simulator's control interface?").await?
             };
-            use ptp_core::codes::resp::{DEVICE_PROP_NOT_SUPPORTED, OPERATION_NOT_SUPPORTED};
-            let optional_refusal = step.optional && matches!(
+            if available {
+                run.restoration_pending = true;
+                save_run(report, plan, run)?;
+                eprintln!("Record the original setting. If the run stops, restore that setting at the target.");
+                adjusted =
+                    confirm("Change aperture one step now. Is the adjustment complete?").await?;
+                if camera {
+                    annotate(
+                        run,
+                        &step.step_id,
+                        "physical-change",
+                        confirmation(adjusted),
+                    );
+                }
+            }
+        }
+        if step.phase == Phase::Restored && run.restoration_pending {
+            let restored =
+                confirm("Restore the original aperture. Is restoration complete?").await?;
+            if camera {
+                annotate(
+                    run,
+                    &step.step_id,
+                    "physical-restoration",
+                    confirmation(restored),
+                );
+            }
+            if !restored {
+                return Ok(());
+            }
+        }
+        let skip = match step.phase {
+            Phase::Connect | Phase::Before => failed,
+            Phase::Changed => failed || !adjusted,
+            Phase::Restored => !run.restoration_pending || *unsynchronized,
+        };
+        let measurement = if skip {
+            Measurement::new(step, Status::Missing)
+        } else {
+            *unsynchronized = true;
+            let value =
+                capture_read(&plan.id, &step.step_id, &run.target, store, transport).await?;
+            *unsynchronized = value.status == Status::TransportError;
+            value
+        };
+        use ptp_core::codes::resp::{DEVICE_PROP_NOT_SUPPORTED, OPERATION_NOT_SUPPORTED};
+        let optional_refusal = step.optional
+            && matches!(
                 measurement.response_code,
                 Some(OPERATION_NOT_SUPPORTED | DEVICE_PROP_NOT_SUPPORTED)
             );
-            failed |= measurement.status != Status::Missing && !measurement.succeeds(step) && !optional_refusal;
-            if let Some(value) = measurement.value {
-                eprintln!("{} recorded f/{:.2}", step.step_id, f64::from(value) / 100.0);
+        failed |= measurement.status != Status::Missing
+            && !measurement.succeeds(step)
+            && !optional_refusal;
+        if let Some(value) = measurement.value {
+            eprintln!(
+                "{} recorded f/{:.2}",
+                step.step_id,
+                f64::from(value) / 100.0
+            );
+            if step.phase == Phase::Before {
+                original_aperture = Some(value);
+            } else if step.phase == Phase::Restored && original_aperture == Some(value) {
+                run.restoration_pending = false;
             }
-            run.measurements.push(measurement);
-            save_run(&report, plan, &run)?;
         }
-        run.end = if failed { RunEnd::SessionFailed } else { RunEnd::Complete };
-        Ok::<_, anyhow::Error>(())
-    }.await;
-
-    let closed = tokio::time::timeout(CLOSE_DEADLINE, transport.close_session_if_open()).await;
-    run.cleanup_succeeded = opened.then_some(matches!(closed, Ok(Ok(()))));
-    save_run(&report, plan, &run)?;
-    eprintln!("Experiment report written to {}", report.display());
-    result?;
-    if run.end == RunEnd::SessionFailed || run.cleanup_succeeded == Some(false) {
-        bail!("an experiment step or session cleanup failed");
+        run.measurements.push(measurement);
+        save_run(report, plan, run)?;
     }
+    run.end = if failed {
+        RunEnd::SessionFailed
+    } else if run.restoration_pending {
+        RunEnd::Interrupted
+    } else {
+        RunEnd::Complete
+    };
     Ok(())
 }
 
-fn confirm(prompt: &str) -> Result<bool> {
+async fn confirm(prompt: &str) -> Result<bool> {
     eprintln!("{prompt} [y/N]");
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    // The CLI can exit on Ctrl-C while this reader waits for a terminal line.
+    // A Tokio blocking task could instead hold runtime shutdown open.
+    std::thread::Builder::new().spawn(move || {
+        let mut answer = String::new();
+        let read = io::stdin().read_line(&mut answer).map(|_| answer);
+        let _ = send.send(read);
+    })?;
+    let answer = receive.await??;
     Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
 }
 
@@ -378,28 +487,33 @@ fn reduce_usb(
     {
         bail!("USB report does not match the reviewed camera and confirmed USB mode");
     }
-    let firmware = if kind == TargetKind::Simulator {
-        Some(report.device_version)
-    } else {
-        firmware
+    let firmware_source = match (kind, firmware.as_deref()) {
+        (TargetKind::Camera, None) => None,
+        (TargetKind::Camera, Some(_)) => Some(FirmwareSource::Operator),
+        (TargetKind::Simulator, Some(version)) if Some(version) == plan.firmware.as_deref() => {
+            Some(FirmwareSource::SimulatorFixture)
+        }
+        (TargetKind::Simulator, _) => {
+            bail!("declare the confirmed USB simulator fixture firmware matching the plan");
+        }
     };
     let mut target = Target::reference(plan, kind);
     target.firmware = firmware;
-    if target.transport != Transport::Usb
-        || (kind == TargetKind::Simulator && target.firmware != plan.firmware)
-    {
-        bail!("USB simulator report must match the plan firmware");
-    }
     let mut run = Run::new(plan, run_id, target)?;
     run.end = RunEnd::Complete;
     run.cleanup_succeeded = Some(true);
+    run.firmware_source = firmware_source;
     for step in &plan.steps {
-        run.measurements.push(Measurement::observed(
+        let mut measurement = Measurement::observed(
             step,
             step.expected_response_code,
             Some(step.expected_shape),
             None,
-        ));
+        );
+        if step.expected_shape == Shape::DeviceInfo {
+            measurement.ptp_device_version = reduced_ptp_device_version(&report.device_version);
+        }
+        run.measurements.push(measurement);
     }
     Ok(run)
 }
@@ -459,6 +573,48 @@ mod tests {
         let result = serde_json::to_string(&run).unwrap();
         assert!(!result.contains("OMIT-ME"));
         assert_eq!(run.target.firmware, None);
+        assert_eq!(run.firmware_source, None);
+        assert_eq!(
+            run.measurements[1].ptp_device_version.as_deref(),
+            Some("2.30")
+        );
         assert_eq!(compare(&run, None).unwrap().score.same, 2);
+    }
+
+    #[test]
+    fn separates_usb_firmware_scope_from_device_info_version() {
+        let report = || UsbReport {
+            schema: "camera-initiator-usb-inventory/v1".into(),
+            manufacturer: "FUJIFILM".into(),
+            model: "GFX100 II".into(),
+            device_version: "2.10".into(),
+        };
+        let reduce = |kind, firmware: Option<&str>| {
+            reduce_usb(
+                report(),
+                kind,
+                "tether-auto",
+                firmware.map(str::to_owned),
+                "test-run".into(),
+            )
+        };
+        let camera = reduce(TargetKind::Camera, Some("2.30")).unwrap();
+        assert_eq!(camera.target.firmware.as_deref(), Some("2.30"));
+        assert_eq!(camera.firmware_source, Some(FirmwareSource::Operator));
+        assert_eq!(
+            camera.measurements[1].ptp_device_version.as_deref(),
+            Some("2.10")
+        );
+        assert!(reduce(TargetKind::Simulator, None).is_err());
+        assert!(reduce(TargetKind::Simulator, Some("2.10")).is_err());
+        let simulator = reduce(TargetKind::Simulator, Some("2.30")).unwrap();
+        assert_eq!(
+            simulator.firmware_source,
+            Some(FirmwareSource::SimulatorFixture)
+        );
+        assert_eq!(
+            simulator.measurements[1].ptp_device_version.as_deref(),
+            Some("2.10")
+        );
     }
 }

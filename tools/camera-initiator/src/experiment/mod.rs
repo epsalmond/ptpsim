@@ -289,9 +289,21 @@ pub struct Run {
     pub target: Target,
     pub end: RunEnd,
     pub cleanup_succeeded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware_source: Option<FirmwareSource>,
+    #[serde(default)]
+    pub restoration_pending: bool,
     pub measurements: Vec<Measurement>,
     #[serde(default)]
     pub annotations: Vec<Annotation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FirmwareSource {
+    Operator,
+    SimulatorManifest,
+    SimulatorFixture,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +323,8 @@ impl Run {
             target,
             end: RunEnd::Interrupted,
             cleanup_succeeded: None,
+            firmware_source: None,
+            restoration_pending: false,
             measurements: Vec::with_capacity(plan.steps.len()),
             annotations: Vec::new(),
         };
@@ -335,6 +349,27 @@ impl Run {
         {
             bail!("run scope does not match the plan connection and mode");
         }
+        if self.firmware_source.is_some_and(|source| {
+            self.target.firmware.is_none()
+                || (source == FirmwareSource::Operator) != (self.target.kind == TargetKind::Camera)
+        }) {
+            bail!("firmware source does not match the target or reported version");
+        }
+        let opener = &plan.steps[0];
+        let connected = self
+            .measurements
+            .first()
+            .is_some_and(|row| row.step_id == opener.step_id && row.succeeds(opener));
+        if self.end == RunEnd::Complete
+            && (!connected
+                || self.restoration_pending
+                || self.measurements.len() != plan.steps.len())
+        {
+            bail!("a completed run requires every step and no pending restoration");
+        }
+        if self.cleanup_succeeded.is_some() && !connected {
+            bail!("cleanup results require an open session");
+        }
         let mut steps = plan.steps.iter();
         for measurement in &self.measurements {
             let step = steps
@@ -346,6 +381,9 @@ impl Run {
                     )
                 })?;
             measurement.validate(step)?;
+            if step.kind == StepKind::Read && measurement.status != Status::Missing && !connected {
+                bail!("'{}' requires a successful connection", step.step_id);
+            }
         }
         let mut annotations = BTreeSet::new();
         for annotation in &self.annotations {
@@ -386,6 +424,8 @@ pub struct Measurement {
     pub value: Option<u16>,
     pub transaction_id: Option<u32>,
     pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptp_device_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,6 +448,7 @@ impl Measurement {
             value: None,
             transaction_id: None,
             elapsed_ms: None,
+            ptp_device_version: None,
         }
     }
 
@@ -448,11 +489,30 @@ impl Measurement {
                 self.response_code.is_none() && self.shape.is_none() && self.value.is_none()
             }
         };
-        if !valid {
+        if !valid
+            || self.ptp_device_version.as_deref().is_some_and(|version| {
+                self.shape != Some(Shape::DeviceInfo) || !valid_ptp_device_version(version)
+            })
+        {
             bail!("invalid measurement for '{}'", step.step_id);
         }
         Ok(())
     }
+}
+
+/// Retain dotted numeric versions without copying an arbitrary camera string
+/// into a shareable result. DeviceInfo does not establish camera firmware.
+pub fn reduced_ptp_device_version(raw: &str) -> Option<String> {
+    let version = raw.trim();
+    valid_ptp_device_version(version).then(|| version.to_owned())
+}
+
+fn valid_ptp_device_version(version: &str) -> bool {
+    version.len() <= 16
+        && version.contains('.')
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
