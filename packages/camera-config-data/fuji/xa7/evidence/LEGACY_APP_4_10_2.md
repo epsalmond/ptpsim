@@ -338,7 +338,7 @@ Live runs on an X-A7 (`DeviceInfo` version `1.32`) over `legacy-app`
 - `legacyApp82` initialization (82 bytes) succeeded with the expected 68-byte
   acknowledgement (responder GUID `0870b0610a8b4593b2e79357dd36e050`, model
   `"X-A7"`).
-- `OpenSession` (`0x1002`), `GetDeviceInfo` (`0x1001`, firmware version
+- `OpenSession` (`0x1002`), `GetDeviceInfo` (`0x1001`, device version
   `1.32`), `GetObjectHandles` (`0x1007`), `CloseSession` (`0x1003`), and the
   `08000000ffffffff` close sentinel all returned `0x2001` (`OK`).
 - `GetDevicePropValue(0xd212)` (`0x1015 0xd212`) returned `0x2001` with a

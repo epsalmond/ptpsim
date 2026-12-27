@@ -517,11 +517,13 @@ mod tests {
                 && row["firmware"] == "2.40"
                 && row["manifest"] == "packages/camera-config-data/fuji/gfx100ii/fw2.40.yaml"
         }));
-        assert!(models.iter().any(|row| {
-            row["model"] == "X-A7"
-                && row["firmware"].is_null()
-                && row["manifest"] == "packages/camera-config-data/fuji/xa7/xa7.yaml"
-        }));
+        let xa7_models: Vec<_> = models.iter().filter(|row| row["model"] == "X-A7").collect();
+        assert_eq!(xa7_models.len(), 1);
+        assert!(xa7_models[0]["firmware"].is_null());
+        assert_eq!(
+            xa7_models[0]["manifest"],
+            "packages/camera-config-data/fuji/xa7/xa7.yaml"
+        );
         for (mode, capability) in [
             ("photo-viewer", "image-browsing"),
             ("photo-viewer", "image-transfer"),
@@ -552,17 +554,17 @@ mod tests {
             pairing["sources"][0]["path"],
             "packages/camera-config-data/fuji/index.yaml"
         );
-        let observed_xa7: Vec<_> = rows
+        let access_point_modes: Vec<_> = rows
             .iter()
-            .filter(|row| row["model"] == "X-A7" && row["status"] == "observed")
+            .filter(|row| row["model"] == "X-A7" && row["capability"] == "wifi-ap-launch")
+            .map(|row| {
+                assert!(row["firmware"].is_null());
+                assert_eq!(row["connection"], "legacy-app");
+                assert_eq!(row["status"], "declared");
+                row["mode"].as_str().unwrap()
+            })
             .collect();
-        assert_eq!(observed_xa7.len(), 2);
-        for (row, mode) in observed_xa7.iter().zip(["photo-viewer", "remote-shooting"]) {
-            assert_eq!(row["firmware"], "1.32");
-            assert_eq!(row["connection"], "legacy-app");
-            assert_eq!(row["capability"], "wifi-ap-launch");
-            assert_eq!(row["mode"], mode);
-        }
+        assert_eq!(access_point_modes, ["photo-viewer", "remote-shooting"]);
         let fw240: Vec<_> = rows
             .iter()
             .filter(|row| row["firmware"] == "2.40")

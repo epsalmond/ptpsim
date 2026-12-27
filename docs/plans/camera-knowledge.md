@@ -128,8 +128,9 @@ the claim against the source, including mode and connection.
 The X-A7 BLE pairing declaration covers the registration sequence. Camera-side
 confirmation is still under investigation. The Wi-Fi AP launch rows describe
 bringing up the camera network from BLE for the named target connection and
-mode. Firmware 1.32 hardware runs confirmed AP launch for photo viewing and
-remote shooting. The firmware-unspecified rows carry the declarations alone.
+mode. Hardware runs confirmed AP launch for photo viewing and remote shooting
+with no independently verified firmware revision. The inventory carries only
+the manifest declarations for these scopes.
 [X-A7 legacy app evidence](../../packages/camera-config-data/fuji/xa7/evidence/LEGACY_APP_4_10_2.md)
 
 The GFX100 II PCSS capture records shutter and live-view traffic without
