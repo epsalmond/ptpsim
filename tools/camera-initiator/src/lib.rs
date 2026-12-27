@@ -1,4 +1,5 @@
 pub mod capability;
+pub mod experiment;
 pub mod idle;
 pub mod probe;
 pub mod push_frames;

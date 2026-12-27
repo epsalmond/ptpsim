@@ -9,6 +9,10 @@ use camera_config::{
     CaptureContext, CaptureInterface, CaptureInterfaceType, ClientContext, ClockType, ClockUnit,
     ObservationLine, ObservationRecorder, PayloadMetadataBuilder,
 };
+use camera_initiator::experiment::{
+    capture_read, catalog as experiment_catalog, compare, Measurement, Phase, Run, Shape, Target,
+    TargetKind,
+};
 use camera_initiator::{
     prepare_session_plan, run_session_plan, NativePtpTransport, NativeSessionLifecycle,
     SessionPlan, SessionRunOptions, TraceFormat, TraceWriter, TransportConfig,
@@ -986,7 +990,7 @@ async fn native_transport_runs_real_gfx_entry_over_tcp() {
 
     let raw_transport: Arc<dyn PtpExecutorTransport> = transport.clone();
     let outcome = run_mode_entry(
-        store,
+        Arc::clone(&store),
         "app".into(),
         None,
         "shooting/stills".into(),
@@ -1009,6 +1013,32 @@ async fn native_transport_runs_real_gfx_entry_over_tcp() {
             .expect("read frame after manifest opened live-view channel")
             > 0
     );
+    let plan = experiment_catalog()
+        .plan("fujifilm-app-settings-snapshot-v1")
+        .unwrap();
+    let target = Target::reference(plan, TargetKind::Simulator);
+    let mut run = Run::new(plan, "app-loopback".into(), target).unwrap();
+    run.measurements.push(Measurement::observed(
+        &plan.steps[0],
+        opened.response_code,
+        Some(Shape::SessionOpen),
+        None,
+    ));
+    for step in &plan.steps[1..] {
+        run.measurements.push(
+            capture_read(
+                &plan.id,
+                &step.step_id,
+                &run.target,
+                &store,
+                transport.as_ref(),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    assert_eq!(compare(&run, None).unwrap().score.same, 3);
+
     transport
         .close_session_if_open()
         .await
@@ -1497,6 +1527,7 @@ async fn native_transport_runs_pcss_rendezvous_retry_and_action() {
     .expect("bind PCSS simulator service");
 
     let command = server.command_addr();
+    let control = server.control_addr();
     let knock = server.knock_addr_opt().expect("PCSS knock listener");
     let nominal_command_port = if command.port() == u16::MAX {
         command.port() - 1
@@ -1596,6 +1627,50 @@ async fn native_transport_runs_pcss_rendezvous_retry_and_action() {
     assert_eq!(outcome.outputs[0].transaction_id, 2);
     assert!(!outcome.outputs[0].payload.is_empty());
 
+    let plan = experiment_catalog()
+        .plan("fujifilm-wireless-tether-aperture-v1")
+        .unwrap();
+    let target = Target::reference(plan, TargetKind::Simulator);
+    let mut run = Run::new(plan, "pcss-loopback".into(), target).unwrap();
+    run.measurements.push(Measurement::observed(
+        &plan.steps[0],
+        opened.response_code,
+        Some(Shape::SessionOpen),
+        None,
+    ));
+    for step in &plan.steps[1..] {
+        match step.phase {
+            Phase::Changed => set_simulated_aperture(control, 450).await,
+            Phase::Restored => set_simulated_aperture(control, 400).await,
+            Phase::Before | Phase::Connect => {}
+        }
+        let measurement = capture_read(
+            &plan.id,
+            &step.step_id,
+            &run.target,
+            &store,
+            transport.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert!(measurement.succeeds(step), "{}", step.step_id);
+        run.measurements.push(measurement);
+    }
+    assert_eq!(compare(&run, None).unwrap().score.same, 6);
+    let restoration = plan.steps.last().unwrap();
+    set_simulated_aperture(control, 450).await;
+    *run.measurements.last_mut().unwrap() = capture_read(
+        &plan.id,
+        &restoration.step_id,
+        &run.target,
+        &store,
+        transport.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(compare(&run, None).unwrap().score.different, 1);
+    set_simulated_aperture(control, 400).await;
+
     transport
         .close_session_if_open()
         .await
@@ -1642,6 +1717,27 @@ async fn native_transport_runs_pcss_rendezvous_retry_and_action() {
 
     let _ = shutdown_tx.send(());
     server_task.await.expect("join PCSS simulator service");
+}
+
+async fn set_simulated_aperture(control: SocketAddr, value: u16) {
+    let body = format!(r#"{{"props":{{"0x5007":{value}}}}}"#);
+    let request = format!(
+        "PATCH /state HTTP/1.1\r\nHost: {control}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut socket = tokio::net::TcpStream::connect(control)
+        .await
+        .expect("connect to control socket");
+    socket
+        .write_all(request.as_bytes())
+        .await
+        .expect("apply simulator aperture fixture");
+    let mut response = String::new();
+    socket
+        .read_to_string(&mut response)
+        .await
+        .expect("read control response");
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
 }
 
 #[tokio::test]

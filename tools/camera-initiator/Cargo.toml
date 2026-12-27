@@ -25,9 +25,9 @@ serde_yaml = { workspace = true }
 tokio = { workspace = true, features = ["fs"] }
 rustix = { workspace = true }
 nusb = { version = "0.2.9", features = ["tokio"] }
+tempfile = "3"
 
 [dev-dependencies]
 camera-config = { path = "../../crates/camera-config" }
 camera-sim = { path = "../../crates/camera-sim" }
 camera-sim-service = { path = "../../services/camera-sim-service" }
-tempfile = "3"

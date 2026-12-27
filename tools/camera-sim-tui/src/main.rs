@@ -50,6 +50,9 @@ const RUSTC_VERSION: &str = env!("PTPSIM_TUI_RUSTC_VERSION");
     about = "Colorful ptpsim operator console over the generic control API"
 )]
 struct Args {
+    /// Print reviewed camera experiment plans and exit without contacting a simulator.
+    #[arg(long)]
+    experiment_plans: bool,
     /// camera-sim-service control endpoint.
     #[arg(long, default_value = "127.0.0.1:8080")]
     control: String,
@@ -448,6 +451,13 @@ struct SharedSurface {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.experiment_plans {
+        print!(
+            "{}",
+            include_str!("../../../packages/camera-config-data/camera-experiment-plans-v1.json")
+        );
+        return Ok(());
+    }
     let client = ControlClient::new(args.control.clone());
     let catalog = client
         .action_catalog()

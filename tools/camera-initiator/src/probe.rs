@@ -1242,12 +1242,12 @@ where
     unreachable!("validated operation has at least one attempt")
 }
 
-struct OperationAttempt {
-    transaction_id: u32,
-    response: u16,
+pub(crate) struct OperationAttempt {
+    pub(crate) transaction_id: u32,
+    pub(crate) response: u16,
     response_params: Vec<u32>,
-    saw_data: bool,
-    payload: Vec<u8>,
+    pub(crate) saw_data: bool,
+    pub(crate) payload: Vec<u8>,
 }
 
 async fn run_operation_attempt<T>(
@@ -1260,31 +1260,48 @@ async fn run_operation_attempt<T>(
 where
     T: PtpExecutorTransport + 'static,
 {
-    let transaction_id = PtpExecutorTransport::reserve_transaction_id(transport.as_ref()).await?;
-    let command = build_command(framing, operation.code, transaction_id, params)?;
-    PtpExecutorTransport::send_command_frame(transport.as_ref(), command).await?;
-    match operation.data_phase {
-        DataPhase::Out => {
-            let payload = outbound_payload.context("data-out operation has no payload")?;
-            let data = build_data(framing, operation.code, transaction_id, payload.to_vec())?;
-            PtpExecutorTransport::send_command_frame(transport.as_ref(), data).await?;
+    match (operation.data_phase, outbound_payload) {
+        (DataPhase::Out, None) => bail!("data-out operation has no payload"),
+        (DataPhase::None | DataPhase::In, Some(_)) => {
+            bail!("non-data-out operation received an outbound payload")
         }
-        DataPhase::None | DataPhase::In => {
-            if outbound_payload.is_some() {
-                bail!("non-data-out operation received an outbound payload")
-            }
-        }
+        _ => {}
+    }
+    exchange_single_data_frame(
+        transport.as_ref(),
+        framing,
+        operation.code,
+        params,
+        outbound_payload,
+    )
+    .await
+}
+
+pub(crate) async fn exchange_single_data_frame(
+    transport: &dyn PtpExecutorTransport,
+    framing: PtpFraming,
+    operation: u16,
+    params: Vec<u32>,
+    outbound_payload: Option<&[u8]>,
+) -> Result<OperationAttempt> {
+    let transaction_id = transport.reserve_transaction_id().await?;
+    transport
+        .send_command_frame(build_command(framing, operation, transaction_id, params)?)
+        .await?;
+    if let Some(payload) = outbound_payload {
+        let data = build_data(framing, operation, transaction_id, payload.to_vec())?;
+        transport.send_command_frame(data).await?;
     }
 
     let mut payload = Vec::new();
     let mut saw_data = false;
     for _ in 0..3 {
-        let frame = PtpExecutorTransport::next_command_frame(transport.as_ref()).await?;
+        let frame = transport.next_command_frame().await?;
         if let Ok(response) = parse_response(framing, frame.clone()) {
             if response.txn != transaction_id {
                 bail!(
                     "operation 0x{:04x} expected response transaction {transaction_id}, got {}",
-                    operation.code,
+                    operation,
                     response.txn
                 )
             }
@@ -1299,20 +1316,20 @@ where
         let data = parse_data_phase(framing, frame).with_context(|| {
             format!(
                 "operation 0x{:04x} received neither a data frame nor a response",
-                operation.code
+                operation
             )
         })?;
         if data.txn != transaction_id {
             bail!(
                 "operation 0x{:04x} expected data transaction {transaction_id}, got {}",
-                operation.code,
+                operation,
                 data.txn
             )
         }
         if data.kind != DataPhaseKind::Data || saw_data {
             bail!(
                 "operation 0x{:04x} returned an invalid compressed data sequence",
-                operation.code
+                operation
             )
         }
         saw_data = true;
@@ -1320,7 +1337,7 @@ where
     }
     bail!(
         "operation 0x{:04x} exceeded the bounded command-frame sequence",
-        operation.code
+        operation
     )
 }
 

@@ -1,0 +1,261 @@
+{
+  "schema": "camera-experiment-plans/v1",
+  "plans": [
+    {
+      "id": "fujifilm-wireless-tether-aperture-v1",
+      "title": "Wireless tether aperture",
+      "manufacturer": "FUJIFILM",
+      "model": "GFX100 II",
+      "firmware": "2.30",
+      "transport": "ptpip",
+      "connection": "wireless-tether",
+      "mode": "shooting/stills",
+      "ceremony": {
+        "mechanism": "pcss-knock",
+        "activity_id": "camera.session.open.direct",
+        "activity_version": 2,
+        "framing": "compressed"
+      },
+      "camera_screen": "unknown",
+      "guidance": [
+        "Use an already established wireless tether stills session with an aperture-controlled lens.",
+        "Record the starting aperture. If the camera shows and allows adjustment of aperture, move the physical aperture control one step, then restore the original value. Skip changed and restored samples if the control is unavailable.",
+        "Use the same session for all reads. If it drops after a physical change, restore the setting on the camera."
+      ],
+      "steps": [
+        {
+          "step_id": "connect",
+          "phase": "connect",
+          "kind": "connection",
+          "operation_code": null,
+          "parameter_code": null,
+          "expected_response_code": 8193,
+          "expected_shape": "session-open",
+          "optional": false
+        },
+        {
+          "step_id": "read-device-info",
+          "phase": "before",
+          "kind": "read",
+          "operation_code": 4097,
+          "parameter_code": null,
+          "expected_response_code": 8193,
+          "expected_shape": "device-info",
+          "optional": false
+        },
+        {
+          "step_id": "read-aperture-descriptor",
+          "phase": "before",
+          "kind": "read",
+          "operation_code": 4116,
+          "parameter_code": 20487,
+          "expected_response_code": 8193,
+          "expected_shape": "aperture-descriptor",
+          "optional": true
+        },
+        {
+          "step_id": "read-aperture",
+          "phase": "before",
+          "kind": "read",
+          "operation_code": 4117,
+          "parameter_code": 20487,
+          "expected_response_code": 8193,
+          "expected_shape": "uint16-le",
+          "optional": false
+        },
+        {
+          "step_id": "read-aperture-changed",
+          "phase": "changed",
+          "kind": "read",
+          "operation_code": 4117,
+          "parameter_code": 20487,
+          "expected_response_code": 8193,
+          "expected_shape": "uint16-le",
+          "optional": false
+        },
+        {
+          "step_id": "read-aperture-restored",
+          "phase": "restored",
+          "kind": "read",
+          "operation_code": 4117,
+          "parameter_code": 20487,
+          "expected_response_code": 8193,
+          "expected_shape": "uint16-le",
+          "optional": false
+        }
+      ],
+      "sources": [
+        "packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml",
+        "packages/camera-config-data/fuji/gfx100ii/evidence/probe/2026-05-27-ptp-evidence-wireless-stills.jsonl",
+        "packages/camera-config-data/fuji/gfx100ii/evidence/PCSS_SHOOT_DOWNLOAD_OBSERVATIONS.md"
+      ],
+      "model_id": "gfx100ii"
+    },
+    {
+      "id": "fujifilm-app-settings-snapshot-v1",
+      "title": "App session settings snapshot",
+      "manufacturer": "FUJIFILM",
+      "model": "GFX100 II",
+      "firmware": "2.30",
+      "transport": "ptpip",
+      "connection": "app",
+      "mode": "shooting/stills",
+      "ceremony": {
+        "mechanism": "ble-establish-wifi-ap",
+        "activity_id": "camera.session.open.ap",
+        "activity_version": 2,
+        "framing": "compressed"
+      },
+      "camera_screen": "unknown",
+      "guidance": [
+        "Use the camera network and an existing App command session already in stills live-view function mode.",
+        "Read the settings descriptors and live status once. The status record stream may be empty or contain only changed members."
+      ],
+      "steps": [
+        {
+          "step_id": "connect",
+          "phase": "connect",
+          "kind": "connection",
+          "operation_code": null,
+          "parameter_code": null,
+          "expected_response_code": 8193,
+          "expected_shape": "session-open",
+          "optional": false
+        },
+        {
+          "step_id": "read-settings-descriptors",
+          "phase": "before",
+          "kind": "read",
+          "operation_code": 36907,
+          "parameter_code": null,
+          "expected_response_code": 8193,
+          "expected_shape": "property-descriptor-list",
+          "optional": true
+        },
+        {
+          "step_id": "read-settings-status",
+          "phase": "before",
+          "kind": "read",
+          "operation_code": 4117,
+          "parameter_code": 53778,
+          "expected_response_code": 8193,
+          "expected_shape": "property-record-stream",
+          "optional": false
+        }
+      ],
+      "sources": [
+        "packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml",
+        "packages/camera-config-data/fuji/gfx100ii/evidence/APP_PROPERTY_DESCRIPTOR_SNAPSHOTS.md",
+        "packages/camera-config-data/fuji/gfx100ii/evidence/D212_HETEROGENEOUS_RECORDS_20260719.md"
+      ],
+      "model_id": "gfx100ii"
+    },
+    {
+      "id": "fujifilm-usb-device-info-v1",
+      "title": "USB device information",
+      "manufacturer": "FUJIFILM",
+      "model": "GFX100 II",
+      "firmware": "2.30",
+      "transport": "usb",
+      "connection": "usb",
+      "mode": "tether-auto",
+      "ceremony": {
+        "mechanism": "usb-claim-open",
+        "activity_id": "camera.session.open.usb",
+        "activity_version": 1,
+        "framing": "usb"
+      },
+      "camera_screen": "unknown",
+      "guidance": [
+        "Use the explicitly selected still-image USB interface with the camera configured for automatic USB tether.",
+        "The connection ceremony already reads DeviceInfo. Reuse its successful read as the experiment sample. Retain no serial number."
+      ],
+      "steps": [
+        {
+          "step_id": "connect",
+          "phase": "connect",
+          "kind": "connection",
+          "operation_code": null,
+          "parameter_code": null,
+          "expected_response_code": 8193,
+          "expected_shape": "session-open",
+          "optional": false
+        },
+        {
+          "step_id": "read-device-info",
+          "phase": "before",
+          "kind": "read",
+          "operation_code": 4097,
+          "parameter_code": null,
+          "expected_response_code": 8193,
+          "expected_shape": "device-info",
+          "optional": false
+        }
+      ],
+      "sources": [
+        "packages/camera-config-data/fuji/index.yaml",
+        "packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml",
+        "packages/camera-config-data/fuji/gfx100ii/evidence/probe/2026-05-27-ptp-evidence-usb-tether-auto.jsonl"
+      ],
+      "model_id": "gfx100ii"
+    },
+    {
+      "id": "fujifilm-x-a7-legacy-photo-viewer-v1",
+      "title": "X-A7 legacy photo-viewer status",
+      "manufacturer": "FUJIFILM",
+      "model": "X-A7",
+      "firmware": null,
+      "transport": "ptpip",
+      "connection": "legacy-app",
+      "mode": "photo-viewer",
+      "ceremony": {
+        "mechanism": "legacy-app-establish-wifi-ap",
+        "activity_id": "camera.session.open.ap",
+        "activity_version": 1,
+        "framing": "usb"
+      },
+      "camera_screen": "unknown",
+      "guidance": [
+        "Use the existing legacy App command session after entering photo viewer through the normal camera workflow.",
+        "Read DeviceInfo and photo-viewer status. A completed status stream can contain zero records."
+      ],
+      "steps": [
+        {
+          "step_id": "connect",
+          "phase": "connect",
+          "kind": "connection",
+          "operation_code": null,
+          "parameter_code": null,
+          "expected_response_code": 8193,
+          "expected_shape": "session-open",
+          "optional": false
+        },
+        {
+          "step_id": "read-device-info",
+          "phase": "before",
+          "kind": "read",
+          "operation_code": 4097,
+          "parameter_code": null,
+          "expected_response_code": 8193,
+          "expected_shape": "device-info",
+          "optional": false
+        },
+        {
+          "step_id": "read-viewer-status",
+          "phase": "before",
+          "kind": "read",
+          "operation_code": 4117,
+          "parameter_code": 53778,
+          "expected_response_code": 8193,
+          "expected_shape": "property-record-stream",
+          "optional": false
+        }
+      ],
+      "sources": [
+        "packages/camera-config-data/fuji/xa7/xa7.yaml",
+        "packages/camera-config-data/fuji/xa7/evidence/LEGACY_APP_4_10_2.md"
+      ],
+      "model_id": "xa7"
+    }
+  ]
+}

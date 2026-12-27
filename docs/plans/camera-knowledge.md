@@ -139,6 +139,13 @@ declarations for those two stills-mode rows. The operations remain documented
 in the capture summary.
 [PCSS shoot and download observations](../../packages/camera-config-data/fuji/gfx100ii/evidence/PCSS_SHOOT_DOWNLOAD_OBSERVATIONS.md)
 
+## Offline experiments
+
+The first reviewed plans cover wireless tether aperture, App settings, USB
+DeviceInfo, and X-A7 legacy photo viewing. The standalone workflow captures
+reduced results and preserves matches, differences, and missing observations
+in an offline profile. [Camera experiments](../CAMERA_EXPERIMENTS.md)
+
 ## Delivery sequence
 
 | Step | Result |
