@@ -23,3 +23,7 @@ tempfile = "3"
 [[bin]]
 name = "camera-config-generate"
 path = "src/bin/generate.rs"
+
+[[bin]]
+name = "camera-compatibility"
+path = "src/bin/compatibility.rs"
