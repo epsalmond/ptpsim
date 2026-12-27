@@ -431,6 +431,13 @@ return, retains the first successful replacement TCP connection for init,
 opens a fresh PTP/IP session with reset transaction state, and executes the
 cold image-transfer entry. The default checkpoint timeout is 120 seconds.
 
+## Reviewed camera experiments
+
+Run the bounded wireless tether aperture experiment with
+`camera-initiator experiment run`. The same tool prints the plan catalog,
+records reduced observations, and compares camera and simulator runs offline.
+[Camera experiments](CAMERA_EXPERIMENTS.md)
+
 ## PCSS wireless tether
 
 The `wireless-tether` connection uses the manifest's `pcssKnock` rendezvous:

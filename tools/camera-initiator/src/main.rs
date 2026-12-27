@@ -1,3 +1,5 @@
+mod experiment_cli;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Write};
@@ -50,7 +52,7 @@ struct Cli {
     interface: Option<String>,
     /// Body manifest YAML.
     #[arg(long)]
-    manifest: PathBuf,
+    manifest: Option<PathBuf>,
     /// Optional manufacturer-tier YAML.
     #[arg(long)]
     manufacturer: Option<PathBuf>,
@@ -100,6 +102,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect, capture, or compare a reviewed camera experiment.
+    Experiment {
+        #[command(subcommand)]
+        command: experiment_cli::ExperimentCommand,
+    },
     /// Read and retain the complete advertised DeviceInfo inventory through raw USB.
     UsbInventory {
         /// New directory for the DeviceInfo payload and inventory report.
@@ -175,6 +182,9 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Command::Experiment { command } = &cli.command {
+        return experiment_cli::run(&cli, command).await;
+    }
     if matches!(cli.command, Command::UsbInventory { .. }) {
         return run_cli_usb_inventory(&cli).await;
     }
@@ -200,7 +210,9 @@ async fn main() -> Result<()> {
             scope_mode.clone().unwrap_or_else(|| "unspecified".into())
         }
         Command::Session { .. } => "session".into(),
-        Command::UsbInventory { .. } => unreachable!("USB inventory uses the raw adapter"),
+        Command::UsbInventory { .. } | Command::Experiment { .. } => {
+            unreachable!("specialized command")
+        }
     };
     let trace = Arc::new(TraceWriter::with_observations(
         cli.trace_format,
@@ -235,7 +247,8 @@ async fn main() -> Result<()> {
         | Command::Probe { .. }
         | Command::VerifyCapabilities { .. }
         | Command::Session { .. }
-        | Command::UsbInventory { .. } => None,
+        | Command::UsbInventory { .. }
+        | Command::Experiment { .. } => None,
     };
     let session_run_id = cli.run_id.clone();
     let session_connection = cli.connection.clone();
@@ -243,7 +256,9 @@ async fn main() -> Result<()> {
     let session_observation_path = cli.observation.clone();
     let session_handoff_timeout = Duration::from_millis(cli.handoff_timeout_ms);
     let result = match cli.command {
-        Command::UsbInventory { .. } => unreachable!("USB inventory uses the raw adapter"),
+        Command::UsbInventory { .. } | Command::Experiment { .. } => {
+            unreachable!("specialized command")
+        }
         Command::Entry { to, from } => {
             run_entry(
                 &cli.connection,
@@ -404,15 +419,16 @@ async fn run_cli_usb_inventory(cli: &Cli) -> Result<()> {
     let address = cli
         .usb_address
         .context("usb-inventory requires --usb-address")?;
+    let manifest = required_manifest(cli)?;
     let store = load_usb_store(
-        &cli.manifest,
+        manifest,
         index,
         model,
         cli.manufacturer.as_deref(),
         &cli.overlay,
     )?;
     let plan = UsbInventoryPlan::prepare(&store, model, &cli.connection, cli.max_frame_bytes)?;
-    let mut inputs = vec![cli.manifest.clone(), index.to_path_buf()];
+    let mut inputs = vec![manifest.to_path_buf(), index.to_path_buf()];
     inputs.extend(cli.manufacturer.iter().cloned());
     inputs.extend(cli.overlay.iter().cloned());
     validate_usb_artifact_paths(&inputs, output_dir, &cli.trace, &cli.observation)?;
@@ -993,9 +1009,14 @@ fn should_run_requested_stop_cleanup(
         && remaining_actions.contains(&ActionVerb::StopLiveView)
 }
 
+fn required_manifest(cli: &Cli) -> Result<&std::path::Path> {
+    cli.manifest.as_deref().context("--manifest is required")
+}
+
 fn load_store(cli: &Cli) -> Result<Arc<ConfigStore>> {
-    let body = std::fs::read_to_string(&cli.manifest)
-        .with_context(|| format!("read {}", cli.manifest.display()))?;
+    let manifest = required_manifest(cli)?;
+    let body = std::fs::read_to_string(manifest)
+        .with_context(|| format!("read {}", manifest.display()))?;
     let manufacturer = cli
         .manufacturer
         .as_ref()
@@ -1015,24 +1036,41 @@ fn load_store(cli: &Cli) -> Result<Arc<ConfigStore>> {
 
 fn initiator_observation_recorder(cli: &Cli, store: &ConfigStore) -> Result<ObservationRecorder> {
     let identity = store.camera_identity();
-    let header = BundleHeader {
-        schema: camera_config::OBSERVATION_SCHEMA_VERSION.into(),
-        run_id: cli.run_id.clone(),
-        record_id: "bundle-header".into(),
-        ordinal: 0,
-        camera: CameraContext {
+    let is_usb = matches!(cli.command, Command::UsbInventory { .. });
+    let firmware = if is_usb || matches!(cli.command, Command::VerifyCapabilities { .. }) {
+        "unknown".into()
+    } else {
+        identity.firmware
+    };
+    observation_recorder(
+        cli.observation.clone(),
+        cli.run_id.clone(),
+        CameraContext {
             manufacturer: identity.manufacturer,
             model: identity.model,
             body_id: cli.body_id.clone(),
-            firmware: if matches!(
-                cli.command,
-                Command::UsbInventory { .. } | Command::VerifyCapabilities { .. }
-            ) {
-                "unknown".into()
-            } else {
-                identity.firmware
-            },
+            firmware,
         },
+        if is_usb {
+            CaptureInterfaceType::Usb
+        } else {
+            CaptureInterfaceType::Tcp
+        },
+    )
+}
+
+fn observation_recorder(
+    path: PathBuf,
+    run_id: String,
+    camera: CameraContext,
+    interface_type: CaptureInterfaceType,
+) -> Result<ObservationRecorder> {
+    let header = BundleHeader {
+        schema: camera_config::OBSERVATION_SCHEMA_VERSION.into(),
+        run_id,
+        record_id: "bundle-header".into(),
+        ordinal: 0,
+        camera,
         client: ClientContext {
             artifact: "camera-initiator".into(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -1041,11 +1079,7 @@ fn initiator_observation_recorder(cli: &Cli, store: &ConfigStore) -> Result<Obse
         capture: CaptureContext {
             interfaces: vec![CaptureInterface {
                 id: "manifest-transport".into(),
-                interface_type: if matches!(cli.command, Command::UsbInventory { .. }) {
-                    CaptureInterfaceType::Usb
-                } else {
-                    CaptureInterfaceType::Tcp
-                },
+                interface_type,
                 role: "initiator".into(),
             }],
             clocks: vec![CaptureClock {
@@ -1067,7 +1101,7 @@ fn initiator_observation_recorder(cli: &Cli, store: &ConfigStore) -> Result<Obse
         },
         epistemic: direct_epistemic(),
     };
-    ObservationRecorder::open(Some(cli.observation.clone()), header)
+    ObservationRecorder::open(Some(path), header)
         .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 

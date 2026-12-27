@@ -30,7 +30,8 @@
           "operation_code": null,
           "parameter_code": null,
           "expected_response_code": 8193,
-          "expected_shape": "session-open"
+          "expected_shape": "session-open",
+          "optional": false
         },
         {
           "step_id": "read-device-info",
@@ -39,7 +40,8 @@
           "operation_code": 4097,
           "parameter_code": null,
           "expected_response_code": 8193,
-          "expected_shape": "device-info"
+          "expected_shape": "device-info",
+          "optional": false
         },
         {
           "step_id": "read-aperture-descriptor",
@@ -48,7 +50,8 @@
           "operation_code": 4116,
           "parameter_code": 20487,
           "expected_response_code": 8193,
-          "expected_shape": "aperture-descriptor"
+          "expected_shape": "aperture-descriptor",
+          "optional": true
         },
         {
           "step_id": "read-aperture",
@@ -57,7 +60,8 @@
           "operation_code": 4117,
           "parameter_code": 20487,
           "expected_response_code": 8193,
-          "expected_shape": "uint16-le"
+          "expected_shape": "uint16-le",
+          "optional": false
         },
         {
           "step_id": "read-aperture-changed",
@@ -66,7 +70,8 @@
           "operation_code": 4117,
           "parameter_code": 20487,
           "expected_response_code": 8193,
-          "expected_shape": "uint16-le"
+          "expected_shape": "uint16-le",
+          "optional": false
         },
         {
           "step_id": "read-aperture-restored",
@@ -75,14 +80,16 @@
           "operation_code": 4117,
           "parameter_code": 20487,
           "expected_response_code": 8193,
-          "expected_shape": "uint16-le"
+          "expected_shape": "uint16-le",
+          "optional": false
         }
       ],
       "sources": [
         "packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml",
         "packages/camera-config-data/fuji/gfx100ii/evidence/probe/2026-05-27-ptp-evidence-wireless-stills.jsonl",
         "packages/camera-config-data/fuji/gfx100ii/evidence/PCSS_SHOOT_DOWNLOAD_OBSERVATIONS.md"
-      ]
+      ],
+      "model_id": "gfx100ii"
     },
     {
       "id": "fujifilm-app-settings-snapshot-v1",
@@ -112,7 +119,8 @@
           "operation_code": null,
           "parameter_code": null,
           "expected_response_code": 8193,
-          "expected_shape": "session-open"
+          "expected_shape": "session-open",
+          "optional": false
         },
         {
           "step_id": "read-settings-descriptors",
@@ -121,7 +129,8 @@
           "operation_code": 36907,
           "parameter_code": null,
           "expected_response_code": 8193,
-          "expected_shape": "property-descriptor-list"
+          "expected_shape": "property-descriptor-list",
+          "optional": true
         },
         {
           "step_id": "read-settings-status",
@@ -130,14 +139,16 @@
           "operation_code": 4117,
           "parameter_code": 53778,
           "expected_response_code": 8193,
-          "expected_shape": "property-record-stream"
+          "expected_shape": "property-record-stream",
+          "optional": false
         }
       ],
       "sources": [
         "packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml",
         "packages/camera-config-data/fuji/gfx100ii/evidence/APP_PROPERTY_DESCRIPTOR_SNAPSHOTS.md",
         "packages/camera-config-data/fuji/gfx100ii/evidence/D212_HETEROGENEOUS_RECORDS_20260719.md"
-      ]
+      ],
+      "model_id": "gfx100ii"
     },
     {
       "id": "fujifilm-usb-device-info-v1",
@@ -167,7 +178,8 @@
           "operation_code": null,
           "parameter_code": null,
           "expected_response_code": 8193,
-          "expected_shape": "session-open"
+          "expected_shape": "session-open",
+          "optional": false
         },
         {
           "step_id": "read-device-info",
@@ -176,14 +188,16 @@
           "operation_code": 4097,
           "parameter_code": null,
           "expected_response_code": 8193,
-          "expected_shape": "device-info"
+          "expected_shape": "device-info",
+          "optional": false
         }
       ],
       "sources": [
         "packages/camera-config-data/fuji/index.yaml",
         "packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml",
         "packages/camera-config-data/fuji/gfx100ii/evidence/probe/2026-05-27-ptp-evidence-usb-tether-auto.jsonl"
-      ]
+      ],
+      "model_id": "gfx100ii"
     },
     {
       "id": "fujifilm-x-a7-legacy-photo-viewer-v1",
@@ -213,7 +227,8 @@
           "operation_code": null,
           "parameter_code": null,
           "expected_response_code": 8193,
-          "expected_shape": "session-open"
+          "expected_shape": "session-open",
+          "optional": false
         },
         {
           "step_id": "read-device-info",
@@ -222,7 +237,8 @@
           "operation_code": 4097,
           "parameter_code": null,
           "expected_response_code": 8193,
-          "expected_shape": "device-info"
+          "expected_shape": "device-info",
+          "optional": false
         },
         {
           "step_id": "read-viewer-status",
@@ -231,13 +247,15 @@
           "operation_code": 4117,
           "parameter_code": 53778,
           "expected_response_code": 8193,
-          "expected_shape": "property-record-stream"
+          "expected_shape": "property-record-stream",
+          "optional": false
         }
       ],
       "sources": [
         "packages/camera-config-data/fuji/xa7/xa7.yaml",
         "packages/camera-config-data/fuji/xa7/evidence/LEGACY_APP_4_10_2.md"
-      ]
+      ],
+      "model_id": "xa7"
     }
   ]
 }

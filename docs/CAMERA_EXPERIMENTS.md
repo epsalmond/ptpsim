@@ -16,12 +16,13 @@ comparison against another camera does not extend that scope.
 
 The catalog uses schema `camera-experiment-plans/v1`. Each plan has an immutable
 `id`, a reference manufacturer, model and firmware (null when unspecified), a
-transport, connection and mode, and the ceremony mechanism, activity ID,
-activity version and framing. Read each plan's guidance. A screen marked
+stable manifest `model_id`, transport, connection, mode, and ceremony. The
+ceremony gives the mechanism, activity ID, activity version, and framing. Read each plan's guidance. A screen marked
 `unknown` needs confirmation from the operator before screen prompts can appear.
 Each step has a stable lower-hyphen `step_id`, phase, kind and expected shape.
-The first step records whether the normal connection succeeded. Read steps
-carry PTP operation and parameter codes as JSON integers. Keep commands
+The first step records whether the normal connection succeeded. An optional
+step covers a descriptor read and can be skipped if the selected manifest
+does not declare it. Read steps carry PTP operation and parameter codes as JSON integers. Keep commands
 allowlisted independently of imported documents. A revised experiment with
 different reads or expected observations gets a new ID.
 
@@ -40,7 +41,8 @@ keyed by step ID. Capture response codes and decoded shapes. Store only the
 aperture value when required for the three-phase comparison. Do not include
 device serials, raw payloads, network addresses, or image data. Status
 `missing` covers a skipped measurement. Transport and decoding errors remain
-visible as distinct statuses. A cancellation may leave partial measurements.
+visible as distinct statuses. A cancellation can leave partial measurements.
+Separate fields record the reason the run ended and the cleanup result.
 Keep optional operator answers in separate records linked to the run and
 step, with the observer and any uncertainty identified. A screen photo can
 inform the operator's local answer. Keep the photo outside the run artifact.
@@ -59,6 +61,100 @@ traces separately through the
 [canonical observation loop](plans/canonical-observation-loop.md) when needed
 for replay. Review the reduced public evidence before using a result to
 propose a manifest change. A simulator run exercises the fixture.
+
+## Offline use
+
+Inspect the same catalog that the initiator and other clients read.
+
+```sh
+cargo run -q -p camera-initiator -- experiment catalog
+cargo run -q -p camera-sim-tui -- --experiment-plans
+```
+
+For a reference run, start the GFX100 II simulator on the local PCSS connection.
+Choose a new directory for the media fixture.
+
+```sh
+manifest=packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml
+mkdir -p experiment-media
+cargo run -q -p camera-sim-service -- \
+  --manifest "$manifest" --connection wireless-tether \
+  --knock-bind 127.0.0.1:51562 --control-bind 127.0.0.1:8080 \
+  --media-root experiment-media
+```
+
+In a second terminal, start the guided reference run with a fresh run ID and
+output directory. This uses the same range of read-only PTP requests as the
+camera run on an explicitly selected target.
+
+```sh
+cargo run -q -p camera-initiator -- \
+  --manifest packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml \
+  --manufacturer packages/camera-config-data/fuji/fuji.yaml \
+  --camera 127.0.0.1 --connection wireless-tether \
+  --param terminalName=experiment-host --run-id simulation-a \
+  experiment run fujifilm-wireless-tether-aperture-v1 \
+  --target simulator --confirm-mode shooting/stills \
+  --guide-aperture --output-dir simulation-a
+```
+
+When prompted, confirm you can change the simulator setting. Apply the change
+through the simulator's loopback HTTP control, then confirm the adjustment.
+Use the value printed for the initial sample to restore it. The default
+fixture starts at 400 in hundredths of an f-number.
+
+```sh
+curl -fsS -X PATCH http://127.0.0.1:8080/state \
+  -H 'Content-Type: application/json' -d '{"props":{"0x5007":450}}'
+# At the restoration prompt.
+curl -fsS -X PATCH http://127.0.0.1:8080/state \
+  -H 'Content-Type: application/json' -d '{"props":{"0x5007":400}}'
+```
+
+For a physical target, select its explicit address and manifest, use
+`--target camera`, and confirm stills mode. Supply `--firmware` if verified.
+The prompt checks that the setting is visible and controllable before asking for
+a physical change. Drop `--guide-aperture` to capture a baseline-only run.
+The initiator keeps a local canonical observation bundle for camera runs. Its
+`runId` and transaction IDs match the reduced run. The checkpointed
+`run.json` remains available if the session drops or the process is interrupted.
+If interrupted after an adjustment, restore the setting at the camera.
+
+Use the native [USB inventory](USB_INVENTORY.md) for automatic USB tether
+DeviceInfo. Reduce its successful local report with an explicit target kind,
+mode, and run ID. This copies only protocol success and camera scope to the
+experiment output.
+
+```sh
+cargo run -q -p camera-initiator -- --run-id usb-a experiment from-usb \
+  inventory/report.json --target camera --confirm-mode tether-auto > usb-a.json
+```
+
+The App and X-A7 legacy plans use sessions already in their declared feature
+modes. A client that owns that command lane can use the catalog and existing
+PTP codecs. A Rust host can call `camera_initiator::experiment::capture_read`
+on its retained transport. Use the normal feature-mode transition before taking measurements.
+
+Compare a saved run against the reviewed expectations or against a reference
+run from the same plan. The profile lists each difference and missing step.
+
+```sh
+cargo run -q -p camera-initiator -- experiment compare simulation-a/run.json
+cargo run -q -p camera-initiator -- experiment compare camera-a/run.json \
+  --reference simulation-a/run.json > camera-a.profile.json
+```
+
+Record an answer separately from the wire observation. Keep the original
+file and provide a stable observer pseudonym. Source options include
+`camera-screen`, `physical-control`, and `local-photo-review`. An operator
+can enter `yes`, `no`, `unsure`, or `skipped`.
+
+```sh
+cargo run -q -p camera-initiator -- experiment annotate camera-a/run.json \
+  --step read-aperture-restored --prompt aperture-visible \
+  --observer local-reviewer --source local-photo-review --answer unsure \
+  > camera-a.annotated.json
+```
 
 ## Execution
 

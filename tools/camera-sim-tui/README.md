@@ -58,6 +58,11 @@ curses:
 cargo run -p camera-sim-tui -- --headless
 ```
 
+To inspect the reviewed experiment catalog offline, run
+`cargo run -p camera-sim-tui -- --experiment-plans`. See the
+[camera experiment guide](../../docs/CAMERA_EXPERIMENTS.md) to capture and
+compare a run on the simulator.
+
 Plugins are external processes or attached loopback HTTP services.
 
 ```sh
