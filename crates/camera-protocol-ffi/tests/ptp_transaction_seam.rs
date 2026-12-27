@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use camera_protocol_ffi::{
-    run_initiator_action_txn, run_mode_entry, run_mode_entry_txn,
+    parse_device_info, run_initiator_action_txn, run_mode_entry, run_mode_entry_txn,
     run_selected_object_preparation_txn, ActionInvocationRequest, ActionRole, ConfigStore,
     ConnectionActivityEvent, ConnectionActivityObserver, ExecutorStepFailureKind, PtpExecutorError,
     PtpExecutorTransport, PtpRuntimeValue, PtpSessionOpenResult, PtpTransactionError,
@@ -20,7 +20,7 @@ use camera_protocol_ffi::{
 };
 use camera_sim::usb::{UsbEvent, UsbResponder, UsbTxnReply};
 use futures::executor::block_on;
-use ptp_core::{ObjectInfo, Writer};
+use ptp_core::{DeviceInfo, ObjectInfo, Writer};
 
 mod common;
 
@@ -357,10 +357,19 @@ fn real_pass_through_device_info_action_uses_the_transaction_seam() {
         role: ActionRole::Initiator,
         parameters: Vec::new(),
     };
+    let mut payload = Writer::new();
+    DeviceInfo {
+        manufacturer: "FUJIFILM".into(),
+        model: "GFX100 II".into(),
+        device_version: "2.30".into(),
+        ..DeviceInfo::default()
+    }
+    .encode(&mut payload)
+    .expect("encode a complete DeviceInfo fixture");
     let responder = UsbResponder::new().reply_transaction(
         0x1001,
         &[],
-        UsbTxnReply::ok(Some(vec![0x01, 0x02, 0x03])),
+        UsbTxnReply::ok(Some(payload.into_vec())),
     );
     let transport = Arc::new(ResponderTxnTransport::new(responder, &[60_000]));
 
@@ -374,6 +383,13 @@ fn real_pass_through_device_info_action_uses_the_transaction_seam() {
     .expect("the manifest readDeviceInfo action runs on the daemon session");
 
     assert_eq!(outcome.steps_run, 1);
+    let [output] = outcome.outputs.as_slice() else {
+        panic!("expected one DeviceInfo result");
+    };
+    let info = parse_device_info(output.payload.clone()).expect("decode the typed action result");
+    assert_eq!(output.operation, 0x1001);
+    assert_eq!(info.manufacturer, "FUJIFILM");
+    assert_eq!(info.model, "GFX100 II");
     assert_eq!(
         transport.log(),
         vec![UsbEvent::Transaction {

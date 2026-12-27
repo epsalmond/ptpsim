@@ -8,8 +8,8 @@ use anyhow::{bail, Context, Result};
 use camera_config::{CameraContext, CaptureInterfaceType};
 use camera_initiator::experiment::{
     capture_read, catalog, compare, reduced_ptp_device_version, validate_connection, Annotation,
-    AnnotationSource, Answer, FirmwareSource, Measurement, Phase, Plan, Run, RunEnd, Shape, Status,
-    Target, TargetKind, CATALOG_JSON,
+    AnnotationSource, Answer, FirmwareSource, Framing, Measurement, Phase, Plan, Run, RunEnd,
+    Shape, Status, Target, TargetKind, CATALOG_JSON,
 };
 use camera_initiator::{NativePtpTransport, TraceWriter, TransportConfig};
 use camera_protocol_ffi::PtpStreamingTransport;
@@ -136,6 +136,9 @@ pub(super) async fn run(cli: &Cli, command: &ExperimentCommand) -> Result<()> {
 async fn capture(cli: &Cli, args: &CaptureArgs) -> Result<()> {
     require_run_id(&cli.run_id)?;
     let plan = catalog().plan(&args.plan_id)?;
+    if plan.ceremony.framing == Framing::Transaction {
+        bail!("use the daemon-attached session with run_initiator_action_txn for this plan");
+    }
     if plan.connection != "wireless-tether" {
         bail!("the CLI can open only the wireless tether experiment; use a retained App session or USB inventory for this plan");
     }
@@ -159,26 +162,8 @@ async fn capture(cli: &Cli, args: &CaptureArgs) -> Result<()> {
     let store = load_store(cli)?;
     let identity = store.camera_identity();
     let runtime = RuntimeParams::parse(&cli.params)?;
-    let (firmware, firmware_source) = match args.target {
-        TargetKind::Camera => (
-            args.firmware.clone(),
-            args.firmware.as_ref().map(|_| FirmwareSource::Operator),
-        ),
-        TargetKind::Simulator => {
-            if let Some(declared) = &args.firmware {
-                if declared != &identity.firmware {
-                    bail!(
-                        "declared simulator firmware {declared} conflicts with loaded manifest firmware {}",
-                        identity.firmware
-                    );
-                }
-            }
-            (
-                Some(identity.firmware),
-                Some(FirmwareSource::SimulatorManifest),
-            )
-        }
-    };
+    let (firmware, firmware_source) =
+        capture_firmware(args.target, args.firmware.as_deref(), &identity.firmware)?;
     let mut run = Run::new(
         plan,
         cli.run_id.clone(),
@@ -284,6 +269,30 @@ async fn capture(cli: &Cli, args: &CaptureArgs) -> Result<()> {
         bail!("an experiment step or session cleanup failed");
     }
     Ok(())
+}
+
+fn capture_firmware(
+    target: TargetKind,
+    declared: Option<&str>,
+    manifest: &str,
+) -> Result<(Option<String>, Option<FirmwareSource>)> {
+    match target {
+        TargetKind::Camera => Ok((
+            declared.map(str::to_owned),
+            declared.map(|_| FirmwareSource::Operator),
+        )),
+        TargetKind::Simulator => {
+            if let Some(declared) = declared.filter(|version| *version != manifest) {
+                bail!(
+                    "declared simulator firmware {declared} conflicts with loaded manifest firmware {manifest}"
+                );
+            }
+            Ok((
+                Some(manifest.to_owned()),
+                Some(FirmwareSource::SimulatorManifest),
+            ))
+        }
+    }
 }
 
 async fn open_session(transport: &NativePtpTransport, plan: &Plan) -> Measurement {
@@ -551,6 +560,64 @@ fn write_json(mut output: impl Write, value: &impl Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_cli_routes_daemon_attachment_to_the_transaction_session() {
+        use clap::Parser;
+
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("run");
+        let cli = Cli::try_parse_from([
+            "camera-initiator",
+            "--run-id",
+            "daemon-fixture",
+            "experiment",
+            "run",
+            "fujifilm-usb-passthrough-device-info-v1",
+            "--target",
+            "camera",
+            "--confirm-mode",
+            "image-transfer",
+            "--output-dir",
+            output.to_str().unwrap(),
+        ])
+        .unwrap();
+        let super::super::Command::Experiment { command } = &cli.command else {
+            panic!("expected an experiment command");
+        };
+        let error = run(&cli, command).await.unwrap_err().to_string();
+        assert!(error.contains("daemon-attached session with run_initiator_action_txn"));
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn checks_the_native_simulator_manifest_firmware_declaration() {
+        let store = camera_protocol_ffi::ConfigStore::from_tiers(
+            include_str!("../../../packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml").into(),
+            Some(include_str!("../../../packages/camera-config-data/fuji/fuji.yaml").into()),
+            vec![],
+        )
+        .unwrap();
+        let firmware = store.camera_identity().firmware;
+        assert!(capture_firmware(TargetKind::Simulator, Some("2.10"), &firmware).is_err());
+        for declared in [Some(firmware.as_str()), None] {
+            assert_eq!(
+                capture_firmware(TargetKind::Simulator, declared, &firmware).unwrap(),
+                (
+                    Some(firmware.clone()),
+                    Some(FirmwareSource::SimulatorManifest)
+                )
+            );
+        }
+        assert_eq!(
+            capture_firmware(TargetKind::Camera, Some("2.10"), &firmware).unwrap(),
+            (Some("2.10".into()), Some(FirmwareSource::Operator))
+        );
+        assert_eq!(
+            capture_firmware(TargetKind::Camera, None, &firmware).unwrap(),
+            (None, None)
+        );
+    }
 
     #[test]
     fn reduces_usb_inventory_without_retaining_private_fields() {

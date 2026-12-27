@@ -22,6 +22,9 @@ pub fn validate_connection(
     store: &ConfigStore,
     target: &Target,
 ) -> Result<PtpFraming> {
+    if plan.ceremony.framing == Framing::Transaction {
+        bail!("daemon-attached reads use the typed transaction transport");
+    }
     let identity = store.camera_identity();
     if !identity
         .manufacturer
@@ -60,8 +63,8 @@ pub fn validate_connection(
         .connection_establishment(plan.connection.clone())
         .context("connection has no establishment declaration")?;
     let activity_matches = ceremony.activities.iter().any(|activity| {
-        activity.id == plan.ceremony.activity_id
-            && activity.version == plan.ceremony.activity_version
+        Some(activity.id.as_str()) == plan.ceremony.activity_id.as_deref()
+            && Some(activity.version) == plan.ceremony.activity_version
     });
     if !correct_framing
         || ceremony.mechanism.as_deref() != Some(&plan.ceremony.mechanism)
@@ -112,6 +115,9 @@ pub async fn capture_read(
 ) -> Result<Measurement> {
     let plan = catalog().plan(plan_id)?;
     if plan.transport != Transport::Ptpip {
+        if plan.ceremony.framing == Framing::Transaction {
+            bail!("run DeviceInfo on the existing daemon-attached transaction session");
+        }
         bail!("reuse the native USB establishment's DeviceInfo read");
     }
     let framing = validate_connection(plan, store, target)?;
@@ -298,5 +304,64 @@ mod tests {
             assert_eq!(decoded.ptp_device_version.as_deref(), Some("2.10"));
             assert_eq!(target.firmware, firmware);
         }
+    }
+
+    #[test]
+    fn daemon_attached_plan_matches_the_apple_manifest_connection() {
+        use super::super::{compare, Run, RunEnd};
+        use camera_protocol_ffi::{FfiSessionOwnership, Platform};
+
+        let plan = catalog()
+            .plan("fujifilm-usb-passthrough-device-info-v1")
+            .unwrap();
+        let store = ConfigStore::from_tiers(
+            include_str!("../../../../packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml")
+                .into(),
+            Some(include_str!("../../../../packages/camera-config-data/fuji/fuji.yaml").into()),
+            vec![],
+        )
+        .unwrap();
+        for platform in [Platform::Ios, Platform::Macos] {
+            let connection = store
+                .connections(platform)
+                .into_iter()
+                .find(|row| row.id == plan.connection)
+                .unwrap();
+            assert!(matches!(
+                connection.session_ownership,
+                Some(FfiSessionOwnership::DaemonAttached)
+            ));
+            assert!(connection.command_framing.is_none());
+        }
+        assert!(plan.firmware.is_none());
+        assert!(store
+            .modes(plan.connection.clone())
+            .iter()
+            .any(|mode| mode.path == plan.mode));
+        let action = store
+            .action(plan.connection.clone(), ActionVerb::ReadDeviceInfo)
+            .unwrap();
+        assert!(action.mode.is_empty());
+        let [connect, read] = plan.steps.as_slice() else {
+            panic!("expected attachment and DeviceInfo steps");
+        };
+        assert_eq!(read_request(plan, read).unwrap(), (0x1001, None));
+        let target = Target::reference(plan, TargetKind::Camera);
+        assert!(validate_connection(plan, &store, &target).is_err());
+        let mut run = Run::new(plan, "attached-run".into(), target).unwrap();
+        run.measurements.push(Measurement::observed(
+            connect,
+            OK,
+            Some(Shape::SessionOpen),
+            None,
+        ));
+        run.measurements.push(Measurement::observed(
+            read,
+            OK,
+            Some(Shape::DeviceInfo),
+            None,
+        ));
+        run.end = RunEnd::Complete;
+        assert_eq!(compare(&run, None).unwrap().score.same, 2);
     }
 }

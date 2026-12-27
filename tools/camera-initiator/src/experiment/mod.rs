@@ -46,8 +46,8 @@ pub struct Plan {
 #[serde(deny_unknown_fields)]
 pub struct Ceremony {
     pub mechanism: String,
-    pub activity_id: String,
-    pub activity_version: u32,
+    pub activity_id: Option<String>,
+    pub activity_version: Option<u32>,
     pub framing: Framing,
 }
 
@@ -63,6 +63,7 @@ pub enum Transport {
 pub enum Framing {
     Compressed,
     Usb,
+    Transaction,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,6 +144,20 @@ impl Catalog {
                     plan.id
                 );
             }
+            let ceremony = &plan.ceremony;
+            let valid_ceremony = if plan.connection == "usb-passthrough" {
+                ceremony.mechanism == "daemon-attached"
+                    && ceremony.activity_id.is_none()
+                    && ceremony.activity_version.is_none()
+                    && ceremony.framing == Framing::Transaction
+            } else {
+                ceremony.activity_id.is_some()
+                    && ceremony.activity_version.is_some()
+                    && ceremony.framing != Framing::Transaction
+            };
+            if !valid_ceremony {
+                bail!("invalid connection ceremony for '{}'", plan.id);
+            }
             let mut previous = Phase::Connect;
             let mut steps = BTreeSet::new();
             for (index, step) in plan.steps.iter().enumerate() {
@@ -218,7 +233,10 @@ fn read_request(plan: &Plan, step: &Step) -> Result<(u16, Option<u16>)> {
     ) {
         (Transport::Ptpip, "wireless-tether", "shooting/stills", Shape::DeviceInfo)
         | (Transport::Ptpip, "legacy-app", "photo-viewer", Shape::DeviceInfo)
-        | (Transport::Usb, "usb", "tether-auto", Shape::DeviceInfo) => (op::GET_DEVICE_INFO, None),
+        | (Transport::Usb, "usb", "tether-auto", Shape::DeviceInfo)
+        | (Transport::Usb, "usb-passthrough", "image-transfer", Shape::DeviceInfo) => {
+            (op::GET_DEVICE_INFO, None)
+        }
         (Transport::Ptpip, "wireless-tether", "shooting/stills", Shape::ApertureDescriptor) => {
             (op::GET_DEVICE_PROP_DESC, Some(0x5007))
         }
