@@ -56,6 +56,14 @@
 - manifest: packages/camera-config-data/fuji/xa7/xa7.yaml
   expected-camera: { manufacturer: FUJIFILM, model: X-A7 }
   entries:
+    - connection: ble
+      capability: ble-pairing
+    - connection: legacy-app
+      mode: photo-viewer
+      capability: wifi-ap-launch
+    - connection: legacy-app
+      mode: remote-shooting
+      capability: wifi-ap-launch
     - connection: legacy-app
       mode: photo-viewer
       capability: image-browsing
@@ -65,3 +73,21 @@
     - connection: legacy-app
       mode: remote-shooting
       capability: live-view
+- manifest: packages/camera-config-data/fuji/xa7/xa7.yaml
+  firmware-overlay: packages/camera-config-data/fuji/xa7/fw1.32.yaml
+  expected-camera: { manufacturer: FUJIFILM, model: X-A7, firmware: "1.32" }
+  entries:
+    - connection: legacy-app
+      mode: photo-viewer
+      capability: wifi-ap-launch
+      evidence:
+        - kind: experiment
+          path: packages/camera-config-data/fuji/xa7/evidence/LEGACY_APP_4_10_2.md
+          firmware: "1.32"
+    - connection: legacy-app
+      mode: remote-shooting
+      capability: wifi-ap-launch
+      evidence:
+        - kind: experiment
+          path: packages/camera-config-data/fuji/xa7/evidence/LEGACY_APP_4_10_2.md
+          firmware: "1.32"

@@ -18,6 +18,12 @@
       "model": "X-A7",
       "firmware": null,
       "manifest": "packages/camera-config-data/fuji/xa7/xa7.yaml"
+    },
+    {
+      "manufacturer": "FUJIFILM",
+      "model": "X-A7",
+      "firmware": "1.32",
+      "manifest": "packages/camera-config-data/fuji/xa7/fw1.32.yaml"
     }
   ],
   "entries": [
@@ -199,6 +205,25 @@
       "manufacturer": "FUJIFILM",
       "model": "X-A7",
       "firmware": null,
+      "connection": "ble",
+      "mode": null,
+      "capability": "ble-pairing",
+      "status": "declared",
+      "sources": [
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/index.yaml"
+        },
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/xa7/xa7.yaml"
+        }
+      ]
+    },
+    {
+      "manufacturer": "FUJIFILM",
+      "model": "X-A7",
+      "firmware": null,
       "connection": "legacy-app",
       "mode": "photo-viewer",
       "capability": "image-browsing",
@@ -230,6 +255,25 @@
       "model": "X-A7",
       "firmware": null,
       "connection": "legacy-app",
+      "mode": "photo-viewer",
+      "capability": "wifi-ap-launch",
+      "status": "declared",
+      "sources": [
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/index.yaml"
+        },
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/xa7/xa7.yaml"
+        }
+      ]
+    },
+    {
+      "manufacturer": "FUJIFILM",
+      "model": "X-A7",
+      "firmware": null,
+      "connection": "legacy-app",
       "mode": "remote-shooting",
       "capability": "live-view",
       "status": "declared",
@@ -237,6 +281,79 @@
         {
           "kind": "manifest",
           "path": "packages/camera-config-data/fuji/xa7/xa7.yaml"
+        }
+      ]
+    },
+    {
+      "manufacturer": "FUJIFILM",
+      "model": "X-A7",
+      "firmware": null,
+      "connection": "legacy-app",
+      "mode": "remote-shooting",
+      "capability": "wifi-ap-launch",
+      "status": "declared",
+      "sources": [
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/index.yaml"
+        },
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/xa7/xa7.yaml"
+        }
+      ]
+    },
+    {
+      "manufacturer": "FUJIFILM",
+      "model": "X-A7",
+      "firmware": "1.32",
+      "connection": "legacy-app",
+      "mode": "photo-viewer",
+      "capability": "wifi-ap-launch",
+      "status": "observed",
+      "sources": [
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/index.yaml"
+        },
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/xa7/fw1.32.yaml"
+        },
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/xa7/xa7.yaml"
+        },
+        {
+          "kind": "experiment",
+          "path": "packages/camera-config-data/fuji/xa7/evidence/LEGACY_APP_4_10_2.md"
+        }
+      ]
+    },
+    {
+      "manufacturer": "FUJIFILM",
+      "model": "X-A7",
+      "firmware": "1.32",
+      "connection": "legacy-app",
+      "mode": "remote-shooting",
+      "capability": "wifi-ap-launch",
+      "status": "observed",
+      "sources": [
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/index.yaml"
+        },
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/xa7/fw1.32.yaml"
+        },
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/xa7/xa7.yaml"
+        },
+        {
+          "kind": "experiment",
+          "path": "packages/camera-config-data/fuji/xa7/evidence/LEGACY_APP_4_10_2.md"
         }
       ]
     }

@@ -6,8 +6,10 @@ use std::{
     process::ExitCode,
 };
 
-use camera_config::index::ManufacturerIndex;
-use camera_config::{ActionVerb, CameraManifest, ConfigStore, Connection};
+use camera_config::index::{ModelView, ResolvedManufacturerIndex};
+use camera_config::{
+    ActionVerb, CameraManifest, ConfigStore, Connection, ConnectionActivityDisplayRole,
+};
 use serde::{Deserialize, Serialize};
 
 const DATA: &str = "packages/camera-config-data";
@@ -23,7 +25,7 @@ struct ManifestSelection {
     entries: Vec<Selection>,
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
 struct ModelIdentity {
     manufacturer: String,
@@ -49,6 +51,12 @@ struct Model {
     manifest: String,
 }
 
+struct IndexedModelSource {
+    manifest: String,
+    index: String,
+    view: ModelView,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Selection {
@@ -70,12 +78,14 @@ struct HardwareEvidence {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "kebab-case")]
 enum Capability {
+    BlePairing,
     HttpTransport,
     HttpsTransport,
     ImageBrowsing,
     ImageTransfer,
     LiveView,
     RemoteShutter,
+    WifiApLaunch,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -164,7 +174,11 @@ fn run() -> Result<(), Box<dyn Error>> {
 
 fn render(root: &Path) -> Result<String, Box<dyn Error>> {
     let root = root.canonicalize()?;
-    let mut models = indexed_models(&root)?;
+    let indexed = indexed_models(&root)?;
+    let mut models: BTreeMap<_, _> = indexed
+        .iter()
+        .map(|(identity, source)| (identity.clone(), source.manifest.clone()))
+        .collect();
     let selections_text = fs::read_to_string(root.join(SELECTIONS))?;
     let selections: Vec<ManifestSelection> = serde_yaml::from_str(&selections_text)?;
     let mut entries = BTreeMap::new();
@@ -187,14 +201,21 @@ fn render(root: &Path) -> Result<String, Box<dyn Error>> {
             )
             .into());
         }
-        if !models.keys().any(|model| {
+        let same_body = |model: &ModelIdentity| {
             model.manufacturer == identity.manufacturer && model.model == identity.model
-        }) {
+        };
+        if !indexed.keys().any(same_body) {
             return Err(format!(
                 "reviewed camera is missing from manufacturer indexes: {identity:?}"
             )
             .into());
         }
+        let index_model = indexed.get(&identity).or_else(|| {
+            indexed
+                .iter()
+                .find(|(model, source)| same_body(model) && source.manifest == selected.manifest)
+                .map(|(_, source)| source)
+        });
         models.entry(identity).or_insert_with(|| {
             selected
                 .firmware_overlay
@@ -217,7 +238,15 @@ fn render(root: &Path) -> Result<String, Box<dyn Error>> {
             };
             let connection = manifest.connections.get(&scope.connection);
             if !declared_connections.contains(&scope.connection.as_str())
-                || !connection.is_some_and(|connection| declares(manifest, connection, &scope))
+                || !connection.is_some_and(|connection| {
+                    declares(
+                        manifest,
+                        connection,
+                        &scope,
+                        index_model,
+                        &declared_connections,
+                    )
+                })
             {
                 return Err(format!("{:?} is absent from {}", scope, selected.manifest).into());
             }
@@ -229,6 +258,16 @@ fn render(root: &Path) -> Result<String, Box<dyn Error>> {
                 sources.push(Source {
                     kind: SourceKind::Manifest,
                     path: path.clone(),
+                });
+            }
+            if matches!(
+                scope.capability,
+                Capability::BlePairing | Capability::WifiApLaunch
+            ) {
+                let index_model = index_model.ok_or("establishment requires an indexed body")?;
+                sources.push(Source {
+                    kind: SourceKind::Manifest,
+                    path: index_model.index.clone(),
                 });
             }
             let status = if row.evidence.is_empty() {
@@ -279,7 +318,9 @@ fn render(root: &Path) -> Result<String, Box<dyn Error>> {
     Ok(serde_json::to_string_pretty(&inventory)? + "\n")
 }
 
-fn indexed_models(root: &Path) -> Result<BTreeMap<ModelIdentity, String>, Box<dyn Error>> {
+fn indexed_models(
+    root: &Path,
+) -> Result<BTreeMap<ModelIdentity, IndexedModelSource>, Box<dyn Error>> {
     let mut models = BTreeMap::new();
     for directory in fs::read_dir(root.join(DATA))? {
         let directory = directory?;
@@ -291,11 +332,12 @@ fn indexed_models(root: &Path) -> Result<BTreeMap<ModelIdentity, String>, Box<dy
             .into_string()
             .map_err(|name| format!("manufacturer directory is not valid UTF-8: {name:?}"))?;
         let directory = format!("{DATA}/{name}");
-        let path = repository_file(root, &format!("{directory}/index.yaml"), &["yaml"])?;
-        let index: ManufacturerIndex = serde_yaml::from_str(&fs::read_to_string(path)?)?;
+        let index_path = format!("{directory}/index.yaml");
+        let path = repository_file(root, &index_path, &["yaml"])?;
+        let index = ResolvedManufacturerIndex::from_yaml(&fs::read_to_string(path)?)?;
         for model in index.models.into_iter().filter(|model| !model.fallback) {
             let relative = model
-                .manifest
+                .manifest_path
                 .to_str()
                 .ok_or("manifest path is not valid UTF-8")?;
             let path = format!("{directory}/{relative}");
@@ -310,7 +352,12 @@ fn indexed_models(root: &Path) -> Result<BTreeMap<ModelIdentity, String>, Box<dy
                 )
                 .into());
             }
-            if models.insert(identity, path.clone()).is_some() {
+            let source = IndexedModelSource {
+                manifest: path.clone(),
+                index: index_path.clone(),
+                view: model,
+            };
+            if models.insert(identity, source).is_some() {
                 return Err(format!("duplicate indexed camera and firmware: {path}").into());
             }
         }
@@ -350,7 +397,13 @@ fn repository_file(
     Ok(path)
 }
 
-fn declares(manifest: &CameraManifest, connection: &Connection, scope: &Scope) -> bool {
+fn declares(
+    manifest: &CameraManifest,
+    connection: &Connection,
+    scope: &Scope,
+    indexed_model: Option<&IndexedModelSource>,
+    declared_connections: &[&str],
+) -> bool {
     let mode = scope.mode.as_deref();
     // This version of the inventory has no axis for required accessories.
     if connection.requires_hardware.is_some()
@@ -366,7 +419,27 @@ fn declares(manifest: &CameraManifest, connection: &Connection, scope: &Scope) -
             action.mode == mode.unwrap_or_default() && action.initiator.is_some()
         })
     };
+    let establishment = || {
+        indexed_model?
+            .view
+            .ble
+            .as_ref()?
+            .establishment(connection.establishment.as_deref()?)
+            .filter(|plan| !plan.steps.is_empty())
+    };
     match scope.capability {
+        Capability::BlePairing => {
+            mode.is_none()
+                && connection
+                    .discovery
+                    .as_ref()
+                    .is_some_and(|discovery| discovery.mechanism == "ble")
+                && establishment().is_some_and(|plan| {
+                    plan.activities.iter().any(|activity| {
+                        activity.display_role == ConnectionActivityDisplayRole::ConfirmingPairing
+                    })
+                })
+        }
         Capability::LiveView => {
             connection.live_view_delivery.is_some()
                 && mode.is_some_and(|mode| {
@@ -388,6 +461,27 @@ fn declares(manifest: &CameraManifest, connection: &Connection, scope: &Scope) -
         Capability::HttpsTransport => {
             mode.is_none() && transport_scheme(connection) == Some("https")
         }
+        Capability::WifiApLaunch => establishment().is_some_and(|plan| {
+            plan.wifi_handoff.is_some()
+                && declared_connections.iter().any(|source| {
+                    let source = &manifest.connections[*source];
+                    source.requires_hardware.is_none()
+                        && source
+                            .discovery
+                            .as_ref()
+                            .is_some_and(|discovery| discovery.mechanism == "ble")
+                        && source.establishment.as_deref() == plan.prerequisite.as_deref()
+                        && source.enables.iter().any(|transition| {
+                            transition.to == scope.connection
+                                && transition.mechanism.as_deref() == Some(plan.mechanism.as_str())
+                                && transition.mode.as_deref() == mode
+                                && plan
+                                    .params
+                                    .iter()
+                                    .all(|param| transition.params.contains_key(param))
+                        })
+                })
+        }),
     }
 }
 
@@ -446,6 +540,29 @@ mod tests {
             assert_eq!(xa7["status"], "declared");
             assert_eq!(xa7["sources"].as_array().unwrap().len(), 1);
         }
+        let pairing = rows
+            .iter()
+            .find(|row| row["model"] == "X-A7" && row["capability"] == "ble-pairing")
+            .unwrap();
+        assert_eq!(pairing["connection"], "ble");
+        assert!(pairing["mode"].is_null());
+        assert!(pairing["firmware"].is_null());
+        assert_eq!(pairing["status"], "declared");
+        assert_eq!(
+            pairing["sources"][0]["path"],
+            "packages/camera-config-data/fuji/index.yaml"
+        );
+        let observed_xa7: Vec<_> = rows
+            .iter()
+            .filter(|row| row["model"] == "X-A7" && row["status"] == "observed")
+            .collect();
+        assert_eq!(observed_xa7.len(), 2);
+        for (row, mode) in observed_xa7.iter().zip(["photo-viewer", "remote-shooting"]) {
+            assert_eq!(row["firmware"], "1.32");
+            assert_eq!(row["connection"], "legacy-app");
+            assert_eq!(row["capability"], "wifi-ap-launch");
+            assert_eq!(row["mode"], mode);
+        }
         let fw240: Vec<_> = rows
             .iter()
             .filter(|row| row["firmware"] == "2.40")
@@ -474,6 +591,46 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(pcss_stills["status"], "declared");
+        }
+    }
+
+    #[test]
+    fn wifi_ap_launch_requires_an_establishment_edge_to_the_exact_mode() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let models = indexed_models(&root).unwrap();
+        let (identity, source) = models.iter().find(|(key, _)| key.model == "X-A7").unwrap();
+        let manifest =
+            CameraManifest::from_yaml(&fs::read_to_string(root.join(&source.manifest)).unwrap())
+                .unwrap();
+        let store = ConfigStore::new(manifest);
+        let connections = store.connections_available();
+        let connection = &store.manifest.connections["legacy-app"];
+        assert!(connection
+            .modes
+            .iter()
+            .any(|mode| mode == "remote-photo-view"));
+        for (mode, expected) in [("photo-viewer", true), ("remote-photo-view", false)] {
+            let scope = Scope {
+                manufacturer: identity.manufacturer.clone(),
+                model: identity.model.clone(),
+                firmware: identity.firmware.clone(),
+                connection: "legacy-app".into(),
+                mode: Some(mode.into()),
+                capability: Capability::WifiApLaunch,
+            };
+            assert_eq!(
+                declares(
+                    &store.manifest,
+                    connection,
+                    &scope,
+                    Some(source),
+                    &connections
+                ),
+                expected,
+            );
         }
     }
 

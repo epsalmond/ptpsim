@@ -1,0 +1,3 @@
+# The compatibility inventory uses this tier for reviewed 1.32 observations.
+schema: camera-config/v1
+camera: { firmware: "1.32" }

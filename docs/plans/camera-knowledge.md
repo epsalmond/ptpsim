@@ -125,6 +125,13 @@ each source establishes. The generator checks that the source is a repository
 file and that its recorded firmware matches the scope. Human review checks
 the claim against the source, including mode and connection.
 
+The X-A7 BLE pairing declaration covers the registration sequence. Camera-side
+confirmation is still under investigation. The Wi-Fi AP launch rows describe
+bringing up the camera network from BLE for the named target connection and
+mode. Firmware 1.32 hardware runs confirmed AP launch for photo viewing and
+remote shooting. The firmware-unspecified rows carry the declarations alone.
+[X-A7 legacy app evidence](../../packages/camera-config-data/fuji/xa7/evidence/LEGACY_APP_4_10_2.md)
+
 The GFX100 II PCSS capture records shutter and live-view traffic without
 identifying the active camera mode. The inventory therefore uses manifest
 declarations for those two stills-mode rows. The operations remain documented
