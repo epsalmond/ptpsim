@@ -276,6 +276,9 @@ Dual-licensed under MIT OR Apache-2.0.
 
 ## Contributing
 
+Inspect the scoped [public camera capability inventory](packages/camera-config-data/camera-compatibility-v1.json)
+or read the plan for [camera protocol knowledge](docs/plans/camera-knowledge.md).
+
 To change existing manifest config, I need to see data, namely wire evidence. A
 TSV of a pcap is fine. Part of the reason this project exists is because even
 manufacturer SDKs don't get this exactly right.

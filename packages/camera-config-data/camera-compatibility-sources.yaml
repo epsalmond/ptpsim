@@ -1,0 +1,54 @@
+# Review each scope against the linked manifest and hardware evidence.
+# Adding an overlay does not implicitly publish claims inherited from its base.
+- manifest: packages/camera-config-data/fuji/gfx100ii/gfx100ii.consolidated.yaml
+  entries:
+    - connection: app
+      mode: shooting/stills
+      capability: live-view
+    - connection: app
+      mode: shooting/stills
+      capability: remote-shutter
+      evidence:
+        - kind: wire-capture
+          path: packages/camera-config-data/fuji/gfx100ii/evidence/APP_POSTVIEW_OBSERVATIONS.md
+    - connection: app
+      mode: image-transfer
+      capability: image-browsing
+      evidence:
+        - kind: wire-capture
+          path: packages/camera-config-data/fuji/gfx100ii/evidence/IMAGE_TRANSFER_FW230.md
+    - connection: app
+      mode: image-transfer
+      capability: image-transfer
+      evidence:
+        - kind: wire-capture
+          path: packages/camera-config-data/fuji/gfx100ii/evidence/IMAGE_TRANSFER_FW230.md
+    - connection: wireless-tether
+      mode: shooting/stills
+      capability: live-view
+      evidence:
+        - kind: wire-capture
+          path: packages/camera-config-data/fuji/gfx100ii/evidence/PCSS_SHOOT_DOWNLOAD_OBSERVATIONS.md
+    - connection: wireless-tether
+      mode: shooting/stills
+      capability: remote-shutter
+      evidence:
+        - kind: wire-capture
+          path: packages/camera-config-data/fuji/gfx100ii/evidence/PCSS_SHOOT_DOWNLOAD_OBSERVATIONS.md
+    - connection: wireless-tether
+      capability: image-browsing
+      evidence:
+        - kind: wire-capture
+          path: packages/camera-config-data/fuji/gfx100ii/evidence/PCSS_SHOOT_DOWNLOAD_OBSERVATIONS.md
+    - connection: wireless-tether
+      capability: image-transfer
+      evidence:
+        - kind: wire-capture
+          path: packages/camera-config-data/fuji/gfx100ii/evidence/PCSS_SHOOT_DOWNLOAD_OBSERVATIONS.md
+    - connection: xlv
+      capability: http-transport
+- manifest: packages/camera-config-data/fuji/gfx100ii/gfx100ii.consolidated.yaml
+  firmware-overlay: packages/camera-config-data/fuji/gfx100ii/fw2.40.yaml
+  entries:
+    - connection: xlv
+      capability: https-transport
