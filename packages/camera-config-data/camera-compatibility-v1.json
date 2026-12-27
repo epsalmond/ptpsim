@@ -1,5 +1,25 @@
 {
   "schema": "camera-compatibility/v1",
+  "models": [
+    {
+      "manufacturer": "FUJIFILM",
+      "model": "GFX100 II",
+      "firmware": "2.30",
+      "manifest": "packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml"
+    },
+    {
+      "manufacturer": "FUJIFILM",
+      "model": "GFX100 II",
+      "firmware": "2.40",
+      "manifest": "packages/camera-config-data/fuji/gfx100ii/fw2.40.yaml"
+    },
+    {
+      "manufacturer": "FUJIFILM",
+      "model": "X-A7",
+      "firmware": null,
+      "manifest": "packages/camera-config-data/fuji/xa7/xa7.yaml"
+    }
+  ],
   "entries": [
     {
       "manufacturer": "FUJIFILM",
@@ -172,6 +192,108 @@
         {
           "kind": "manifest",
           "path": "packages/camera-config-data/fuji/gfx100ii/gfx100ii.consolidated.yaml"
+        }
+      ]
+    },
+    {
+      "manufacturer": "FUJIFILM",
+      "model": "X-A7",
+      "firmware": null,
+      "connection": "ble",
+      "mode": null,
+      "capability": "ble-pairing",
+      "status": "declared",
+      "sources": [
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/index.yaml"
+        },
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/xa7/xa7.yaml"
+        }
+      ]
+    },
+    {
+      "manufacturer": "FUJIFILM",
+      "model": "X-A7",
+      "firmware": null,
+      "connection": "legacy-app",
+      "mode": "photo-viewer",
+      "capability": "image-browsing",
+      "status": "declared",
+      "sources": [
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/xa7/xa7.yaml"
+        }
+      ]
+    },
+    {
+      "manufacturer": "FUJIFILM",
+      "model": "X-A7",
+      "firmware": null,
+      "connection": "legacy-app",
+      "mode": "photo-viewer",
+      "capability": "image-transfer",
+      "status": "declared",
+      "sources": [
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/xa7/xa7.yaml"
+        }
+      ]
+    },
+    {
+      "manufacturer": "FUJIFILM",
+      "model": "X-A7",
+      "firmware": null,
+      "connection": "legacy-app",
+      "mode": "photo-viewer",
+      "capability": "wifi-ap-launch",
+      "status": "declared",
+      "sources": [
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/index.yaml"
+        },
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/xa7/xa7.yaml"
+        }
+      ]
+    },
+    {
+      "manufacturer": "FUJIFILM",
+      "model": "X-A7",
+      "firmware": null,
+      "connection": "legacy-app",
+      "mode": "remote-shooting",
+      "capability": "live-view",
+      "status": "declared",
+      "sources": [
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/xa7/xa7.yaml"
+        }
+      ]
+    },
+    {
+      "manufacturer": "FUJIFILM",
+      "model": "X-A7",
+      "firmware": null,
+      "connection": "legacy-app",
+      "mode": "remote-shooting",
+      "capability": "wifi-ap-launch",
+      "status": "declared",
+      "sources": [
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/index.yaml"
+        },
+        {
+          "kind": "manifest",
+          "path": "packages/camera-config-data/fuji/xa7/xa7.yaml"
         }
       ]
     }

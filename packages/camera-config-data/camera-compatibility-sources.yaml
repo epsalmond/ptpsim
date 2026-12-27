@@ -53,3 +53,23 @@
   entries:
     - connection: xlv
       capability: https-transport
+- manifest: packages/camera-config-data/fuji/xa7/xa7.yaml
+  expected-camera: { manufacturer: FUJIFILM, model: X-A7 }
+  entries:
+    - connection: ble
+      capability: ble-pairing
+    - connection: legacy-app
+      mode: photo-viewer
+      capability: wifi-ap-launch
+    - connection: legacy-app
+      mode: remote-shooting
+      capability: wifi-ap-launch
+    - connection: legacy-app
+      mode: photo-viewer
+      capability: image-browsing
+    - connection: legacy-app
+      mode: photo-viewer
+      capability: image-transfer
+    - connection: legacy-app
+      mode: remote-shooting
+      capability: live-view

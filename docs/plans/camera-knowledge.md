@@ -87,7 +87,13 @@ Only reviewed experiment rules authorize control.
 `packages/camera-config-data/camera-compatibility-v1.json` is a versioned,
 deterministic projection of selected, reviewed camera facts. A caller pins
 the ptpsim source revision for both the inventory and its evidence links.
-The snapshot has schema `camera-compatibility/v1` and an `entries` array.
+The snapshot has schema `camera-compatibility/v1` with `models` and `entries`
+arrays. Each model row gives `manufacturer`, `model`, `firmware`, and a
+repository-relative `manifest` path. Manufacturer indexes supply every
+non-fallback body, even when it has no reviewed capability rows. The reviewed
+selections add firmware tiers using the overlay path when one is selected.
+An older v1 snapshot may omit `models`.
+
 Each row includes `manufacturer`, `model`, `firmware`, `connection`,
 `mode`, `capability`, `status`, and `sources`. `firmware` and `mode`
 can be null when unknown or unscoped. A row is unique for the combination
@@ -101,8 +107,9 @@ Never widen an observed scope to fill empty cells. Consumers can combine
 this catalog with a separate, fresh application-outcome view while retaining
 the provenance and time of each source.
 
-From the repository root, regenerate the snapshot after editing the reviewed
-projection or its manifest sources.
+From the repository root, regenerate the snapshot after editing a
+manufacturer index, the reviewed selections, or their manifest sources.
+The workspace tests check the committed snapshot against generation.
 
 ```sh
 cargo run --quiet -p camera-config --bin camera-compatibility -- --write
@@ -117,6 +124,14 @@ rows, list the reduced public hardware evidence and record the firmware that
 each source establishes. The generator checks that the source is a repository
 file and that its recorded firmware matches the scope. Human review checks
 the claim against the source, including mode and connection.
+
+The X-A7 BLE pairing declaration covers the registration sequence. Camera-side
+confirmation is still under investigation. The Wi-Fi AP launch rows describe
+bringing up the camera network from BLE for the named target connection and
+mode. Hardware runs confirmed AP launch for photo viewing and remote shooting
+with no independently verified firmware revision. The inventory carries only
+the manifest declarations for these scopes.
+[X-A7 legacy app evidence](../../packages/camera-config-data/fuji/xa7/evidence/LEGACY_APP_4_10_2.md)
 
 The GFX100 II PCSS capture records shutter and live-view traffic without
 identifying the active camera mode. The inventory therefore uses manifest
