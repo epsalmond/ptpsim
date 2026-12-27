@@ -8,8 +8,8 @@ use anyhow::{bail, Context, Result};
 use camera_config::{CameraContext, CaptureInterfaceType};
 use camera_initiator::experiment::{
     capture_read, catalog, compare, reduced_ptp_device_version, validate_connection, Annotation,
-    AnnotationSource, Answer, FirmwareSource, Measurement, Phase, Plan, Run, RunEnd, Shape, Status,
-    Target, TargetKind, CATALOG_JSON,
+    AnnotationSource, Answer, FirmwareSource, Framing, Measurement, Phase, Plan, Run, RunEnd,
+    Shape, Status, Target, TargetKind, CATALOG_JSON,
 };
 use camera_initiator::{NativePtpTransport, TraceWriter, TransportConfig};
 use camera_protocol_ffi::PtpStreamingTransport;
@@ -136,6 +136,9 @@ pub(super) async fn run(cli: &Cli, command: &ExperimentCommand) -> Result<()> {
 async fn capture(cli: &Cli, args: &CaptureArgs) -> Result<()> {
     require_run_id(&cli.run_id)?;
     let plan = catalog().plan(&args.plan_id)?;
+    if plan.ceremony.framing == Framing::Transaction {
+        bail!("use the daemon-attached session with run_initiator_action_txn for this plan");
+    }
     if plan.connection != "wireless-tether" {
         bail!("the CLI can open only the wireless tether experiment; use a retained App session or USB inventory for this plan");
     }
@@ -557,6 +560,35 @@ fn write_json(mut output: impl Write, value: &impl Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_cli_routes_daemon_attachment_to_the_transaction_session() {
+        use clap::Parser;
+
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("run");
+        let cli = Cli::try_parse_from([
+            "camera-initiator",
+            "--run-id",
+            "daemon-fixture",
+            "experiment",
+            "run",
+            "fujifilm-usb-passthrough-device-info-v1",
+            "--target",
+            "camera",
+            "--confirm-mode",
+            "image-transfer",
+            "--output-dir",
+            output.to_str().unwrap(),
+        ])
+        .unwrap();
+        let super::super::Command::Experiment { command } = &cli.command else {
+            panic!("expected an experiment command");
+        };
+        let error = run(&cli, command).await.unwrap_err().to_string();
+        assert!(error.contains("daemon-attached session with run_initiator_action_txn"));
+        assert!(!output.exists());
+    }
 
     #[test]
     fn checks_the_native_simulator_manifest_firmware_declaration() {
