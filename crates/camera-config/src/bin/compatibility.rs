@@ -524,6 +524,9 @@ mod tests {
             xa7_models[0]["manifest"],
             "packages/camera-config-data/fuji/xa7/xa7.yaml"
         );
+        assert!(rows.iter().all(|row| {
+            row["model"] != "X-A7" || (row["firmware"].is_null() && row["status"] == "declared")
+        }));
         for (mode, capability) in [
             ("photo-viewer", "image-browsing"),
             ("photo-viewer", "image-transfer"),

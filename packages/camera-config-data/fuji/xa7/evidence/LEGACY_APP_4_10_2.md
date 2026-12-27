@@ -373,3 +373,7 @@ Live runs on an X-A7 (`DeviceInfo` version `1.32`) over `legacy-app`
   4.10.2 writes `0x0002000c` verbatim.
 - After a completed Wi-Fi session closes cleanly, the camera returns to
   shooting mode and stops BLE advertising until re-woken.
+
+The report in #646 also records a BLE firmware revision string of `1.33`.
+The inventory leaves firmware unspecified because the PTP and BLE readouts
+differ.
