@@ -6,10 +6,12 @@ use std::{
     process::ExitCode,
 };
 
+use camera_config::index::ManufacturerIndex;
 use camera_config::{ActionVerb, CameraManifest, ConfigStore, Connection};
 use serde::{Deserialize, Serialize};
 
-const INDEX: &str = "packages/camera-config-data/camera-compatibility-sources.yaml";
+const DATA: &str = "packages/camera-config-data";
+const SELECTIONS: &str = "packages/camera-config-data/camera-compatibility-sources.yaml";
 const SNAPSHOT: &str = "packages/camera-config-data/camera-compatibility-v1.json";
 
 #[derive(Deserialize)]
@@ -17,16 +19,34 @@ const SNAPSHOT: &str = "packages/camera-config-data/camera-compatibility-v1.json
 struct ManifestSelection {
     manifest: String,
     firmware_overlay: Option<String>,
-    expected_camera: ExpectedCamera,
+    expected_camera: ModelIdentity,
     entries: Vec<Selection>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
-struct ExpectedCamera {
+struct ModelIdentity {
     manufacturer: String,
     model: String,
     firmware: Option<String>,
+}
+
+impl From<&CameraManifest> for ModelIdentity {
+    fn from(manifest: &CameraManifest) -> Self {
+        let camera = &manifest.camera;
+        Self {
+            manufacturer: camera.manufacturer.clone(),
+            model: camera.model.clone(),
+            firmware: (!camera.firmware.is_empty()).then(|| camera.firmware.clone()),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Model {
+    #[serde(flatten)]
+    identity: ModelIdentity,
+    manifest: String,
 }
 
 #[derive(Deserialize)]
@@ -101,6 +121,7 @@ enum SourceKind {
 #[derive(Serialize)]
 struct Inventory {
     schema: &'static str,
+    models: Vec<Model>,
     entries: Vec<Entry>,
 }
 
@@ -143,8 +164,9 @@ fn run() -> Result<(), Box<dyn Error>> {
 
 fn render(root: &Path) -> Result<String, Box<dyn Error>> {
     let root = root.canonicalize()?;
-    let index_text = fs::read_to_string(root.join(INDEX))?;
-    let selections: Vec<ManifestSelection> = serde_yaml::from_str(&index_text)?;
+    let mut models = indexed_models(&root)?;
+    let selections_text = fs::read_to_string(root.join(SELECTIONS))?;
+    let selections: Vec<ManifestSelection> = serde_yaml::from_str(&selections_text)?;
     let mut entries = BTreeMap::new();
     for selected in selections {
         let base = fs::read_to_string(repository_file(&root, &selected.manifest, &["yaml"])?)?;
@@ -155,20 +177,31 @@ fn render(root: &Path) -> Result<String, Box<dyn Error>> {
             CameraManifest::from_yaml(&base)?
         };
         manifest.require_supported_schema()?;
-        let identity = &manifest.camera;
-        let firmware = (!identity.firmware.is_empty()).then_some(identity.firmware.as_str());
+        let identity = ModelIdentity::from(&manifest);
         let expected = &selected.expected_camera;
-        if identity.manufacturer != expected.manufacturer
-            || identity.model != expected.model
-            || firmware != expected.firmware.as_deref()
-        {
+        if &identity != expected {
             // An updated manifest must not silently carry forward earlier hardware evidence.
             return Err(format!(
-                "{} resolves to {:?} {:?} firmware {firmware:?}, expected {expected:?}",
-                selected.manifest, identity.manufacturer, identity.model
+                "{} resolves to {:?} {:?} firmware {:?}, expected {expected:?}",
+                selected.manifest, identity.manufacturer, identity.model, identity.firmware
             )
             .into());
         }
+        if !models.keys().any(|model| {
+            model.manufacturer == identity.manufacturer && model.model == identity.model
+        }) {
+            return Err(format!(
+                "reviewed camera is missing from manufacturer indexes: {identity:?}"
+            )
+            .into());
+        }
+        models.entry(identity).or_insert_with(|| {
+            selected
+                .firmware_overlay
+                .as_ref()
+                .unwrap_or(&selected.manifest)
+                .clone()
+        });
         let store = ConfigStore::new(manifest);
         let declared_connections = store.connections_available();
         for row in selected.entries {
@@ -230,6 +263,10 @@ fn render(root: &Path) -> Result<String, Box<dyn Error>> {
     }
     let inventory = Inventory {
         schema: "camera-compatibility/v1",
+        models: models
+            .into_iter()
+            .map(|(identity, manifest)| Model { identity, manifest })
+            .collect(),
         entries: entries
             .into_iter()
             .map(|(scope, (status, sources))| Entry {
@@ -240,6 +277,48 @@ fn render(root: &Path) -> Result<String, Box<dyn Error>> {
             .collect(),
     };
     Ok(serde_json::to_string_pretty(&inventory)? + "\n")
+}
+
+fn indexed_models(root: &Path) -> Result<BTreeMap<ModelIdentity, String>, Box<dyn Error>> {
+    let mut models = BTreeMap::new();
+    for directory in fs::read_dir(root.join(DATA))? {
+        let directory = directory?;
+        if !directory.file_type()?.is_dir() || !directory.path().join("index.yaml").try_exists()? {
+            continue;
+        }
+        let name = directory
+            .file_name()
+            .into_string()
+            .map_err(|name| format!("manufacturer directory is not valid UTF-8: {name:?}"))?;
+        let directory = format!("{DATA}/{name}");
+        let path = repository_file(root, &format!("{directory}/index.yaml"), &["yaml"])?;
+        let index: ManufacturerIndex = serde_yaml::from_str(&fs::read_to_string(path)?)?;
+        for model in index.models.into_iter().filter(|model| !model.fallback) {
+            let relative = model
+                .manifest
+                .to_str()
+                .ok_or("manifest path is not valid UTF-8")?;
+            let path = format!("{directory}/{relative}");
+            let yaml = fs::read_to_string(repository_file(root, &path, &["yaml"])?)?;
+            let manifest = CameraManifest::from_yaml(&yaml)?;
+            manifest.require_supported_schema()?;
+            let identity = ModelIdentity::from(&manifest);
+            if identity.manufacturer != index.manufacturer || identity.model.is_empty() {
+                return Err(format!(
+                    "{path} has invalid model identity {identity:?} for index manufacturer {:?}",
+                    index.manufacturer
+                )
+                .into());
+            }
+            if models.insert(identity, path.clone()).is_some() {
+                return Err(format!("duplicate indexed camera and firmware: {path}").into());
+            }
+        }
+    }
+    if models.is_empty() {
+        return Err("manufacturer indexes declare no real cameras".into());
+    }
+    Ok(models)
 }
 
 fn repository_file(
@@ -322,6 +401,8 @@ mod tests {
 
     use super::*;
 
+    const TEST_MANIFEST: &str = "packages/camera-config-data/example/camera.yaml";
+
     #[test]
     fn checked_in_snapshot_matches_generation() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -331,7 +412,40 @@ mod tests {
         let snapshot: Value = serde_json::from_str(&generated).unwrap();
         let rows = snapshot["entries"].as_array().unwrap();
         assert_eq!(snapshot["schema"], "camera-compatibility/v1");
-        assert_eq!(rows.len(), 10);
+        let models = snapshot["models"].as_array().unwrap();
+        assert!(models.iter().any(|row| {
+            row["model"] == "GFX100 II"
+                && row["firmware"] == "2.30"
+                && row["manifest"] == "packages/camera-config-data/fuji/gfx100ii/gfx100ii.yaml"
+        }));
+        assert!(models.iter().any(|row| {
+            row["model"] == "GFX100 II"
+                && row["firmware"] == "2.40"
+                && row["manifest"] == "packages/camera-config-data/fuji/gfx100ii/fw2.40.yaml"
+        }));
+        assert!(models.iter().any(|row| {
+            row["model"] == "X-A7"
+                && row["firmware"].is_null()
+                && row["manifest"] == "packages/camera-config-data/fuji/xa7/xa7.yaml"
+        }));
+        for (mode, capability) in [
+            ("photo-viewer", "image-browsing"),
+            ("photo-viewer", "image-transfer"),
+            ("remote-shooting", "live-view"),
+        ] {
+            let xa7 = rows
+                .iter()
+                .find(|row| {
+                    row["model"] == "X-A7"
+                        && row["connection"] == "legacy-app"
+                        && row["mode"] == mode
+                        && row["capability"] == capability
+                })
+                .unwrap();
+            assert!(xa7["firmware"].is_null());
+            assert_eq!(xa7["status"], "declared");
+            assert_eq!(xa7["sources"].as_array().unwrap().len(), 1);
+        }
         let fw240: Vec<_> = rows
             .iter()
             .filter(|row| row["firmware"] == "2.40")
@@ -368,16 +482,22 @@ mod tests {
         let firmware = firmware
             .map(|firmware| format!(", firmware: '{firmware}'"))
             .unwrap_or_default();
-        fs::create_dir_all(root.path().join("packages/camera-config-data")).unwrap();
+        let example = root.path().join(DATA).join("example");
+        fs::create_dir_all(&example).unwrap();
         fs::write(
-            root.path().join(INDEX),
+            example.join("index.yaml"),
+            "manufacturer: Example\nmodels:\n  - { id: test, displayName: Test, manifest: camera.yaml }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join(SELECTIONS),
             format!(
-                "- manifest: camera.yaml\n  expected-camera: {{ manufacturer: Example, model: Test{firmware} }}\n{entries}"
+                "- manifest: {TEST_MANIFEST}\n  expected-camera: {{ manufacturer: Example, model: Test{firmware} }}\n{entries}"
             ),
         )
         .unwrap();
         fs::write(
-            root.path().join("camera.yaml"),
+            root.path().join(TEST_MANIFEST),
             format!(
                 "
 schema: camera-config/v1
@@ -392,6 +512,45 @@ connections:
     }
 
     #[test]
+    fn discovers_new_indexed_body_without_reviewed_capabilities() {
+        let root = fixture("  entries: []\n", None);
+        let vendor = root.path().join(DATA).join("new-vendor");
+        fs::create_dir(&vendor).unwrap();
+        fs::write(
+            vendor.join("index.yaml"),
+            r#"
+manufacturer: Another vendor
+models:
+  - { id: new, displayName: New body, manifest: body.yaml }
+  - { id: generic, displayName: Generic, manifest: generic.yaml, fallback: true }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            vendor.join("body.yaml"),
+            "schema: camera-config/v1\ncamera: { manufacturer: Another vendor, model: New body }\n",
+        )
+        .unwrap();
+        fs::write(
+            vendor.join("generic.yaml"),
+            "schema: camera-config/v1\ncamera: { manufacturer: Another vendor, model: Generic }\n",
+        )
+        .unwrap();
+        let snapshot: Value = serde_json::from_str(&render(root.path()).unwrap()).unwrap();
+        assert_eq!(
+            snapshot["models"][0],
+            serde_json::json!({
+                "manufacturer": "Another vendor",
+                "model": "New body",
+                "firmware": null,
+                "manifest": format!("{DATA}/new-vendor/body.yaml"),
+            })
+        );
+        assert_eq!(snapshot["models"].as_array().unwrap().len(), 2);
+        assert!(snapshot["entries"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
     fn unscoped_firmware_stays_null_and_manifest_only_stays_declared() {
         let root = fixture(
             "  entries: [{ connection: web, capability: http-transport }]\n",
@@ -402,7 +561,7 @@ connections:
         assert!(entry["firmware"].is_null());
         assert!(entry["mode"].is_null());
         assert_eq!(entry["status"], "declared");
-        assert_eq!(entry["sources"][0]["path"], "camera.yaml");
+        assert_eq!(entry["sources"][0]["path"], TEST_MANIFEST);
     }
 
     #[test]
@@ -412,7 +571,10 @@ connections:
             None,
         );
         let error = render(root.path()).unwrap_err().to_string();
-        assert!(error.contains("is absent from camera.yaml"), "{error}");
+        assert!(
+            error.contains(&format!("is absent from {TEST_MANIFEST}")),
+            "{error}"
+        );
     }
 
     #[test]
@@ -426,7 +588,7 @@ connections:
             "Evidence for firmware 1.00",
         )
         .unwrap();
-        let path = root.path().join("camera.yaml");
+        let path = root.path().join(TEST_MANIFEST);
         let manifest = fs::read_to_string(&path)
             .unwrap()
             .replace("firmware: '1.00'", "firmware: '2.00'");
@@ -444,12 +606,12 @@ connections:
             "  entries: [{ connection: web, capability: http-transport, evidence: [{ kind: experiment, path: observed.md, firmware: '1.00' }] }]\n",
             Some("1.00"),
         );
-        let index_path = root.path().join(INDEX);
+        let index_path = root.path().join(SELECTIONS);
         let index = fs::read_to_string(&index_path)
             .unwrap()
             .replace(
-                "- manifest: camera.yaml\n",
-                "- manifest: camera.yaml\n  firmware-overlay: overlay.yaml\n",
+                &format!("- manifest: {TEST_MANIFEST}\n"),
+                &format!("- manifest: {TEST_MANIFEST}\n  firmware-overlay: overlay.yaml\n"),
             )
             .replace(
                 "model: Test, firmware: '1.00' }",
