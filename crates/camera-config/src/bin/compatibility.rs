@@ -17,7 +17,16 @@ const SNAPSHOT: &str = "packages/camera-config-data/camera-compatibility-v1.json
 struct ManifestSelection {
     manifest: String,
     firmware_overlay: Option<String>,
+    expected_camera: ExpectedCamera,
     entries: Vec<Selection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedCamera {
+    manufacturer: String,
+    model: String,
+    firmware: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -27,7 +36,15 @@ struct Selection {
     mode: Option<String>,
     capability: Capability,
     #[serde(default)]
-    evidence: Vec<Source>,
+    evidence: Vec<HardwareEvidence>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HardwareEvidence {
+    kind: SourceKind,
+    path: String,
+    firmware: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -138,6 +155,20 @@ fn render(root: &Path) -> Result<String, Box<dyn Error>> {
             CameraManifest::from_yaml(&base)?
         };
         manifest.require_supported_schema()?;
+        let identity = &manifest.camera;
+        let firmware = (!identity.firmware.is_empty()).then_some(identity.firmware.as_str());
+        let expected = &selected.expected_camera;
+        if identity.manufacturer != expected.manufacturer
+            || identity.model != expected.model
+            || firmware != expected.firmware.as_deref()
+        {
+            // An updated manifest must not silently carry forward earlier hardware evidence.
+            return Err(format!(
+                "{} resolves to {:?} {:?} firmware {firmware:?}, expected {expected:?}",
+                selected.manifest, identity.manufacturer, identity.model
+            )
+            .into());
+        }
         let store = ConfigStore::new(manifest);
         let declared_connections = store.connections_available();
         for row in selected.entries {
@@ -172,12 +203,22 @@ fn render(root: &Path) -> Result<String, Box<dyn Error>> {
             } else {
                 Status::Observed
             };
-            for source in row.evidence {
-                if source.kind == SourceKind::Manifest {
+            for evidence in row.evidence {
+                if evidence.kind == SourceKind::Manifest {
                     return Err(format!("hardware evidence required for {:?}", scope).into());
                 }
-                repository_file(&root, &source.path, &["md", "jsonl"])?;
-                sources.push(source);
+                if scope.firmware.as_deref() != Some(evidence.firmware.as_str()) {
+                    return Err(format!(
+                        "evidence {} records firmware {:?}, but the selected scope has firmware {:?}",
+                        evidence.path, evidence.firmware, scope.firmware
+                    )
+                    .into());
+                }
+                repository_file(&root, &evidence.path, &["md", "jsonl"])?;
+                sources.push(Source {
+                    kind: evidence.kind,
+                    path: evidence.path,
+                });
             }
             // Sort sources and scopes to keep the snapshot independent of input order.
             sources.sort();
@@ -309,20 +350,42 @@ mod tests {
         assert_eq!(object_read["firmware"], "2.30");
         assert!(object_read["mode"].is_null());
         assert_eq!(object_read["status"], "observed");
+        for capability in ["live-view", "remote-shutter"] {
+            let pcss_stills = rows
+                .iter()
+                .find(|row| {
+                    row["connection"] == "wireless-tether"
+                        && row["mode"] == "shooting/stills"
+                        && row["capability"] == capability
+                })
+                .unwrap();
+            assert_eq!(pcss_stills["status"], "declared");
+        }
     }
 
-    fn fixture(index: &str) -> tempfile::TempDir {
+    fn fixture(entries: &str, firmware: Option<&str>) -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
+        let firmware = firmware
+            .map(|firmware| format!(", firmware: '{firmware}'"))
+            .unwrap_or_default();
         fs::create_dir_all(root.path().join("packages/camera-config-data")).unwrap();
-        fs::write(root.path().join(INDEX), index).unwrap();
+        fs::write(
+            root.path().join(INDEX),
+            format!(
+                "- manifest: camera.yaml\n  expected-camera: {{ manufacturer: Example, model: Test{firmware} }}\n{entries}"
+            ),
+        )
+        .unwrap();
         fs::write(
             root.path().join("camera.yaml"),
-            r#"
+            format!(
+                "
 schema: camera-config/v1
-camera: { manufacturer: Example, model: Test }
+camera: {{ manufacturer: Example, model: Test{firmware} }}
 connections:
-  web: { transport: { scheme: http } }
-"#,
+  web: {{ transport: {{ scheme: http }} }}
+"
+            ),
         )
         .unwrap();
         root
@@ -331,7 +394,8 @@ connections:
     #[test]
     fn unscoped_firmware_stays_null_and_manifest_only_stays_declared() {
         let root = fixture(
-            "- manifest: camera.yaml\n  entries: [{ connection: web, capability: http-transport }]\n",
+            "  entries: [{ connection: web, capability: http-transport }]\n",
+            None,
         );
         let json: Value = serde_json::from_str(&render(root.path()).unwrap()).unwrap();
         let entry = &json["entries"][0];
@@ -344,21 +408,82 @@ connections:
     #[test]
     fn unsupported_scope_fails_generation() {
         let root = fixture(
-            "- manifest: camera.yaml\n  entries: [{ connection: web, capability: https-transport }]\n",
+            "  entries: [{ connection: web, capability: https-transport }]\n",
+            None,
         );
         let error = render(root.path()).unwrap_err().to_string();
         assert!(error.contains("is absent from camera.yaml"), "{error}");
     }
 
     #[test]
+    fn changed_body_firmware_cannot_inherit_evidence() {
+        let root = fixture(
+            "  entries: [{ connection: web, capability: http-transport, evidence: [{ kind: experiment, path: observed.md, firmware: '1.00' }] }]\n",
+            Some("1.00"),
+        );
+        fs::write(
+            root.path().join("observed.md"),
+            "Evidence for firmware 1.00",
+        )
+        .unwrap();
+        let path = root.path().join("camera.yaml");
+        let manifest = fs::read_to_string(&path)
+            .unwrap()
+            .replace("firmware: '1.00'", "firmware: '2.00'");
+        fs::write(path, manifest).unwrap();
+        let error = render(root.path()).unwrap_err().to_string();
+        assert!(
+            error.contains("firmware Some(\"2.00\"), expected"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn earlier_firmware_evidence_cannot_qualify_an_overlay() {
+        let root = fixture(
+            "  entries: [{ connection: web, capability: http-transport, evidence: [{ kind: experiment, path: observed.md, firmware: '1.00' }] }]\n",
+            Some("1.00"),
+        );
+        let index_path = root.path().join(INDEX);
+        let index = fs::read_to_string(&index_path)
+            .unwrap()
+            .replace(
+                "- manifest: camera.yaml\n",
+                "- manifest: camera.yaml\n  firmware-overlay: overlay.yaml\n",
+            )
+            .replace(
+                "model: Test, firmware: '1.00' }",
+                "model: Test, firmware: '2.00' }",
+            );
+        fs::write(index_path, index).unwrap();
+        fs::write(
+            root.path().join("overlay.yaml"),
+            "schema: camera-config/v1\ncamera: { firmware: '2.00' }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("observed.md"),
+            "Evidence for firmware 1.00",
+        )
+        .unwrap();
+        let error = render(root.path()).unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "records firmware \"1.00\", but the selected scope has firmware Some(\"2.00\")"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn duplicate_scope_fails_generation() {
         let root = fixture(
             r#"
-- manifest: camera.yaml
   entries:
     - { connection: web, capability: http-transport }
     - { connection: web, capability: http-transport }
 "#,
+            None,
         );
         assert!(render(root.path())
             .unwrap_err()
@@ -370,12 +495,12 @@ connections:
     fn invalid_evidence_path_fails_generation() {
         let root = fixture(
             r#"
-- manifest: camera.yaml
   entries:
     - connection: web
       capability: http-transport
-      evidence: [{ kind: experiment, path: ../outside.md }]
+      evidence: [{ kind: experiment, path: ../outside.md, firmware: '1.00' }]
 "#,
+            Some("1.00"),
         );
         assert!(render(root.path())
             .unwrap_err()

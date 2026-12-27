@@ -118,15 +118,11 @@
       "connection": "wireless-tether",
       "mode": "shooting/stills",
       "capability": "live-view",
-      "status": "observed",
+      "status": "declared",
       "sources": [
         {
           "kind": "manifest",
           "path": "packages/camera-config-data/fuji/gfx100ii/gfx100ii.consolidated.yaml"
-        },
-        {
-          "kind": "wire-capture",
-          "path": "packages/camera-config-data/fuji/gfx100ii/evidence/PCSS_SHOOT_DOWNLOAD_OBSERVATIONS.md"
         }
       ]
     },
@@ -137,15 +133,11 @@
       "connection": "wireless-tether",
       "mode": "shooting/stills",
       "capability": "remote-shutter",
-      "status": "observed",
+      "status": "declared",
       "sources": [
         {
           "kind": "manifest",
           "path": "packages/camera-config-data/fuji/gfx100ii/gfx100ii.consolidated.yaml"
-        },
-        {
-          "kind": "wire-capture",
-          "path": "packages/camera-config-data/fuji/gfx100ii/evidence/PCSS_SHOOT_DOWNLOAD_OBSERVATIONS.md"
         }
       ]
     },

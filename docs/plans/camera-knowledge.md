@@ -110,11 +110,19 @@ cargo run --quiet -p camera-config --bin camera-compatibility -- --check
 ```
 
 The input file groups reviewed rows by their base manifest and optional firmware
-overlay. Each declared row must match the corresponding manifest fields after
-the overlay is applied. To publish an observed row, list the reduced public
-hardware evidence supporting it for human review. The generator checks that
-these sources resolve to repository files. It has no parser for the descriptive
-evidence and does not automatically widen rows based on additional manifests.
+overlay. It pins the reviewed manufacturer, model, and firmware so a manifest
+update cannot silently widen existing claims. Each declared row must match
+the corresponding manifest fields after the overlay is applied. For observed
+rows, list the reduced public hardware evidence and record the firmware that
+each source establishes. The generator checks that the source is a repository
+file and that its recorded firmware matches the scope. Human review checks
+the claim against the source, including mode and connection.
+
+The GFX100 II PCSS capture records shutter and live-view traffic without
+identifying the active camera mode. The inventory therefore uses manifest
+declarations for those two stills-mode rows. The operations remain documented
+in the capture summary.
+[PCSS shoot and download observations](../../packages/camera-config-data/fuji/gfx100ii/evidence/PCSS_SHOOT_DOWNLOAD_OBSERVATIONS.md)
 
 ## Delivery sequence
 
@@ -128,7 +136,6 @@ evidence and does not automatically widen rows based on additional manifests.
 
 ## Execution
 
-The protocol implementer owns the public plan and inventory. The orchestrator
-owns the consumer integration and application roadmap. Review precedes
-publication, with follow-up work tracked in the public capability mapping
-issue.
+The public issue tracks the implementation sequence and evidence needed for
+follow-up work.
+[Camera capability mapping](https://github.com/epsalmond/ptpsim/issues/683)
