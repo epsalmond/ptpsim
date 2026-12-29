@@ -5951,6 +5951,7 @@ properties: {}
         };
         let reply = Reply::DataStream {
             source: ByteSource::FileRange {
+                root: None,
                 path: missing,
                 offset: 0,
                 len: 32,
