@@ -901,9 +901,11 @@ keeps the happy path. The source is per-step manifest data, so poll-only
 connections simply keep authoring `{ poll: }` and the engine needs no branch.
 
 **GFX100 II status.** The GFX100 II `app` profile authors `0x9026` with
-`emits: ["0xc005"]` and uses `{ event: { code: "0xc005", thenPoll: "0xd209" } }`
-in `autofocusLock`. Confirming `0xC005` parameter meanings and `apState` values
-against a rig capture remains tracked in #52.
+`emits: ["0xc005"]` and uses `{ event: { code: "0xc005", thenPoll: "0xd212" } }`
+in `autofocusLock`: polling the `0xD212` record stream refreshes and carries
+member `0xD209`, whereas direct `GetDevicePropValue(0xD209)` stays stale on
+firmware 2.51 until `0xD212` is read. Confirming `0xC005` parameter meanings
+and `apState` values against a rig capture remains tracked in #52.
 
 ### 11.17 Nikon LSS named primitives
 
