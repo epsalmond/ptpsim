@@ -1049,8 +1049,15 @@ phases.
 The simulator enforces catalog availability before it dispatches an
 operation: connection, mode, `kind`, and `requires` all resolve first, and a
 refused operation answers `OperationNotSupported` (a failed `requires`
-prerequisite answers `GeneralError`). Three bootstrap operations are exempt:
-`OpenSession`, `CloseSession`, and `GetDeviceInfo`. The mode axis engages
+prerequisite answers `GeneralError`). An operation may also declare
+`modesByConnection`, a map from connection id to mode-path list. When present
+for the queried connection, that list replaces `modes` on that connection
+(still prefix-matched, empty means all modes), so one shared opcode can be
+stills-only on one connection and stills-plus-video on another. Each key in
+`modesByConnection` must name a declared connection, appear in `connections`
+when `connections` is non-empty, and contain only non-empty mode paths. Three
+bootstrap operations are exempt: `OpenSession`, `CloseSession`, and
+`GetDeviceInfo`. The mode axis engages
 only once a mode is detected; a session with no detected mode gates on
 connection, kind, and `requires` alone, because some transports never flip a
 mode selector (PCSS enters transfer implicitly). The three property-access
@@ -2040,7 +2047,10 @@ Each connection action has one stable id, shared parameters, triggers, evidence,
 and explicit role bindings. `initiator` contains runtime parameters, PTP steps,
 and semantic activities. Optional `responder` contains runtime parameters and
 one closed simulator mutation or replay primitive. Triggers are declarations;
-neither role executes them implicitly.
+neither role executes them implicitly. Movie recording uses the closed verbs
+`startRecording` (`ActionVerb::StartRecording`) and `stopRecording`
+(`ActionVerb::StopRecording`), which resolve to connection-specific recipes and
+cross the FFI unchanged.
 
 Initiator parameter declarations normalize to `{ name, kind, required }`.
 Existing bare names remain valid shorthand for `{ name: <bare-name>, kind:
@@ -2925,10 +2935,13 @@ observed property values. The simulator runs detection after every accepted
 modes:
   shooting/stills:
     detect: { prop: "0xdf01", eq: 0x16 }
+    detectByConnection:
+      wireless-tether: { prop: "0xd037", eq: 1 }
     phase: liveView
   shooting/video:
-    detect: { all: [ { prop: "0xdf01", eq: 0x16 }, { prop: "0xd246", eq: 1 } ] }
-    detectConnections: [app]
+    detectByConnection:
+      app: { all: [ { prop: "0xdf01", eq: 0x16 }, { prop: "0xd246", eq: 1 } ] }
+      wireless-tether: { prop: "0xd037", eq: 257 }
     phase: liveView
 ```
 
@@ -2937,24 +2950,30 @@ modes:
 optional `mask`), and `all`, `any`, and `not` combine leaves. A leaf over a
 property that has not been observed is false, so `not` of that leaf is true.
 `detectConnections` lists the connection ids on which `detect` applies. An
-empty or absent list means every connection.
+empty or absent list means every connection. `detectByConnection` maps
+individual connection ids to connection-specific predicates when two
+connections detect the same mode through different properties.
 
-**Selection.** Detection considers only modes whose `detect` applies on the
-session's connection and holds over the observed values. A mode with a
-non-empty `detectConnections` outranks a mode without one. Within the same
-rank, the first mode path in byte order wins. A scoped mode is therefore
-chosen only on a positive match. When its predicate fails, including when one
-of its properties was never observed, detection falls back to the unscoped
-modes. A scoped predicate is never evaluated on another connection, so other
-connections keep their detection by construction. When two scoped modes match
-on one connection, path order decides without a warning.
+**Selection.** Detection first checks connection-scoped predicates for the
+session's connection (`detectByConnection[connection]`, or `detect` when
+`detectConnections` includes `connection`). If no scoped predicate holds,
+detection falls back to modes with an unscoped `detect` (empty
+`detectConnections`). Within each rank, the first mode path in byte order wins.
+A scoped mode is therefore chosen only on a positive match. When its predicate
+fails, including when one of its properties was never observed, detection falls
+back to the unscoped modes. A scoped predicate is never evaluated on another
+connection, so other connections keep their detection by construction. When two
+scoped modes match on one connection, path order decides without a warning.
 
 **Load-time contract errors.** The manifest fails to load when:
 
 - a mode declares `detectConnections` without `detect`;
-- a `detectConnections` entry names no declared connection;
-- a `detectConnections` entry names a connection whose non-empty `modes` list
-  does not contain the mode's exact path.
+- a `detectConnections` or `detectByConnection` entry names no declared
+  connection;
+- a `detectConnections` or `detectByConnection` entry names a connection whose
+  non-empty `modes` list does not contain the mode's exact path;
+- a connection id appears in both `detectConnections` and `detectByConnection`
+  on the same mode.
 
 **Phase.** A transition between two modes that declare the same `phase` keeps
 the current phase and live-view lifecycle (§11.18). A selector write that moves
@@ -2962,7 +2981,8 @@ a live-view session from one sibling mode to another therefore leaves
 streaming running.
 
 **Operation scope.** Detection only selects the mode. Which operations a mode
-accepts is still the operation row's `modes` list (§11.18). When a new mode is
+accepts is still the operation row's `modes` list, or `modesByConnection[connection]`
+when that connection overrides `modes` (§11.18). When a new mode is
 split from an existing one, each operation row on that connection must say
 whether it applies in the new mode. The convention for recording that choice
 is structural:

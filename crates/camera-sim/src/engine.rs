@@ -2735,7 +2735,9 @@ impl Engine {
         if !params.is_empty() {
             return Self::err(tid, resp::INVALID_PARAMETER);
         }
-        if self.state.active_mode.is_none() && !opdef.modes.is_empty() {
+        if self.state.active_mode.is_none()
+            && !opdef.modes_for_connection(&self.connection).is_empty()
+        {
             return Self::ok(tid);
         }
         let Some(records) = opdef.property_descriptor_list.as_ref().and_then(|list| {

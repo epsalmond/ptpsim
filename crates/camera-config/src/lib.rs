@@ -472,6 +472,7 @@ impl CameraManifest {
         }
         for (code, operation) in &self.operations {
             require_valid_operation_handler(self, operation, code)?;
+            require_valid_operation_modes_by_connection(self, operation, code)?;
         }
         for (name, state) in &self.states {
             require_valid_simulator_state(self, state, name)?;
@@ -883,19 +884,42 @@ fn require_valid_media(manifest: &CameraManifest) -> Result<(), ManifestError> {
 
 /// A mode's `detectConnections` list must sit beside a `detect` predicate and
 /// name declared connections that can be in the mode (MANIFEST_SCHEMA §11.34).
-/// A connection with an empty `modes` list does not restrict its modes.
+/// `detectByConnection` entries follow the same connection and mode checks and
+/// must not duplicate a connection from `detectConnections`. A connection with
+/// an empty `modes` list does not restrict its modes.
 fn require_valid_mode_detection(manifest: &CameraManifest) -> Result<(), ManifestError> {
     for (path, mode) in &manifest.modes {
-        if mode.detect_connections.is_empty() {
-            continue;
+        if !mode.detect_connections.is_empty() {
+            let invalid = |detail: String| {
+                ManifestError::Contract(format!("modes.{path}.detectConnections {detail}"))
+            };
+            if mode.detect.is_none() {
+                return Err(invalid("requires a detect predicate".into()));
+            }
+            for id in &mode.detect_connections {
+                let Some(connection) = manifest.connections.get(id) else {
+                    return Err(invalid(format!("names undeclared connection '{id}'")));
+                };
+                if !connection.modes.is_empty() && !connection.modes.contains(path) {
+                    return Err(invalid(format!(
+                        "names connection '{id}', whose modes list does not contain '{path}'"
+                    )));
+                }
+            }
         }
-        let invalid = |detail: String| {
-            ManifestError::Contract(format!("modes.{path}.detectConnections {detail}"))
-        };
-        if mode.detect.is_none() {
-            return Err(invalid("requires a detect predicate".into()));
-        }
-        for id in &mode.detect_connections {
+        for id in mode.detect_by_connection.keys() {
+            let invalid = |detail: String| {
+                ManifestError::Contract(format!("modes.{path}.detectByConnection {detail}"))
+            };
+            if mode
+                .detect_connections
+                .iter()
+                .any(|existing| existing == id)
+            {
+                return Err(invalid(format!(
+                    "duplicates connection '{id}' from detectConnections"
+                )));
+            }
             let Some(connection) = manifest.connections.get(id) else {
                 return Err(invalid(format!("names undeclared connection '{id}'")));
             };
@@ -904,6 +928,40 @@ fn require_valid_mode_detection(manifest: &CameraManifest) -> Result<(), Manifes
                     "names connection '{id}', whose modes list does not contain '{path}'"
                 )));
             }
+        }
+    }
+    Ok(())
+}
+
+/// An operation's `modesByConnection` entries must name declared connections
+/// permitted by `connections`, and list only non-empty mode paths
+/// (MANIFEST_SCHEMA §11.18).
+fn require_valid_operation_modes_by_connection(
+    manifest: &CameraManifest,
+    operation: &Operation,
+    code: &str,
+) -> Result<(), ManifestError> {
+    for (id, modes) in &operation.modes_by_connection {
+        let invalid = |detail: String| {
+            ManifestError::Contract(format!("operations.{code}.modesByConnection {detail}"))
+        };
+        if !manifest.connections.contains_key(id) {
+            return Err(invalid(format!("names undeclared connection '{id}'")));
+        }
+        if !operation.connections.is_empty()
+            && !operation
+                .connections
+                .iter()
+                .any(|candidate| candidate == id)
+        {
+            return Err(invalid(format!(
+                "names connection '{id}', which is not in operations.{code}.connections"
+            )));
+        }
+        if modes.iter().any(|mode| mode.trim().is_empty()) {
+            return Err(invalid(format!(
+                "for connection '{id}' contains an empty mode path"
+            )));
         }
     }
     Ok(())
@@ -940,7 +998,7 @@ fn require_valid_postview(
                     op.kind == OperationKind::Executable
                         && (op.connections.is_empty()
                             || op.connections.iter().any(|id| id == connection_id))
-                        && query::mode_matches(&op.modes, &spec.mode)
+                        && query::mode_matches(op.modes_for_connection(connection_id), &spec.mode)
                 })
         })
     {
@@ -3532,6 +3590,131 @@ modes:
             .detect_connections
             .is_empty());
         assert_eq!(yaml.matches("detectConnections").count(), 1, "{yaml}");
+    }
+
+    #[test]
+    fn detect_by_connection_validates_connections_modes_and_duplicates() {
+        let undeclared = mode_detection_error(
+            r#"detectByConnection: { tether: { prop: "0xd246", eq: 1 } }"#,
+            "[shooting/stills, shooting/video]",
+        );
+        assert!(
+            undeclared.contains(
+                "modes.shooting/video.detectByConnection names undeclared connection 'tether'"
+            ),
+            "got: {undeclared}"
+        );
+
+        let missing_mode = mode_detection_error(
+            r#"detectByConnection: { app: { prop: "0xd246", eq: 1 } }"#,
+            "[shooting/stills]",
+        );
+        assert!(
+            missing_mode.contains(
+                "modes.shooting/video.detectByConnection names connection 'app', whose modes list does not contain 'shooting/video'"
+            ),
+            "got: {missing_mode}"
+        );
+
+        let duplicate = mode_detection_error(
+            r#"detect: { prop: "0xd246", eq: 1 }, detectConnections: [app], detectByConnection: { app: { prop: "0xd246", eq: 1 } }"#,
+            "[shooting/stills, shooting/video]",
+        );
+        assert!(
+            duplicate.contains(
+                "modes.shooting/video.detectByConnection duplicates connection 'app' from detectConnections"
+            ),
+            "got: {duplicate}"
+        );
+
+        let manifest = CameraManifest::from_yaml(&mode_detection_manifest(
+            r#"detectByConnection: { app: { prop: "0xd246", eq: 1 } }"#,
+            "[shooting/stills, shooting/video]",
+        ))
+        .unwrap();
+        assert!(manifest.modes["shooting/video"]
+            .detect_by_connection
+            .contains_key("app"));
+        let yaml = manifest.to_yaml().unwrap();
+        let reloaded = CameraManifest::from_yaml(&yaml).unwrap();
+        assert!(reloaded.modes["shooting/video"]
+            .detect_by_connection
+            .contains_key("app"));
+        assert!(reloaded.modes["shooting/stills"]
+            .detect_by_connection
+            .is_empty());
+        assert_eq!(yaml.matches("detectByConnection").count(), 1, "{yaml}");
+    }
+
+    #[test]
+    fn operation_modes_by_connection_validates_and_round_trips() {
+        let base = |op_fields: &str| {
+            format!(
+                r#"
+schema: camera-config/v1
+camera: {{ manufacturer: EXAMPLE, model: MODEL, firmware: "1.0" }}
+connections:
+  app: {{ kind: ptpip, modes: [shooting/stills, shooting/video] }}
+  wireless-tether: {{ kind: ptpip, modes: [shooting/stills, shooting/video] }}
+operations:
+  "0x100e": {{ name: InitiateCapture, {op_fields} }}
+"#
+            )
+        };
+
+        let undeclared = CameraManifest::from_yaml(&base(
+            r#"modes: [shooting/stills], connections: [app], modesByConnection: { usb: [shooting/stills] }"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            undeclared
+                .contains("operations.0x100e.modesByConnection names undeclared connection 'usb'"),
+            "got: {undeclared}"
+        );
+
+        let outside_connections = CameraManifest::from_yaml(&base(
+            r#"modes: [shooting/stills], connections: [app], modesByConnection: { wireless-tether: [shooting/video] }"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            outside_connections.contains(
+                "operations.0x100e.modesByConnection names connection 'wireless-tether', which is not in operations.0x100e.connections"
+            ),
+            "got: {outside_connections}"
+        );
+
+        let empty_mode = CameraManifest::from_yaml(&base(
+            r#"modes: [shooting/stills], connections: [app, wireless-tether], modesByConnection: { wireless-tether: [""] }"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            empty_mode.contains(
+                "operations.0x100e.modesByConnection for connection 'wireless-tether' contains an empty mode path"
+            ),
+            "got: {empty_mode}"
+        );
+
+        let manifest = CameraManifest::from_yaml(&base(
+            r#"modes: [shooting/stills], connections: [app, wireless-tether], modesByConnection: { wireless-tether: [shooting/stills, shooting/video] }"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            manifest.operations["0x100e"].modes_for_connection("app"),
+            ["shooting/stills"]
+        );
+        assert_eq!(
+            manifest.operations["0x100e"].modes_for_connection("wireless-tether"),
+            ["shooting/stills", "shooting/video"]
+        );
+        let yaml = manifest.to_yaml().unwrap();
+        let reloaded = CameraManifest::from_yaml(&yaml).unwrap();
+        assert_eq!(
+            reloaded.operations["0x100e"].modes_for_connection("wireless-tether"),
+            ["shooting/stills", "shooting/video"]
+        );
     }
 
     #[test]

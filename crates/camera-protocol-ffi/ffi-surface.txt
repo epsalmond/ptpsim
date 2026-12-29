@@ -1089,6 +1089,8 @@ enum ActionVerb
   case StartLiveView
   case PollLiveView
   case StopLiveView
+  case StartRecording
+  case StopRecording
   case Keepalive
 
 enum Availability

@@ -404,9 +404,9 @@ and trigger values with the [wake and transfer scenario](TRANSPORTS.md#scenario-
   transport, stop: that's the thing we designed against.
 - **No protocol literals in app source.** Opcodes, prop codes, mode values, ports → ask
   the manifest. A CI grep for PTP hex literals in app sources should stay empty.
-- **No shutter, live-view, or transfer sequences in app source either.** Verbs
-  like startLiveView / pollLiveView / stopLiveView / shutter /
-  enumerateObjects / getObject are connection-specific recipes:
+- **No shutter, live-view, recording, or transfer sequences in app source either.** Verbs
+  like startLiveView / pollLiveView / stopLiveView / startRecording /
+  stopRecording / shutter / enumerateObjects / getObject are connection-specific recipes:
   the PCSS shutter is a 3-beat `0xD039 + 0x100E` dance, the reference app shutter is
   `0x100E + 0x9022` cleanup. Don't hardcode either; ask
   `action(connection, ActionVerb::<verb>)`. Read `.triggers` (e.g.
