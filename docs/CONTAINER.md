@@ -60,7 +60,7 @@ stream at 60 FPS continuously.
 With this option, the service bypasses the manifest's synthetic pauses and
 skips missed intervals when a client falls behind.
 To switch between named local JPEG frame sets from `--startup-state` or
-`PATCH /state` (`liveviewFixture`), repeat `--liveview-fixture ID=DIR` (each
+`PATCH /state` (`liveview_fixture`), repeat `--liveview-fixture ID=DIR` (each
 `ID` must be unique and use ASCII alphanumerics, `-`, or `_`, and `DIR` must
 contain at least one `.jpg` file).
 
