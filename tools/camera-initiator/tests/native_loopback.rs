@@ -3288,6 +3288,266 @@ async fn import_over_tcp_succeeds_without_the_startup_state() {
     loopback.finish().await;
 }
 
+fn assert_classified_media_slot_failure_json(failure: &serde_json::Value, expected_step: &str) {
+    assert_eq!(failure["step"], expected_step);
+    assert_eq!(failure["kind"], "ConditionRejected");
+    assert_eq!(failure["detail"], "operation 0x9050 returned 0x2019");
+    let context = &failure["context"];
+    assert_eq!(context["condition"], "mediaSlotUnavailable");
+    assert_eq!(context["slot"], "1");
+    assert_eq!(context["operation"], "0x9050");
+    assert_eq!(context["response"], "0x2019");
+    assert!(
+        context["transactionId"]
+            .as_str()
+            .and_then(|id| id.parse::<u32>().ok())
+            .is_some(),
+        "expected numeric transactionId in {context}"
+    );
+}
+
+#[tokio::test]
+async fn cli_surfaces_classified_failure_kind_and_context() {
+    let body = data(GFX_CONSOLIDATED);
+    let media = temp_media_root();
+    let folder = media.path().join("DCIM/100_FUJI");
+    std::fs::create_dir_all(&folder).expect("create card folder");
+    std::fs::write(
+        folder.join("DSCF0001.JPG"),
+        b"\xFF\xD8\xFF\xE0LOOPBACK\xFF\xD9",
+    )
+    .expect("write card image");
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server = Server::bind(Config {
+        instance_id: "cli-empty-slot-loopback".into(),
+        profile: "fuji/gfx100ii".into(),
+        connection: "app".into(),
+        manifest_yaml: body.clone(),
+        media_root: media.path().to_path_buf(),
+        command_bind: Some(loopback),
+        liveview_bind: Some(loopback),
+        event_bind: Some(loopback),
+        knock_bind: None,
+        pcss_init_fails: 0,
+        pcss_shutter_enqueue_count: 0,
+        control_bind: loopback,
+        liveview_dir: None,
+        state_callback: None,
+    })
+    .await
+    .expect("bind simulator service");
+    let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(EMPTY_SLOT_FIXTURE);
+    let raw = std::fs::read_to_string(&fixture_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", fixture_path.display()));
+    let overlay: camera_sim::StateOverlay =
+        serde_yaml::from_str(&raw).expect("parse shipped startup-state fixture");
+    server
+        .apply_startup_state(&overlay)
+        .await
+        .expect("apply shipped startup-state fixture");
+
+    let patched_body = with_loopback_ports(
+        body,
+        server.command_addr(),
+        server.event_addr_opt().expect("app event listener"),
+        server.liveview_addr_opt().expect("app live-view listener"),
+    );
+    let work = tempfile::Builder::new()
+        .prefix("camera-initiator-cli-failure-")
+        .tempdir()
+        .expect("create CLI test directory");
+    let manifest_path = work.path().join("gfx100ii.yaml");
+    std::fs::write(&manifest_path, patched_body).expect("write patched manifest");
+    let manufacturer_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/camera-config-data/fuji/fuji.yaml");
+
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(server.run(shutdown_rx));
+
+    // 1. Standalone action command: stderr + trace outcome.
+    let action_trace = work.path().join("action-trace.jsonl");
+    let action_observation = work.path().join("action-observation.jsonl");
+    let action_payloads = work.path().join("action-payloads");
+    let manifest_arg = manifest_path.clone();
+    let manufacturer_arg = manufacturer_path.clone();
+    let trace_arg = action_trace.clone();
+    let observation_arg = action_observation.clone();
+    let payloads_arg = action_payloads.clone();
+    let action_output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_camera-initiator"))
+            .args([
+                "--camera",
+                "127.0.0.1",
+                "--connection",
+                "app",
+                "--param",
+                "terminalName=LoopbackTest",
+                "--manifest",
+            ])
+            .arg(&manifest_arg)
+            .arg("--manufacturer")
+            .arg(&manufacturer_arg)
+            .arg("--trace")
+            .arg(&trace_arg)
+            .arg("--observation")
+            .arg(&observation_arg)
+            .args(["action", "importObjects", "--payload-dir"])
+            .arg(&payloads_arg)
+            .output()
+            .expect("run camera-initiator action")
+    })
+    .await
+    .expect("join action CLI task");
+    assert!(
+        !action_output.status.success(),
+        "empty slot 1 import must fail"
+    );
+    let action_stderr = String::from_utf8_lossy(&action_output.stderr);
+    for expected in [
+        "steps[9].retry.steps[0].sendOp",
+        "operation 0x9050 returned 0x2019",
+        "ConditionRejected",
+        "condition=mediaSlotUnavailable",
+        "slot=1",
+        "operation=0x9050",
+        "response=0x2019",
+    ] {
+        assert!(
+            action_stderr.contains(expected),
+            "action stderr missing {expected:?}:\n{action_stderr}"
+        );
+    }
+    let action_records: Vec<serde_json::Value> = std::fs::read_to_string(&action_trace)
+        .expect("read action trace")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("parse trace record"))
+        .collect();
+    let action_outcome = action_records
+        .iter()
+        .rev()
+        .find(|record| record["kind"] == "outcome")
+        .expect("action trace outcome record");
+    assert_eq!(action_outcome["status"], "failed");
+    assert!(action_outcome["detail"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("ConditionRejected"));
+    assert_classified_media_slot_failure_json(
+        &action_outcome["detail"]["failure"],
+        "steps[9].retry.steps[0].sendOp",
+    );
+
+    // 2. Session command: stderr + trace outcome + session-report.json.
+    let session_plan = work.path().join("session.yaml");
+    std::fs::write(
+        &session_plan,
+        r#"
+schema: camera-initiator-session/v1
+steps:
+  - { id: enter, kind: entry, to: image-transfer }
+  - { id: enumerate, kind: action, action: enumerateObjects }
+"#,
+    )
+    .expect("write session plan");
+    let session_output_dir = work.path().join("session-output");
+    let session_trace = work.path().join("session-trace.jsonl");
+    let session_observation = work.path().join("session-observation.jsonl");
+    let manifest_arg = manifest_path;
+    let manufacturer_arg = manufacturer_path;
+    let plan_arg = session_plan.clone();
+    let output_dir_arg = session_output_dir.clone();
+    let trace_arg = session_trace.clone();
+    let observation_arg = session_observation.clone();
+    let session_output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_camera-initiator"))
+            .args([
+                "--camera",
+                "127.0.0.1",
+                "--connection",
+                "app",
+                "--param",
+                "terminalName=LoopbackTest",
+                "--manifest",
+            ])
+            .arg(&manifest_arg)
+            .arg("--manufacturer")
+            .arg(&manufacturer_arg)
+            .arg("--trace")
+            .arg(&trace_arg)
+            .arg("--observation")
+            .arg(&observation_arg)
+            .args(["session", "--plan"])
+            .arg(&plan_arg)
+            .arg("--output-dir")
+            .arg(&output_dir_arg)
+            .output()
+            .expect("run camera-initiator session")
+    })
+    .await
+    .expect("join session CLI task");
+    assert!(
+        !session_output.status.success(),
+        "empty slot 1 session must fail"
+    );
+    let session_stderr = String::from_utf8_lossy(&session_output.stderr);
+    for expected in [
+        "steps[0].retry.steps[0].sendOp",
+        "operation 0x9050 returned 0x2019",
+        "ConditionRejected",
+        "condition=mediaSlotUnavailable",
+        "slot=1",
+    ] {
+        assert!(
+            session_stderr.contains(expected),
+            "session stderr missing {expected:?}:\n{session_stderr}"
+        );
+    }
+    let session_records: Vec<serde_json::Value> = std::fs::read_to_string(&session_trace)
+        .expect("read session trace")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("parse session trace record"))
+        .collect();
+    let session_outcome = session_records
+        .iter()
+        .rev()
+        .find(|record| record["kind"] == "outcome")
+        .expect("session trace outcome record");
+    assert_eq!(session_outcome["status"], "failed");
+    assert_classified_media_slot_failure_json(
+        &session_outcome["detail"]["failure"],
+        "steps[0].retry.steps[0].sendOp",
+    );
+
+    let report: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(session_output_dir.join("session-report.json"))
+            .expect("read session-report.json"),
+    )
+    .expect("parse session-report.json");
+    assert_eq!(report["schema"], "camera-initiator-session-report/v1");
+    assert_eq!(report["status"], "failed");
+    assert!(report["steps"][0].get("failure").is_none());
+    assert_eq!(report["steps"][1]["id"], "enumerate");
+    assert_eq!(report["steps"][1]["status"], "failed");
+    assert_classified_media_slot_failure_json(
+        &report["steps"][1]["failure"],
+        "steps[0].retry.steps[0].sendOp",
+    );
+    assert_eq!(report["terminalFailure"], report["steps"][1]["failure"]);
+    assert!(report["terminalError"]
+        .as_str()
+        .unwrap()
+        .contains("ConditionRejected"));
+    assert!(report["terminalError"]
+        .as_str()
+        .unwrap()
+        .contains("condition=mediaSlotUnavailable"));
+
+    let _ = shutdown.send(());
+    server_task.await.expect("join simulator service");
+}
+
 const APP_VIDEO_SELECTOR_BUNDLE: &str =
     "fuji/gfx100ii/evidence/app-video-selector/2026-05-18-app-video-selector-ops.jsonl";
 

@@ -934,7 +934,8 @@ pub async fn run_usb_inventory(
             vec![],
             vec![],
         )
-        .await?;
+        .await
+        .map_err(crate::into_usb_anyhow)?;
         transport.finish_establishment().await?;
         let outcome = run_initiator_action(
             Arc::clone(&store),
@@ -943,7 +944,8 @@ pub async fn run_usb_inventory(
             observer.clone(),
             observer,
         )
-        .await?;
+        .await
+        .map_err(crate::into_ptp_anyhow)?;
         let [output] = outcome.outputs.as_slice() else {
             bail!("readDeviceInfo did not produce exactly one retained payload")
         };
