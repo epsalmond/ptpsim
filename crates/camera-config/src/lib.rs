@@ -64,23 +64,24 @@ pub use model::{
     EventDeliveryContract, FailureCondition, FailureConditionRule, GateFailure, GateRequirement,
     InitIdentity, InitRetries, InitShape, LiveViewDelivery, LiveViewDeliveryKind,
     LiveViewPeriodicPause, LiveViewSimulationTiming, LiveViewStream, Loop, ManufacturerDefaults,
-    Media, MediaFormat, MissingRuntimeValue, Mode, ModeEntry, ModeEntryExecution,
-    ObjectTransferCompletionPolicy, ObjectTransferCompletionTiming, ObjectTransferContract,
-    ObjectTransferFormatSupport, ObjectTransferResumePolicy, ObjectTransferStrategy,
-    ObjectsAvailable, ObservedScope, OpEffect, Operation, OperationDisposition,
-    OperationDispositionKind, OperationEmit, OperationHandler, OperationKind, Payload, PayloadForm,
-    PcssDiscoveryTarget, PcssDiscoveryTargets, PcssKnock, PostviewEvent, Property, PropertyAccess,
-    PropertyDisposition, PropertyDispositionKind, PropertyKind, PropertySemanticAssertions,
-    PropertyTransitionTerminal, PropertyValueDecoder, PropertyValueEncoding, PropertyValueProfile,
-    PropertyValueProfileRow, PropertyValueRow, ProvenancedName, ProvenancedPropertyValueProfile,
-    ProvenancedPropertyValueRow, RecordLayout, RecordMember, RecordMemberDetail, RecordMemberRef,
-    RecordValueEncoding, RecordValueLiteral, ReestablishConnection, ResponderMutation,
-    RetryFailureClass, RuntimeSetPropValue, SemanticAssertionLedger, SentinelFrame, SentinelMask,
-    SequenceGate, SessionContract, SessionOwnership, SetPropValue, ShutterRecipe, SimulatorState,
-    SocketAvailability, SocketBinding, SocketBindingDescriptor, SocketBindings, SocketRole,
-    StateResponse, Step, StepParam, StepRetry, StructuredTextField, StructuredTextLayout,
-    StructuredTextScalar, TransferCompletion, TransportClose, TriggerMatch, ValuePolicy,
-    ValueSource, VersionCond, WireFraming, Workflow, WorkflowPhase,
+    Media, MediaFormat, MediaFormatCategory, MissingRuntimeValue, Mode, ModeEntry,
+    ModeEntryExecution, ObjectTransferCompletionPolicy, ObjectTransferCompletionTiming,
+    ObjectTransferContract, ObjectTransferFormatSupport, ObjectTransferResumePolicy,
+    ObjectTransferStrategy, ObjectsAvailable, ObservedScope, OpEffect, Operation,
+    OperationDisposition, OperationDispositionKind, OperationEmit, OperationHandler, OperationKind,
+    Payload, PayloadForm, PcssDiscoveryTarget, PcssDiscoveryTargets, PcssKnock, PostviewEvent,
+    Property, PropertyAccess, PropertyDisposition, PropertyDispositionKind, PropertyKind,
+    PropertySemanticAssertions, PropertyTransitionTerminal, PropertyValueDecoder,
+    PropertyValueEncoding, PropertyValueProfile, PropertyValueProfileRow, PropertyValueRow,
+    ProvenancedName, ProvenancedPropertyValueProfile, ProvenancedPropertyValueRow, RecordLayout,
+    RecordMember, RecordMemberDetail, RecordMemberRef, RecordValueEncoding, RecordValueLiteral,
+    ReestablishConnection, ResponderMutation, RetryFailureClass, RuntimeSetPropValue,
+    SemanticAssertionLedger, SentinelFrame, SentinelMask, SequenceGate, SessionContract,
+    SessionOwnership, SetPropValue, ShutterRecipe, SimulatorState, SocketAvailability,
+    SocketBinding, SocketBindingDescriptor, SocketBindings, SocketRole, StateResponse, Step,
+    StepParam, StepRetry, StructuredTextField, StructuredTextLayout, StructuredTextScalar,
+    TransferCompletion, TransportClose, TriggerMatch, ValuePolicy, ValueSource, VersionCond,
+    WireFraming, Workflow, WorkflowPhase,
 };
 pub use observation::*;
 pub use predicate::{Leaf, Predicate, PropView};
@@ -477,6 +478,7 @@ impl CameraManifest {
         }
         require_disjoint_state_responses(self)?;
         require_valid_mode_detection(self)?;
+        require_valid_media(self)?;
         for (code, property) in &self.properties {
             require_valid_property(self, property, code)?;
         }
@@ -845,6 +847,38 @@ fn is_scalar_numeric_property(property: &model::Property) -> bool {
             property.ptype.as_deref(),
             Some("i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64")
         )
+}
+
+/// Each `media.formats` entry must use a hex object-format code and keep
+/// `isRaw` / `isMovie` consistent with `category` (MANIFEST_SCHEMA §11.35).
+fn require_valid_media(manifest: &CameraManifest) -> Result<(), ManifestError> {
+    let Some(media) = manifest.media.as_ref() else {
+        return Ok(());
+    };
+    for (code, format) in &media.formats {
+        if parse_hex_code(code).is_none() {
+            return Err(ManifestError::Contract(format!(
+                "media.formats map key '{code}' is not a hex object-format code"
+            )));
+        }
+        let expected_raw = format.category == MediaFormatCategory::Raw;
+        if format.is_raw != expected_raw {
+            return Err(ManifestError::Contract(format!(
+                "media.formats.{code} category '{}' contradicts isRaw: {}",
+                format.category.as_str(),
+                format.is_raw
+            )));
+        }
+        let expected_movie = format.category == MediaFormatCategory::Movie;
+        if format.is_movie != expected_movie {
+            return Err(ManifestError::Contract(format!(
+                "media.formats.{code} category '{}' contradicts isMovie: {}",
+                format.category.as_str(),
+                format.is_movie
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A mode's `detectConnections` list must sit beside a `detect` predicate and

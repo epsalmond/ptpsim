@@ -2960,3 +2960,37 @@ consequence of the property model, not camera evidence.
 **FFI.** `detect_mode(connection, observed)` applies the same selection for
 the given connection id. Mode nodes are not exported, so consumers see the
 result and not the predicates.
+
+### 11.35 Media format categories (#661)
+
+Each entry in `media.formats` maps a hex PTP object-format code to a
+`MediaFormat` record with a required closed `category` field:
+
+- `raw`: camera RAW image formats (for example, Fujifilm RAF).
+- `heif`: HEIF/HEIC still image formats.
+- `jpeg`: JPEG still image formats (for example, standard EXIF/JPEG `0x3801`).
+- `movie`: movie and video container formats (for example, QuickTime MOV `0x300d`).
+- `other`: non-image or uncategorized object formats.
+
+```yaml
+media:
+  formats:
+    "0x3801": { name: exifJpeg, vendor: standard, category: jpeg, isPhotosCompatible: true }
+    "0xb103": { name: raf, vendor: fuji, category: raw, isRaw: true, isPhotosCompatible: true }
+    "0xb105": { name: heif, vendor: fuji, category: heif, isPhotosCompatible: true }
+    "0x300d": { name: mov, vendor: standard, category: movie, isMovie: true, isPhotosCompatible: true }
+```
+
+**Relationship to `isRaw` and `isMovie`.** `category` is authoritative. When
+`isRaw` or `isMovie` is omitted in YAML, the loader sets `isRaw` to
+`category == raw` and `isMovie` to `category == movie`. When `isRaw` or
+`isMovie` is written explicitly, it must agree with `category`; any
+contradiction (such as `category: jpeg` with `isRaw: true` or `category: raw`
+with `isRaw: false`) is a load-time error. Keys in `media.formats` must also
+parse as hex object-format codes.
+
+**FFI.** `ConfigStore.media_format(code)` returns `MediaFormatInfo`, which
+carries `category: MediaFormatCategory` alongside the existing `is_raw`,
+`is_movie`, `is_photos_compatible`, and `embedded_jpeg` fields. Consumers use
+`category` to distinguish RAW, HEIF, JPEG, movie, and other formats without
+matching display names.
