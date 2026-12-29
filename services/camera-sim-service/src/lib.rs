@@ -2064,9 +2064,20 @@ async fn stream_liveview(
                     }
                     *resume_at = None;
                 }
-                // Lock → pull frame → guard drops at end of statement; the
-                // network write below never executes under either mutex.
-                let Some(jpeg) = frames.source.lock().await.next_frame() else {
+                // Lock frames before engine (matching poll and fixture-selection
+                // lock order) so the engine gates frame emission atomically; both
+                // guards drop before the network write below.
+                let (streaming, jpeg) = {
+                    let mut source = frames.source.lock().await;
+                    let engine = engine.lock().await;
+                    let jpeg = engine.next_live_view_frame(&mut *source);
+                    (engine.phase() == Phase::Streaming, jpeg)
+                };
+                if !streaming {
+                    pause_window = None;
+                    continue;
+                }
+                let Some(jpeg) = jpeg else {
                     continue;
                 };
                 let packet = protocol_primitives::liveview::frame_packet(&jpeg, frame_counter);

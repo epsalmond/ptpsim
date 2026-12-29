@@ -538,6 +538,16 @@ impl Engine {
         self.state.phase
     }
 
+    /// Pull the next live-view frame from `source` while the engine is in
+    /// `Phase::Streaming`. Returns `None` outside `Phase::Streaming` without
+    /// advancing `source`.
+    pub fn next_live_view_frame(&self, source: &mut dyn crate::FrameSource) -> Option<Vec<u8>> {
+        if self.state.phase != Phase::Streaming {
+            return None;
+        }
+        source.next_frame()
+    }
+
     /// Install an occurrence-scoped fault and return its server-assigned id.
     pub fn install_fault(&mut self, fault: FaultSpec) -> Result<u64, String> {
         self.faults.try_insert(fault)
