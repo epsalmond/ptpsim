@@ -7,13 +7,19 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use ptp_core::codes::format;
 use ptp_core::ObjectInfo;
 use thiserror::Error;
+
+pub mod dated_card;
+pub use dated_card::{
+    format_ptp_datetime, parse_ptp_datetime, DatedCaptureOutcome, DatedCardConfig,
+    DatedCardShutterFiles, DatedCardShutterPlan, DatedCardSnapshot, DEFAULT_STORAGE_ID,
+};
 
 /// Vendor/extra object formats not in `ptp-core`'s standard set.
 pub mod fmt {
@@ -136,14 +142,25 @@ fn read_full<R: Read + ?Sized>(reader: &mut R, buf: &mut [u8]) -> std::io::Resul
 }
 
 #[derive(Debug, Clone)]
-struct Entry {
-    handle: ObjectHandle,
-    path: PathBuf,
-    parent: ObjectHandle,
-    is_dir: bool,
-    size: u64,
-    format: u16,
-    preview: OnceLock<Option<FileSpan>>,
+pub(crate) enum EntryBacking {
+    Directory,
+    File(PathBuf),
+    Memory(Arc<Vec<u8>>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Entry {
+    pub(crate) handle: ObjectHandle,
+    pub(crate) path: PathBuf,
+    pub(crate) parent: ObjectHandle,
+    pub(crate) is_dir: bool,
+    pub(crate) size: u64,
+    pub(crate) format: u16,
+    pub(crate) storage_id: u32,
+    pub(crate) capture_date: String,
+    pub(crate) hidden_enumerations: u32,
+    pub(crate) backing: EntryBacking,
+    pub(crate) preview: OnceLock<Option<FileSpan>>,
 }
 
 impl Entry {
@@ -156,32 +173,71 @@ impl Entry {
     }
 
     fn find_preview(&self) -> Result<Option<FileSpan>, MediaError> {
-        const LIMIT: u64 = 256 * 1024;
-        let jpeg = match self.format {
-            fmt::RAF => raf_header_preview(&self.path)?.ok_or(MediaError::NoPreview)?,
-            format::EXIF_JPEG => FileSpan {
-                offset: 0,
-                len: self.size,
-            },
-            _ => return Ok(None),
-        };
-        if jpeg.len < 4 {
-            return Ok(None);
+        match &self.backing {
+            EntryBacking::Directory => Ok(None),
+            EntryBacking::File(path) => {
+                let mut file = File::open(path)?;
+                find_preview_in_reader(&mut file, self.size, self.format)
+            }
+            EntryBacking::Memory(bytes) => {
+                let mut cursor = Cursor::new(bytes.as_slice());
+                find_preview_in_reader(&mut cursor, self.size, self.format)
+            }
         }
-        let mut file = File::open(&self.path)?;
-        let header = FileSpan {
-            offset: jpeg.offset,
-            len: jpeg.len.min(LIMIT),
-        };
-        if let Some(thumb) = jpeg_exif_thumbnail_reader(&mut file, header)? {
-            return Ok(Some(thumb));
-        }
-        Ok((self.format == format::EXIF_JPEG
-            && jpeg.len <= LIMIT
-            && read_at(&mut file, 0, 2)? == [0xff, 0xd8]
-            && read_at(&mut file, jpeg.len - 2, 2)? == [0xff, 0xd9])
-        .then_some(jpeg))
     }
+
+    fn byte_source(&self, offset: u64, len: u64) -> Result<ByteSource, MediaError> {
+        match &self.backing {
+            EntryBacking::Directory => Ok(ByteSource::Memory(Vec::new())),
+            EntryBacking::File(path) => Ok(ByteSource::FileRange {
+                path: path.clone(),
+                offset,
+                len,
+            }),
+            EntryBacking::Memory(bytes) => {
+                let start = usize::try_from(offset)
+                    .unwrap_or(bytes.len())
+                    .min(bytes.len());
+                let end = usize::try_from(len)
+                    .ok()
+                    .and_then(|n| start.checked_add(n))
+                    .unwrap_or(bytes.len())
+                    .min(bytes.len());
+                Ok(ByteSource::Memory(bytes[start..end].to_vec()))
+            }
+        }
+    }
+}
+
+fn find_preview_in_reader<R: Read + Seek>(
+    reader: &mut R,
+    size: u64,
+    object_format: u16,
+) -> Result<Option<FileSpan>, MediaError> {
+    const LIMIT: u64 = 256 * 1024;
+    let jpeg = match object_format {
+        fmt::RAF => raf_header_preview_reader(reader, size)?.ok_or(MediaError::NoPreview)?,
+        format::EXIF_JPEG => FileSpan {
+            offset: 0,
+            len: size,
+        },
+        _ => return Ok(None),
+    };
+    if jpeg.len < 4 {
+        return Ok(None);
+    }
+    let header = FileSpan {
+        offset: jpeg.offset,
+        len: jpeg.len.min(LIMIT),
+    };
+    if let Some(thumb) = jpeg_exif_thumbnail_reader(reader, header)? {
+        return Ok(Some(thumb));
+    }
+    Ok((object_format == format::EXIF_JPEG
+        && jpeg.len <= LIMIT
+        && read_at(reader, 0, 2)? == [0xff, 0xd8]
+        && read_at(reader, jpeg.len - 2, 2)? == [0xff, 0xd9])
+    .then_some(jpeg))
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -200,6 +256,7 @@ pub struct ScanSummary {
 pub struct MediaStore {
     root: PathBuf,
     by_handle: BTreeMap<ObjectHandle, Entry>,
+    dated_card: Option<dated_card::DatedCardState>,
 }
 
 impl MediaStore {
@@ -210,11 +267,113 @@ impl MediaStore {
         Ok(MediaStore {
             root,
             by_handle: BTreeMap::new(),
+            dated_card: None,
         })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn storage_id(&self) -> u32 {
+        self.dated_card
+            .as_ref()
+            .map_or(DEFAULT_STORAGE_ID, |card| card.config.storage_id)
+    }
+
+    pub fn is_dated_card_enabled(&self) -> bool {
+        self.dated_card.is_some()
+    }
+
+    /// Activate (or replace and reset) the opt-in deterministic dated card
+    /// fixture without touching the filesystem under `root`.
+    pub fn enable_dated_card(
+        &mut self,
+        config: DatedCardConfig,
+    ) -> Result<DatedCardSnapshot, String> {
+        let mut entries = BTreeMap::new();
+        let state = dated_card::DatedCardState::build(config, &mut entries)?;
+        let snapshot = state.snapshot(&entries);
+        self.by_handle = entries;
+        self.dated_card = Some(state);
+        Ok(snapshot)
+    }
+
+    /// Reset the active dated card back to its pre-shoot baseline catalog.
+    /// When `config` is `None`, resets using the active configuration.
+    pub fn reset_dated_card(
+        &mut self,
+        config: Option<DatedCardConfig>,
+    ) -> Result<DatedCardSnapshot, String> {
+        let target = match config {
+            Some(config) => config,
+            None => self
+                .dated_card
+                .as_ref()
+                .ok_or_else(|| "dated card fixture is not enabled".to_string())?
+                .config
+                .clone(),
+        };
+        self.enable_dated_card(target)
+    }
+
+    /// Disable the dated card fixture and restore the ordinary filesystem scan
+    /// of `root`.
+    pub fn disable_dated_card(&mut self) -> Result<(), MediaError> {
+        self.dated_card = None;
+        self.scan()?;
+        Ok(())
+    }
+
+    pub fn dated_card_snapshot(&self) -> Option<DatedCardSnapshot> {
+        self.dated_card
+            .as_ref()
+            .map(|card| card.snapshot(&self.by_handle))
+    }
+
+    /// Append the next planned still capture on the dated card. No-op when the
+    /// dated card fixture is not enabled.
+    pub fn record_still_capture(&mut self) -> Result<Option<DatedCaptureOutcome>, String> {
+        let Some(card) = self.dated_card.as_mut() else {
+            return Ok(None);
+        };
+        card.record_still_capture(&mut self.by_handle).map(Some)
+    }
+
+    /// Decrement remaining hidden enumerations on delayed dated-card objects,
+    /// returning how many objects became visible.
+    pub fn advance_delayed_enumerations(&mut self) -> usize {
+        if self.dated_card.is_none() {
+            return 0;
+        }
+        let mut revealed = 0;
+        for entry in self.by_handle.values_mut() {
+            if entry.hidden_enumerations > 0 {
+                entry.hidden_enumerations -= 1;
+                if entry.hidden_enumerations == 0 {
+                    revealed += 1;
+                }
+            }
+        }
+        revealed
+    }
+
+    /// Immediately expose any delayed objects pending on the dated card.
+    pub fn reveal_delayed(&mut self) -> Result<(usize, DatedCardSnapshot), String> {
+        if self.dated_card.is_none() {
+            return Err("dated card fixture is not enabled".to_string());
+        }
+        let mut revealed = 0;
+        for entry in self.by_handle.values_mut() {
+            if entry.hidden_enumerations > 0 {
+                entry.hidden_enumerations = 0;
+                revealed += 1;
+            }
+        }
+        let snapshot = self
+            .dated_card_snapshot()
+            .expect("dated card presence checked above");
+        Ok((revealed, snapshot))
     }
 
     /// Walk the card and assign stable handles. Handles are assigned in sorted
@@ -228,6 +387,7 @@ impl MediaStore {
         // Deterministic order -> stable handles.
         paths.sort_by(|a, b| a.0.cmp(&b.0));
 
+        self.dated_card = None;
         self.by_handle.clear();
         // First pass: assign handles to every path.
         let mut handle_of: BTreeMap<PathBuf, ObjectHandle> = BTreeMap::new();
@@ -251,6 +411,11 @@ impl MediaStore {
                 summary.bytes += size;
             }
             summary.objects += 1;
+            let backing = if is_dir {
+                EntryBacking::Directory
+            } else {
+                EntryBacking::File(path.clone())
+            };
             self.by_handle.insert(
                 handle,
                 Entry {
@@ -260,6 +425,10 @@ impl MediaStore {
                     is_dir,
                     size,
                     format,
+                    storage_id: DEFAULT_STORAGE_ID,
+                    capture_date: String::new(),
+                    hidden_enumerations: 0,
+                    backing,
                     preview: OnceLock::new(),
                 },
             );
@@ -314,12 +483,14 @@ impl MediaStore {
     fn entry(&self, handle: ObjectHandle) -> Result<&Entry, MediaError> {
         self.by_handle
             .get(&handle)
+            .filter(|e| e.hidden_enumerations == 0)
             .ok_or(MediaError::UnknownHandle(handle))
     }
 
     pub fn handles(&self, query: ObjectQuery) -> Vec<ObjectHandle> {
         self.by_handle
             .values()
+            .filter(|e| e.hidden_enumerations == 0)
             .filter(|e| query.parent.map(|p| e.parent == p).unwrap_or(true))
             .filter(|e| query.format.map(|f| e.format == f).unwrap_or(true))
             .map(|e| e.handle)
@@ -344,7 +515,7 @@ impl MediaStore {
             .unwrap_or("")
             .to_string();
         Ok(ObjectInfo {
-            storage_id: 0x0001_0001,
+            storage_id: e.storage_id,
             object_format: e.format,
             object_compressed_size: reported_size,
             thumb_format: preview.map_or(0, |_| format::EXIF_JPEG),
@@ -352,6 +523,7 @@ impl MediaStore {
             parent_object: e.parent,
             association_type: if e.is_dir { 1 } else { 0 },
             filename,
+            capture_date: e.capture_date.clone(),
             ..Default::default()
         })
     }
@@ -361,7 +533,7 @@ impl MediaStore {
     }
 
     /// A bounded partial read. Clamps to the object's real length; returns a
-    /// `FileRange` so the bytes are streamed, not buffered.
+    /// `FileRange` for disk-backed entries so bytes are streamed, not buffered.
     pub fn read_range(
         &self,
         handle: ObjectHandle,
@@ -371,11 +543,7 @@ impl MediaStore {
         let e = self.entry(handle)?;
         let avail = e.size.saturating_sub(offset);
         let len = (len as u64).min(avail);
-        Ok(ByteSource::FileRange {
-            path: e.path.clone(),
-            offset,
-            len,
-        })
+        e.byte_source(offset, len)
     }
 
     /// Return exactly the advertised preview. Preserve explicit GetThumb
@@ -383,19 +551,19 @@ impl MediaStore {
     pub fn thumbnail(&self, handle: ObjectHandle) -> Result<ByteSource, MediaError> {
         let e = self.entry(handle)?;
         if let Some(span) = e.preview() {
-            return Ok(ByteSource::FileRange {
-                path: e.path.clone(),
-                offset: span.offset,
-                len: span.len,
-            });
+            return e.byte_source(span.offset, span.len);
         }
-        match e.format {
-            fmt::RAF => extract_raf_thumbnail(&e.path),
-            format::EXIF_JPEG => Ok(ByteSource::FileRange {
-                path: e.path.clone(),
-                offset: 0,
-                len: e.size,
-            }),
+        match (&e.backing, e.format) {
+            (EntryBacking::File(path), fmt::RAF) => extract_raf_thumbnail(path),
+            (EntryBacking::Memory(bytes), fmt::RAF) => {
+                let mut cursor = Cursor::new(bytes.as_slice());
+                let preview =
+                    raf_header_preview_reader(&mut cursor, e.size)?.ok_or(MediaError::NoPreview)?;
+                let thumb = jpeg_exif_thumbnail_reader(&mut cursor, preview)?
+                    .ok_or(MediaError::NoPreview)?;
+                e.byte_source(thumb.offset, thumb.len)
+            }
+            (_, format::EXIF_JPEG) => e.byte_source(0, e.size),
             // MOV/HEIF/etc: a generated poster placeholder until a real decoder lands.
             _ => Ok(ByteSource::Generated { len: 0, seed: 0 }),
         }
@@ -403,7 +571,7 @@ impl MediaStore {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileSpan {
+pub(crate) struct FileSpan {
     offset: u64,
     len: u64,
 }
@@ -1032,5 +1200,181 @@ mod tests {
         let again = gen.read_chunk(0, 16).unwrap();
         assert_eq!(first, again, "seeded generator is deterministic");
         assert_eq!(first.len(), 16);
+    }
+
+    #[test]
+    fn ptp_datetime_round_trips_and_validates_calendar_bounds() {
+        for ts in [
+            "19700101T000000",
+            "20000229T235959",
+            "20240229T120000",
+            "20260518T114900",
+            "20261231T235959",
+            "99991231T235959",
+        ] {
+            let secs = parse_ptp_datetime(ts).expect(ts);
+            assert_eq!(format_ptp_datetime(secs).unwrap(), ts);
+        }
+        assert_eq!(
+            format_ptp_datetime(parse_ptp_datetime("20261231T235959").unwrap() + 1).unwrap(),
+            "20270101T000000"
+        );
+        assert_eq!(
+            format_ptp_datetime(parse_ptp_datetime("20240228T235959").unwrap() + 1).unwrap(),
+            "20240229T000000"
+        );
+        for invalid in [
+            "",
+            "20260518 114900",
+            "20260229T000000",
+            "21000229T000000",
+            "20260001T000000",
+            "20261301T000000",
+            "20260532T000000",
+            "20260518T240000",
+            "20260518T116000",
+            "20260518T114960",
+            "19691231T235959",
+        ] {
+            assert!(parse_ptp_datetime(invalid).is_err(), "accepted {invalid}");
+        }
+    }
+
+    #[test]
+    fn dated_card_exposes_baseline_pairs_same_second_burst_missing_and_delayed_files() {
+        let dir = tmpdir();
+        write(
+            &dir.path().join("DCIM/100_FUJI/STATIC.JPG"),
+            b"\xff\xd8static\xff\xd9",
+        );
+        let mut store = MediaStore::open(dir.path()).unwrap();
+        store.scan().unwrap();
+        assert_eq!(store.object_info(3).unwrap().capture_date, "");
+
+        let config = DatedCardConfig {
+            card_id: "card-alpha".into(),
+            storage_id: 0x0001_0002,
+            baseline_pairs: 2,
+            first_number: 1,
+            start_capture_date: "20260518T114900".into(),
+            capture_interval_secs: 5,
+            shutters: vec![
+                DatedCardShutterPlan::default(),
+                DatedCardShutterPlan {
+                    timestamp_delta_secs: Some(0),
+                    ..Default::default()
+                },
+                DatedCardShutterPlan {
+                    files: DatedCardShutterFiles::Missing,
+                    ..Default::default()
+                },
+                DatedCardShutterPlan {
+                    delay_enumerations: 1,
+                    ..Default::default()
+                },
+            ],
+        };
+        let baseline = store.enable_dated_card(config.clone()).unwrap();
+        assert_eq!(baseline.card_id, "card-alpha");
+        assert_eq!(baseline.storage_id, 0x0001_0002);
+        assert_eq!(baseline.visible_objects, 4);
+        assert_eq!(baseline.pending_objects, 0);
+        assert_eq!(store.storage_id(), 0x0001_0002);
+
+        let file_handles = |s: &MediaStore| -> Vec<ObjectHandle> {
+            s.handles(ObjectQuery::default())
+                .into_iter()
+                .filter(|h| s.object_format(*h).unwrap() != format::ASSOCIATION)
+                .collect()
+        };
+        let initial_handles = file_handles(&store);
+        assert_eq!(initial_handles, vec![3, 4, 5, 6]);
+        let dscf1_jpg = store.object_info(3).unwrap();
+        let dscf1_raf = store.object_info(4).unwrap();
+        assert_eq!(dscf1_jpg.filename, "DSCF0001.JPG");
+        assert_eq!(dscf1_jpg.capture_date, "20260518T114900");
+        assert_eq!(dscf1_jpg.storage_id, 0x0001_0002);
+        assert_eq!(dscf1_jpg.thumb_format, format::EXIF_JPEG);
+        assert!(dscf1_jpg.thumb_compressed_size > 0);
+        assert_eq!(dscf1_raf.filename, "DSCF0001.RAF");
+        assert_eq!(dscf1_raf.capture_date, "20260518T114900");
+        assert_eq!(dscf1_raf.object_format, fmt::RAF);
+        assert_eq!(dscf1_raf.thumb_format, format::EXIF_JPEG);
+        assert!(dscf1_raf.thumb_compressed_size > 0);
+        assert!(dscf1_raf.object_compressed_size > dscf1_jpg.object_compressed_size);
+
+        let thumb = store.thumbnail(4).unwrap().read().unwrap();
+        assert_eq!(thumb.len() as u32, dscf1_raf.thumb_compressed_size);
+        assert!(thumb.starts_with(&[0xff, 0xd8]));
+        assert!(thumb.ends_with(&[0xff, 0xd9]));
+
+        // Two adjacent captures in the same second.
+        let shot1 = store.record_still_capture().unwrap().unwrap();
+        let shot2 = store.record_still_capture().unwrap().unwrap();
+        assert_eq!(shot1.capture_date, "20260518T114910");
+        assert_eq!(shot2.capture_date, "20260518T114910");
+        assert_eq!(shot1.created_handles, vec![7, 8]);
+        assert_eq!(shot2.created_handles, vec![9, 10]);
+        assert_eq!(store.object_info(7).unwrap().filename, "DSCF0003.JPG");
+        assert_eq!(store.object_info(8).unwrap().filename, "DSCF0003.RAF");
+        assert_eq!(store.object_info(9).unwrap().filename, "DSCF0004.JPG");
+        assert_eq!(store.object_info(10).unwrap().filename, "DSCF0004.RAF");
+        assert_eq!(
+            store.object_info(7).unwrap().capture_date,
+            store.object_info(9).unwrap().capture_date
+        );
+        let shot1_bytes = store
+            .read_range(7, 0, store.object_size(7).unwrap() as u32)
+            .unwrap()
+            .read()
+            .unwrap();
+        let shot2_bytes = store
+            .read_range(9, 0, store.object_size(9).unwrap() as u32)
+            .unwrap()
+            .read()
+            .unwrap();
+        assert_ne!(shot1_bytes, shot2_bytes);
+
+        // Missing file shutter succeeds without adding handles.
+        let missing = store.record_still_capture().unwrap().unwrap();
+        assert!(missing.created_handles.is_empty());
+        assert_eq!(file_handles(&store).len(), 8);
+
+        // Delayed file shutter stays hidden until one enumeration ticks.
+        let delayed = store.record_still_capture().unwrap().unwrap();
+        assert!(delayed.delayed);
+        assert_eq!(delayed.created_handles, vec![11, 12]);
+        assert_eq!(file_handles(&store).len(), 8);
+        assert!(matches!(
+            store.object_info(11),
+            Err(MediaError::UnknownHandle(11))
+        ));
+        assert_eq!(store.advance_delayed_enumerations(), 2);
+        assert_eq!(file_handles(&store).len(), 10);
+        assert_eq!(store.object_info(11).unwrap().filename, "DSCF0005.JPG");
+        assert_eq!(store.object_info(12).unwrap().filename, "DSCF0005.RAF");
+
+        // Reset restores deterministic baseline handles and bytes.
+        let reset = store.reset_dated_card(None).unwrap();
+        assert_eq!(reset.visible_objects, 4);
+        assert_eq!(reset.captures_completed, 0);
+        assert_eq!(file_handles(&store), initial_handles);
+        let shot1_after_reset = store.record_still_capture().unwrap().unwrap();
+        assert_eq!(shot1_after_reset.created_handles, vec![7, 8]);
+        assert_eq!(
+            store
+                .read_range(7, 0, store.object_size(7).unwrap() as u32)
+                .unwrap()
+                .read()
+                .unwrap(),
+            shot1_bytes
+        );
+
+        // Disabling restores the ordinary file-backed scan.
+        store.disable_dated_card().unwrap();
+        assert!(!store.is_dated_card_enabled());
+        assert_eq!(store.storage_id(), DEFAULT_STORAGE_ID);
+        assert_eq!(store.object_info(3).unwrap().filename, "STATIC.JPG");
+        assert_eq!(store.object_info(3).unwrap().capture_date, "");
     }
 }
