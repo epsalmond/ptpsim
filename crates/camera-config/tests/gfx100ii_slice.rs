@@ -718,6 +718,27 @@ fn wireless_tether_transfer_actions_bind_runtime_handle() {
         completion.after,
         ObjectTransferCompletionTiming::LocalCommit
     );
+    assert_eq!(transfer.formats.len(), 5);
+    assert_eq!(
+        transfer.formats.get("0x3801"),
+        Some(&camera_config::model::ObjectTransferFormatSupport::Confirmed)
+    );
+    assert_eq!(
+        transfer.formats.get("0x3812"),
+        Some(&camera_config::model::ObjectTransferFormatSupport::Confirmed)
+    );
+    assert_eq!(
+        transfer.formats.get("0xb103"),
+        Some(&camera_config::model::ObjectTransferFormatSupport::Confirmed)
+    );
+    assert_eq!(
+        transfer.formats.get("0xb105"),
+        Some(&camera_config::model::ObjectTransferFormatSupport::Confirmed)
+    );
+    assert_eq!(
+        transfer.formats.get("0x300d"),
+        Some(&camera_config::model::ObjectTransferFormatSupport::Experimental)
+    );
 }
 
 #[test]
@@ -2818,6 +2839,7 @@ fn bundled_manifests_classify_media_format_categories_cleanly() {
             "fuji/gfx100ii/gfx100ii.yaml",
             vec![
                 ("0x3801", MediaFormatCategory::Jpeg),
+                ("0x3812", MediaFormatCategory::Heif),
                 ("0xb103", MediaFormatCategory::Raw),
                 ("0xb105", MediaFormatCategory::Heif),
                 ("0x300d", MediaFormatCategory::Movie),
@@ -2827,6 +2849,7 @@ fn bundled_manifests_classify_media_format_categories_cleanly() {
             "fuji/gfx100ii/gfx100ii.consolidated.yaml",
             vec![
                 ("0x3801", MediaFormatCategory::Jpeg),
+                ("0x3812", MediaFormatCategory::Heif),
                 ("0xb103", MediaFormatCategory::Raw),
                 ("0xb105", MediaFormatCategory::Heif),
                 ("0x300d", MediaFormatCategory::Movie),

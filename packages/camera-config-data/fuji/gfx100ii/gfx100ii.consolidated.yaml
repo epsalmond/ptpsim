@@ -4110,6 +4110,7 @@ properties:
     - docLiveControls
     - wireTether
     - wireD212Heterogeneous20260719
+    - docPcssFw251
     observedScopes:
     - connection: app
       mode: shooting/stills
@@ -4664,6 +4665,7 @@ properties:
     evidence:
     - wirePcssAutofocus20260718
     - sdkPcssAutofocus20260718
+    - docPcssFw251
     observedScopes:
     - connection: usb
       mode: shooting/stills
@@ -5912,6 +5914,7 @@ properties:
     evidence:
     - canonicalObservation
     - docFujiPtpPropReference
+    - docPcssFw251
     observedScopes:
     - connection: usb
       mode: shooting/stills
@@ -9781,6 +9784,7 @@ properties:
     evidence:
     - wirePcssParity20260714
     - sdkPcssParity20260714
+    - docPcssFw251
     observedScopes:
     - connection: usb
       mode: shooting/stills
@@ -16556,6 +16560,13 @@ media:
       isRaw: false
       isMovie: false
       isPhotosCompatible: true
+    '0x3812':
+      name: heif
+      vendor: standard
+      category: heif
+      isRaw: false
+      isMovie: false
+      isPhotosCompatible: true
     '0xb103':
       name: raf
       vendor: fuji
@@ -18477,8 +18488,9 @@ connections:
         after: localCommit
       formats:
         '0x300d': experimental
-        '0x3801': experimental
-        '0xb103': experimental
+        '0x3801': confirmed
+        '0x3812': confirmed
+        '0xb103': confirmed
         '0xb105': confirmed
     controlSurfaces:
       shooting/stills:
@@ -18503,8 +18515,8 @@ connections:
         exposureBias:
           property: '0x5010'
           readSource: directProperty
-          evidenceBasis: descriptorOnly
-          observedEffect: unknown
+          evidenceBasis: writeProbe
+          observedEffect: confirmed
           effectiveOwner: client
         focusArea:
           property: '0xd395'
