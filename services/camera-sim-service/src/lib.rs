@@ -244,6 +244,7 @@ impl ConnectionLifecycles {
             .expect("dispatch requires an active connection lifecycle")
             .tracker;
         let before = lifecycle.snapshot().sequence;
+        let dated_card_error_before = engine.last_dated_card_error().map(str::to_owned);
         // Feature detection compares against the tracker passed to the engine.
         // Use the owner's evidence so a sender with an unknown feature still
         // records transitions out of the shared session's active feature.
@@ -253,6 +254,15 @@ impl ConnectionLifecycles {
             data,
             materialize_data,
         );
+        if let Some(error) = engine.last_dated_card_error() {
+            if dated_card_error_before.as_deref() != Some(error) {
+                tracing::warn!(
+                    op = format_args!("{:#06x}", request.code),
+                    error,
+                    "dated card capture failed"
+                );
+            }
+        }
         let transitions = lifecycle
             .trace()
             .iter()

@@ -339,6 +339,8 @@ pub struct Engine {
     /// conditions, so session close, a new session, and transport loss keep
     /// them; only a state overlay changes them.
     active_states: BTreeSet<String>,
+    /// Latest error from recording a still capture on the dated card fixture.
+    last_dated_card_error: Option<String>,
 }
 
 fn postview_fixture(fixture: camera_config::model::PostviewFixture) -> &'static [u8] {
@@ -382,6 +384,7 @@ impl Engine {
             postview_pending: false,
             event_generation: 0,
             active_states: BTreeSet::new(),
+            last_dated_card_error: None,
         };
         engine.wire_property_transitions = engine.compile_wire_property_transitions();
         let handles = engine.camera_initiated_media_handles();
@@ -1102,6 +1105,7 @@ impl Engine {
             );
         }
         let snapshot = self.store.enable_dated_card(config)?;
+        self.last_dated_card_error = None;
         self.rebuild_camera_initiated_queue();
         Ok(snapshot)
     }
@@ -1117,6 +1121,7 @@ impl Engine {
             );
         }
         let snapshot = self.store.reset_dated_card(config)?;
+        self.last_dated_card_error = None;
         self.rebuild_camera_initiated_queue();
         Ok(snapshot)
     }
@@ -1128,15 +1133,23 @@ impl Engine {
     }
 
     pub fn disable_dated_card(&mut self) -> Result<(), String> {
+        if !self.store.is_dated_card_enabled() {
+            return Ok(());
+        }
         self.store
             .disable_dated_card()
             .map_err(|error| format!("restore file-backed media store: {error}"))?;
+        self.last_dated_card_error = None;
         self.rebuild_camera_initiated_queue();
         Ok(())
     }
 
     pub fn dated_card_status(&self) -> Option<DatedCardSnapshot> {
         self.store.dated_card_snapshot()
+    }
+
+    pub fn last_dated_card_error(&self) -> Option<&str> {
+        self.last_dated_card_error.as_deref()
     }
 
     fn rebuild_camera_initiated_queue(&mut self) {
@@ -1761,7 +1774,18 @@ impl Engine {
         let still_capture_completed = postview_outcome.completed_capture
             || (!postview_outcome.active && req.code == op::INITIATE_CAPTURE);
         if still_capture_completed {
-            let _ = self.store.record_still_capture();
+            match self.store.record_still_capture() {
+                Ok(Some(outcome)) => {
+                    self.last_dated_card_error = None;
+                    if !outcome.created_handles.is_empty() && !outcome.delayed {
+                        self.rebuild_camera_initiated_queue();
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.last_dated_card_error = Some(error);
+                }
+            }
             return;
         }
         let enumerated_handles = req.code == op::GET_OBJECT_HANDLES
@@ -1769,12 +1793,12 @@ impl Engine {
                 && req
                     .params
                     .first()
-                    .and_then(|code| u16::try_from(*code).ok())
+                    .map(|code| *code as u16)
                     .and_then(|code| self.manifest.property(code))
                     .and_then(|prop| prop.computed)
                     == Some(camera_config::ComputedValue::ObjectHandles));
-        if enumerated_handles {
-            let _ = self.store.advance_delayed_enumerations();
+        if enumerated_handles && self.store.advance_delayed_enumerations() > 0 {
+            self.rebuild_camera_initiated_queue();
         }
     }
 
