@@ -52,17 +52,17 @@ pub use lifecycle::{
     CONNECTION_LIFECYCLE_SCHEMA_VERSION,
 };
 pub use model::{
-    parse_hex_bytes, parse_hex_code, parse_hex_u32, Action, ActionEffect, ActionInitiator,
-    ActionInitiatorParameter, ActionInitiatorParameterDeclaration, ActionInitiatorParameterKind,
-    ActionParameter, ActionParameterKind, ActionResponder, ActionVerb, AvailableWhen, AwaitSource,
-    AwaitUntil, BleLiteralWrite, BleStateTrigger, CameraIdentity, CameraInitiatedData,
-    CameraInitiatedHandoff, CameraInitiatedMetadata, CameraInitiatedMetadataPhase,
-    CameraInitiatedMonitorRecovery, CameraInitiatedReceive, CameraInitiatedTransfer,
-    CameraInitiatedTrigger, CameraManifest, CaptureSource, CloseSession, ComputedValue, Connection,
-    ConnectionDiscovery, ConnectionTransition, Control, ControlOwner, ControlReadSource,
-    ControlRole, ControlSurfaceEntry, Descriptor, DescriptorValue, EmitParam, EventDelivery,
-    EventDeliveryContract, FailureCondition, FailureConditionRule, GateFailure, GateRequirement,
-    InitIdentity, InitRetries, InitShape, LiveViewDelivery, LiveViewDeliveryKind,
+    parse_hex_bytes, parse_hex_code, parse_hex_u32, steps_send_operation, Action, ActionEffect,
+    ActionInitiator, ActionInitiatorParameter, ActionInitiatorParameterDeclaration,
+    ActionInitiatorParameterKind, ActionParameter, ActionParameterKind, ActionResponder,
+    ActionVerb, AvailableWhen, AwaitSource, AwaitUntil, BleLiteralWrite, BleStateTrigger,
+    CameraIdentity, CameraInitiatedData, CameraInitiatedHandoff, CameraInitiatedMetadata,
+    CameraInitiatedMetadataPhase, CameraInitiatedMonitorRecovery, CameraInitiatedReceive,
+    CameraInitiatedTransfer, CameraInitiatedTrigger, CameraManifest, CaptureSource, CloseSession,
+    ComputedValue, Connection, ConnectionDiscovery, ConnectionTransition, Control, ControlOwner,
+    ControlReadSource, ControlRole, ControlSurfaceEntry, Descriptor, DescriptorValue, EmitParam,
+    EventDelivery, EventDeliveryContract, FailureCondition, FailureConditionRule, GateFailure,
+    GateRequirement, InitIdentity, InitRetries, InitShape, LiveViewDelivery, LiveViewDeliveryKind,
     LiveViewPeriodicPause, LiveViewSimulationTiming, LiveViewStream, Loop, ManufacturerDefaults,
     Media, MediaFormat, MediaFormatCategory, MissingRuntimeValue, Mode, ModeEntry,
     ModeEntryExecution, ObjectTransferCompletionPolicy, ObjectTransferCompletionTiming,
@@ -2123,37 +2123,6 @@ fn require_valid_failure_conditions(
         }
     }
     Ok(())
-}
-
-/// Whether any `sendOp` step in `steps`, including nested control flow, sends
-/// `operation`.
-fn steps_send_operation(steps: &[Step], operation: u16) -> bool {
-    steps.iter().any(|step| {
-        step.send_op.as_deref().and_then(parse_hex_code) == Some(operation)
-            || step
-                .await_until
-                .as_ref()
-                .is_some_and(|await_until| steps_send_operation(&await_until.on_each, operation))
-            || step.retry.as_ref().is_some_and(|retry| {
-                steps_send_operation(&retry.steps, operation)
-                    || retry
-                        .fallback
-                        .as_ref()
-                        .is_some_and(|fallback| steps_send_operation(fallback, operation))
-            })
-            || step
-                .r#loop
-                .as_ref()
-                .is_some_and(|loop_step| match loop_step {
-                    Loop::ForEach { body, .. } | Loop::Chunk { body, .. } => {
-                        steps_send_operation(body, operation)
-                    }
-                })
-            || step.if_step.as_ref().is_some_and(|condition| {
-                steps_send_operation(&condition.then_steps, operation)
-                    || steps_send_operation(&condition.else_steps, operation)
-            })
-    })
 }
 
 fn require_valid_action_runtime_values(
