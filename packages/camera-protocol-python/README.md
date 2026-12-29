@@ -4,16 +4,18 @@ uniffi-generated Python surface for the ptpsim manufacturer-index FFI.
 Same types and methods as the Swift / Kotlin sides; consume from any
 Python ≥ 3.9.
 
-Primary consumer: client application's test-injection TUI, which uses these
+Typical consumer: a test-injection harness or operator TUI that uses these
 bindings to construct `ScanObservation` values and feed them through
-`recognize` / `establishment` for in-process test fixtures (no real
-BLE radio).
+`recognize` and `establishment` for in-process test fixtures without a real
+BLE radio.
 
 ## Install
 
-Wheels are published as GitHub release assets on each push to `main`,
-attached to a `sha-<8>` release on the merge commit. Pull the wheel for
-your platform from:
+Linux wheels are published as GitHub release assets on pushes to `main` when
+`.github/workflows/linux.yml` selects `python-wheel`
+(`needs.changes.outputs.python == 'true'`, triggered by FFI, workspace, or
+Python packaging changes or `[ALL]`), attached to the merge commit's
+`sha-<sha8>` release. Pull a wheel from:
 
 ```
 https://github.com/epsalmond/ptpsim/releases

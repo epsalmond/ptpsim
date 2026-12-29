@@ -1,7 +1,7 @@
 # Consults
 
-Paired Q&A between ptpsim and its **public-consumer peers**: the client application
-iOS app, the Android consumer, other open clients of the ptpsim manifest/FFI.
+Paired Q&A between ptpsim and its **public-consumer peers**: iOS and Android
+client apps and other open clients of the ptpsim manifest and FFI.
 **Both the request and the reply land here as siblings**, so it's clear that
 a question was asked AND answered.
 
@@ -69,8 +69,8 @@ Request and reply share the same date prefix and topic suffix so they sort
 together. Example:
 
 ```
-2026-06-02-client application-request-to-ptpsim-wireless-tether.md
-2026-06-02-ptpsim-response-to-client application-wireless-tether.md
+2026-06-02-client-app-request-to-ptpsim-wireless-tether.md
+2026-06-02-ptpsim-response-to-client-app-wireless-tether.md
 ```
 
 ## Frontmatter

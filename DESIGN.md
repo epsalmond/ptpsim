@@ -6,16 +6,17 @@ read-when: Making architecture-level decisions or needing the system-wide pictur
 
 # ptpsim: Camera Protocol Simulator
 
-client application is its first consumer and replaces its current C `vcam` with it; ptpsim
-itself is intended to be published as an open-source project, generic across
-manufacturers. Design conflicts are resolved in favor of whichever option gives
-ptpsim a more viable open-source path or broader model support.
+ptpsim is an open-source, manufacturer-generic camera-protocol simulator built
+to replace single-vendor C emulators such as legacy `vcam` implementations.
+Design conflicts are resolved in favor of whichever option gives ptpsim a more
+viable open-source path or broader model support.
 
 ## Purpose
 
-ptpsim is a scriptable camera-protocol platform. It must run a believable
-PTP/IP camera for App Review, support real tethered-shooting workflows, let us iterate quickly in development, and let us
-
+ptpsim is a scriptable camera-protocol platform. It runs a believable PTP/IP
+camera for App Review, supports real tethered-shooting workflows, accelerates
+local development, and lets contributors explore and verify camera protocols
+directly.
 
 The central loop is:
 
@@ -38,7 +39,8 @@ simulator can then reproduce and any client can build on.
 
 ## Design Principles
 
-- Keep packet codecs shared, but keep roles separate. The app (client application, camera control app) is an initiator;
+- Keep packet codecs shared, but keep roles separate. A client app (camera
+  control app) is an initiator;
   the simulator is a responder. They share type-safe protocol primitives and
   manifests, not the same session state machine.
 - Make observed behavior data. Camera model differences, firmware differences,
@@ -65,7 +67,7 @@ simulator can then reproduce and any client can build on.
   a community loop: someone with a camera we do not own runs the probe,
   contributes a manifest, and both this stack and arbitrary third-party apps get
   better camera support. The only private parts are a consumer's own app,
-  backend, and management sidecar (e.g. client application's).
+  backend, and management sidecar.
 - Redistributability is a contributor rule, not a private/public split. Golden
   packets and manifests get a redaction pass (serials, device GUIDs, network
   identifiers); media and firmware fixtures must be synthetic or licensed for
@@ -75,22 +77,23 @@ simulator can then reproduce and any client can build on.
   (wire captures, public specs) so a public manifest is self-justifying; only
   app-internal provenance (a consumer's private docs) is allowed to dangle.
 - ptpsim owns no lifecycle policy. It exposes health, shutdown, and control
-  endpoints and honors `SIGTERM`. Leasing, pooling, and orchestration live in a
-
-- Keep client application's current PTP camera emulator as a short-term compatibility runner. Do not
-  keep expanding its C/Fuji implementation into the long-term architecture.
+  endpoints and honors `SIGTERM`. Leasing, pooling, and orchestration live in
+  the consumer's control plane.
+- Treat any legacy C PTP camera emulator as a short-term compatibility runner.
+  Do not keep expanding a C/Fuji implementation into the long-term
+  architecture.
 
 ## Chosen Direction
 
 Default implementation choices:
 
 - Build ptpsim in Rust.
-- ptpsim lives in its own standalone repo, published open source. client application
-  consumes the published crates (git or crates.io) and deletes its placeholder
-  `camera-protocol-{core,fuji,ffi}` crates in favor of them.
-- Keep the simulator service as a Rust process. Ruby stays in client application's
-  backend/admin/control-plane layer (the management sidecar) and can orchestrate
-  integration tests. The sidecar is a client application concern, not part of ptpsim.
+- ptpsim lives in its own standalone repo, published open source. Consumer apps
+  depend on the published crates or FFI artifacts instead of carrying duplicate
+  `camera-protocol-{core,fuji,ffi}` crates.
+- Keep the simulator service as a Rust process. Any consumer backend, admin
+  layer, or management sidecar lives outside ptpsim (for example in Ruby) and
+  can orchestrate integration tests.
 - Use YAML manifests as the reviewed source format and generate JSON Schema plus
   any Swift/Rust lookup tables from them.
 - Share packet codecs, manifest types, media metadata, and compatibility queries
@@ -274,21 +277,22 @@ workflow handlers.
 
 ## Repository Shape
 
-ptpsim is its own standalone repo, published open source. client application consumes the
-crates as dependencies; its placeholder `camera-protocol-{core,fuji,ffi}` crates
-are deleted in favor of these. A monorepo home was rejected because a generic,
-community-contributable simulator should not carry client application's App Review backend
-or app sources. Captured manifests, redacted golden packets, and fixtures are public. They are
-the community camera-behavior database, not private client application data.
+ptpsim is its own standalone repo, published open source. Consumers depend on
+its crates or FFI artifacts rather than embedding simulator internals in an
+application repo. A monorepo home was rejected because a generic,
+community-contributable simulator should not carry any single consumer's App
+Review backend or app sources. Captured manifests, redacted golden packets, and
+fixtures are public. They are the community camera-behavior database, not
+private application data.
 
 ```text
 crates/
   ptp-core/                 packet codecs, containers, object/property encoders
-  camera-config/          schemas, validation, compatibility queries
+  camera-config/            schemas, validation, compatibility queries
   camera-media-store/       filesystem/object handle model, thumbnails, RAF/MOV/JPG
   camera-sim/               generic responder engine + scripting runtime
   protocol-primitives/      concern-organized framing/quirk/establishment primitives
-  camera-protocol-ffi/      optional Swift/Ruby FFI boundary
+  camera-protocol-ffi/      UniFFI bindings (Swift, Kotlin, Python)
 
 services/
   camera-sim-service/       Rust HTTP/control service plus PTP listeners
@@ -299,9 +303,11 @@ packages/
   fixtures/                 small redistributable media fixtures
 
 tools/
-  camera-initiator/         Headless real-camera PTP/IP initiator over shipping manifests/executors
+  camera-initiator/         headless real-camera PTP/IP initiator over shipping manifests/executors
   camera-simctl/            CLI wrapper for local and remote simulator control
+  camera-sim-tui/           operator console TUI over the control HTTP API
   golden/                   golden-packet capture fixtures for the codec tests
+  uniffi-bindgen/           host-only UniFFI binding generator CLI
 ```
 
 The archived Python mapper seeded the committed descriptor corpus and remains
@@ -321,10 +327,10 @@ Public vs private boundary:
   service and CLI, and the captured camera manifests, captures, and
   redistributable fixtures. Model-specific behavior lives in manifest data, not
   code, so a new camera is a manifest contribution, not a fork.
-- Private (stays in client application): only client application's own app, App Review backend, and
-  management sidecar. Manifests may reference client application-internal evidence docs by
-  id; those references dangle harmlessly in the public repo because evidence is
-  optional at load time.
+- Private (stays with each consumer): the consumer's own app, App Review
+  backend, and management sidecar. Manifests may reference consumer-internal
+  evidence docs by id; those references dangle harmlessly in the public repo
+  because evidence is optional at load time.
 
 Contributor hygiene before anything lands public: golden packets and manifests pass a
 redaction step (serials, device GUIDs, network identifiers), and media/firmware
@@ -606,7 +612,7 @@ All nontrivial entries should reference an evidence id:
 evidence:
   appLiveViewCapture:
     kind: wire-capture
-    path: client application/apps/apple/docs/APP_LIVEVIEW_CODE_MAP.md
+    path: consumer-app/docs/APP_LIVEVIEW_CODE_MAP.md
     date: "2026-05-23"
   tetherStateMachine:
     path: fuji-remote/TETHER_STATE_MACHINE.md
@@ -777,13 +783,15 @@ Responsibilities:
 - Load manifest and scenario files.
 - Serve fixed or mounted media.
 - Emit structured logs.
-- Shut down on `POST /shutdown` or `SIGTERM`. Accept loops stop, and in-flight
-  connections, including transfers, are aborted immediately without a drain
-  window.
+- Shut down on `POST /shutdown` or `SIGTERM`. Accept loops stop; the command
+  loop aborts in-flight handlers and waits for them via `JoinSet::shutdown()`
+  so lifecycle finalizers finish before `run()` returns, while auxiliary
+  listeners abort in-flight connections when dropped. There is no graceful
+  transfer drain window.
 
 The instance is lease-agnostic. It does not know about reviewer leases, pools,
-
-that (see "Control Plane Boundary").
+or external control planes; the consumer's orchestration layer owns that (see
+"Control Plane Boundary").
 
 Default ports:
 
@@ -823,9 +831,10 @@ Response (the exact shape `camera_sim_service::control::Health` emits today):
 ```
 
 Control endpoints should be enabled only on a private interface or protected by
+authentication.
 
-records bounded payload metadata. The lifecycle trace remains a bounded
-operator projection; large live-view bodies and repetitive polling are
+`GET /trace` records bounded payload metadata. The lifecycle trace remains a
+bounded operator projection; large live-view bodies and repetitive polling are
 intentionally excluded, and its response reports dropped and truncated counts.
 
 Implemented:
@@ -901,18 +910,18 @@ Deployment image:
 - Runtime contains only simulator binaries, manifests, schemas, and fixed media.
 - Media can be baked into the image for App Review or mounted for lab runs.
 - Same image runs on `linux/amd64` and `linux/arm64`.
-
-  process with explicit per-instance socket binding if operationally simpler.
+- Multiple instances can run as separate containers or separate processes on
+  one host with explicit per-instance socket binding if operationally simpler.
 
 ## Control Plane Boundary
 
 ptpsim's only orchestration surface is HTTP plus `SIGTERM`. Everything about
 when instances start, how many run, who they belong to, and how long they live
-
-JetStream, leasing, and pooling out of the published binary.
+stays in the consumer's control plane. This keeps NATS JetStream, leasing, and
+pooling out of the published binary.
 
 ```text
-
+consumer control plane / sidecar  (leases, pool inventory, lifecycle policy)
   |  spawn process, pass profile + bind + media
   |  poll GET /healthz, aggregate into pool inventory
   |  POST /shutdown or SIGTERM to retire
@@ -920,14 +929,14 @@ JetStream, leasing, and pooling out of the published binary.
 ptpsim instance  (HTTP control + PTP/IP listeners, no lease awareness)
 ```
 
-
-vcam: a host-side agent consumes NATS commands (`vcam.cmd.{up,down,restart}`)
-and publishes a `vcam_pool` KV inventory snapshot that the backend mirrors into
+For example, a consumer replacing a legacy `vcam` pool can keep its host-side
+agent that consumes queue commands (such as `vcam.cmd.{up,down,restart}`) and
+publishes a `vcam_pool` KV inventory snapshot that its backend mirrors into
 `review_camera_instances`. Migrating to ptpsim means that agent (a) spawns the
 ptpsim binary instead of `vcam`, and (b) builds the inventory snapshot by
 polling each instance's `/healthz` instead of vcam's mechanism. The
-NATS/KV/lease contract is unchanged and stays in client application. The `/healthz`
-response shape below is the contract the sidecar depends on.
+NATS/KV/lease contract is unchanged and stays in the consumer's control plane.
+The `/healthz` response shape above is the contract the sidecar depends on.
 
 ## Scriptability
 
@@ -1223,7 +1232,7 @@ reserved `operator.*` namespace and never masquerade as camera actions.
   the camera/PTP interface entirely. Dev/test only.
 - ptpsim is the camera responder: the PTP/IP wire, and optionally the BLE GATT
   side over a loopback socket. Dev, test, and production verification (it is
-  the binary a client application leases for App Review).
+  the binary a consumer leases for App Review).
 
 In review and production the app's direct-connect path skips BLE and Wi-Fi and
 opens PTP/IP directly, so ptpsim stands alone with no TUI involved. Local
@@ -1252,19 +1261,19 @@ The existing backend lease model stays valid:
 - If the pool is empty, the app reports review camera unavailable and leaves the
   normal app path intact.
 
-Profile-key reconciliation: client application's backend keys profiles as `fuji_gfx100ii`
-(`Runtime::Service` `PROFILES` → `{display_name, model}`), while ptpsim profile
-ids look like `fuji/gfx100ii/fw0230`. Since ptpsim naming wins, client application
-refactors its `PROFILES` keys (and the `vcam_pool` snapshot `profile` field) to
-the ptpsim id. The `model` string must stay the real `GFX100 II` so the app's
-model-based feature gating still fires; only `display_name` is the test marker.
+Profile-key reconciliation: if a consumer backend keys profiles as
+`fuji_gfx100ii` (`Runtime::Service` `PROFILES` → `{display_name, model}`),
+while ptpsim profile ids look like `fuji/gfx100ii/fw0230`, ptpsim naming wins
+and the consumer refactors its `PROFILES` keys (and the `vcam_pool` snapshot
+`profile` field) to the ptpsim id. The `model` string must stay the real
+`GFX100 II` so model-based feature gating still fires; only `display_name` is
+the test marker.
 
-
-by polling each instance's `/healthz`. The aggregate snapshot it writes:
+A consumer's pool manager builds its aggregate inventory snapshot by polling
+each instance's `/healthz`. The aggregate snapshot it writes:
 
 ```json
 {
-
   "capacity": 8,
   "count": 3,
   "instances": [
@@ -1286,8 +1295,8 @@ by polling each instance's `/healthz`. The aggregate snapshot it writes:
 Phase 1: reference app AP PTP/IP.
 
 - Command socket on `55740`.
-- Through-picture MJPEG live stream on `55741`.
-- Event socket on `55742`.
+- Event socket on `55741`.
+- Through-picture MJPEG live stream on `55742`.
 - Fuji image import and live view workflows.
 - IPv6 direct bind for cloud review instances. (Apple review environment is ipv4-free)
 
@@ -1586,7 +1595,7 @@ Test layers:
 - Fuji workflow state-machine tests.
 - Golden packet tests from real captures and known-good probe runs.
 - Script runner tests for strict and permissive scenarios.
-- Black-box smoke client similar to current `scripts/smoke-gfx100ii.py`.
+- Black-box smoke tests over real PTP/IP sockets (`services/camera-sim-service/tests/smoke.rs` and `scripts/acceptance-transfer-teardown.sh`).
 - App integration tests that run the simulator and drive the real app client.
 - Soak tests for multiple concurrent leased instances on one 1 GB VM.
 
@@ -1638,7 +1647,7 @@ The tethered-shooting product target is higher:
 
 ## Migration Plan
 
-1. Freeze client application's current C vcam scope to App Review and existing smoke
+1. Freeze the legacy C vcam scope to App Review and existing smoke
    coverage.
 2. Stand up the standalone ptpsim repo and add `ptp-core` with packet and PTP
    object/property encoders.
@@ -1649,11 +1658,11 @@ The tethered-shooting product target is higher:
 6. Implement reference app live-view sockets and directory-backed MJPEG streaming.
 7. Add control API (`/healthz`, `/shutdown`, scenario/fault/trace) and scenario
    runner.
-8. client application refactor: delete placeholder `camera-protocol-{core,fuji,ffi}`
+8. Consumer refactor: delete placeholder `camera-protocol-{core,fuji,ffi}`
    crates and depend on the published ptpsim crates; land the redacted GFX100 II
-   manifest in ptpsim's public `packages/camera-config-data`; reconcile client application's
+   manifest in ptpsim's public `packages/camera-config-data`; reconcile consumer
    `PROFILES` keys to ptpsim profile ids.
-9. Point the client application management sidecar at the ptpsim binary and have it build
+9. Point the consumer management sidecar at the ptpsim binary and have it build
    the `vcam_pool` inventory snapshot by polling `/healthz`.
 10. Run the app against ptpsim in review mode.
 11. Move cloud pool from the C vcam image to the ptpsim image.
@@ -1687,19 +1696,19 @@ The tethered-shooting product target is higher:
 
 ## Resolved Implementation Decisions
 
-- Repo: ptpsim is a standalone open-source repo. client application consumes the published
-  crates and deletes its placeholder `camera-protocol-*` crates. Monorepo
+- Repo: ptpsim is a standalone open-source repo. Consumers depend on the
+  published crates and delete placeholder `camera-protocol-*` crates. Monorepo
   rejected because a generic, community-contributable simulator should not carry
-  client application's app/backend.
+  any consumer's app or backend.
 - Crate names: ptpsim naming (`ptp-core`, `camera-sim`, `camera-config`, …)
-  wins over client application's `camera-protocol-*`; client application refactors to match.
+  wins over legacy `camera-protocol-*` names; consumers refactor to match.
   Published crates carry a `ptpsim-` prefix to avoid crates.io collisions.
 - No per-manufacturer crates. One generic `camera-sim` engine + a concern-organized
   `protocol-primitives` registry; manufacturer differences are manifest data.
   Adding a camera is a data PR, not a new crate (the anti-vcam test).
 - Control plane: ptpsim is lease-agnostic. It exposes `/healthz`, `/shutdown`,
-  and control endpoints, and honors `SIGTERM`. Leasing/pooling/NATS stay in
-  client application's management sidecar, which builds pool inventory by polling
+  and control endpoints, and honors `SIGTERM`. Leasing, pooling, and NATS stay
+  in the consumer's management sidecar, which builds pool inventory by polling
   `/healthz`. A management sidecar talking to NATS is acceptable; it is not part
   of ptpsim.
 - Open-source boundary: the whole simulator is public. That covers engine, schema, probe,
@@ -1710,8 +1719,8 @@ The tethered-shooting product target is higher:
 - Manifest format: YAML source with generated JSON Schema.
 - Swift boundary: generated Swift tables first; Rust FFI only for logic that
   would otherwise be duplicated incorrectly.
-- Ruby: keep leasing/control-plane code in Ruby (client application sidecar); run protocol
-  runtime in Rust (ptpsim).
+- Ruby: keep leasing and control-plane code outside ptpsim (for example in a
+  consumer sidecar); run the protocol runtime in Rust (ptpsim).
 - TUI: orthogonal to ptpsim. TUI owns BLE/app-state injection (dev/test only);
   ptpsim owns the PTP/IP wire (dev/test/production-verification).
 - Observation tool: `camera-initiator`, the headless role of the shipping Rust

@@ -65,8 +65,12 @@ triggering commit. Parallel jobs upload only their own named assets.
 | --- | --- |
 | `CameraProtocolFFI-<sha8>.aar` | Android native libraries and Kotlin bindings |
 | `CameraProtocolFFI-android-<sha8>.checksum` | SHA-256 of the Android AAR |
-| `CameraProtocolFFI-<sha8>.xcframework.zip` | Apple binary distribution |
+| `CameraProtocolFFI-<sha8>.xcframework.zip` | Zipped Apple `CameraProtocolFFI.xcframework` for Swift Package Manager |
+| `CameraProtocolFFI-<sha8>.tar.gz` | Gzip tarball of Apple `CameraProtocolFFI.xcframework` |
 | `CameraProtocolFFI-<sha8>.checksum` | SHA-256 of the Apple ZIP for Swift Package Manager |
+| `camera-config-data-<sha8>.tar.gz` | Tarball of `packages/camera-config-data/` manifest data |
+| `camera-config-data-<sha8>.checksum` | SHA-256 of `camera-config-data-<sha8>.tar.gz` |
+| `camera_protocol_ffi-<version>-*.whl` | Linux Python wheel built by `python-wheel` |
 
 The Android qualifier prevents its checksum from overwriting the Apple
 checksum when both platforms publish the same commit. Apple promotion and
