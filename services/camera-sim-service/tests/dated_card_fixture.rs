@@ -5,8 +5,9 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
+use camera_config::CameraManifest;
 use camera_media_store::dated_card::parse_ptp_datetime;
-use camera_sim::{DatedCardFixtureConfig, DatedCardShutterPlanSpec};
+use camera_sim::{DatedCardFixtureConfig, DatedCardShutterFilesSpec, DatedCardShutterPlanSpec};
 use camera_sim_service::{Config, Server, SimulationOptions};
 use protocol_primitives::{build_app_init, fuji_framing};
 use ptp_core::codes::{format, op as code, resp};
@@ -256,9 +257,125 @@ fn assert_decodable_jpeg(bytes: &[u8]) {
     assert!(!pixels.is_empty());
 }
 
+fn read_d212_reserved_count(
+    stream: &mut TcpStream,
+    tid: &mut u32,
+    manifest: &CameraManifest,
+) -> u32 {
+    *tid += 1;
+    write_frame(
+        stream,
+        &op_frame(code::GET_DEVICE_PROP_VALUE, *tid, vec![0xd212]),
+    );
+    let bytes = read_data_reply(stream);
+    let payload = manifest
+        .property(0xd212)
+        .and_then(|prop| prop.payload.as_ref())
+        .expect("D212 payload descriptor in manifest");
+    let (count_width, code_width, default_value_width) = payload.record_widths();
+    let descriptor = protocol_primitives::quirk::RecordStreamDescriptor::new(
+        protocol_primitives::quirk::RecordStreamLayout::new(
+            count_width,
+            code_width,
+            default_value_width,
+        )
+        .unwrap(),
+        payload.members.iter().map(|member| {
+            let code = camera_config::parse_hex_code(member.code()).unwrap();
+            let encoding = match member.encoding(default_value_width) {
+                camera_config::RecordValueEncoding::Fixed { width } => {
+                    protocol_primitives::quirk::RecordValueEncoding::Fixed { width }
+                }
+                camera_config::RecordValueEncoding::Signed { width } => {
+                    protocol_primitives::quirk::RecordValueEncoding::Signed { width }
+                }
+                camera_config::RecordValueEncoding::PtpString => {
+                    protocol_primitives::quirk::RecordValueEncoding::PtpString
+                }
+            };
+            (code, encoding)
+        }),
+    )
+    .unwrap();
+    protocol_primitives::quirk::parse_typed_record_stream(&bytes, &descriptor)
+        .unwrap()
+        .records
+        .into_iter()
+        .find_map(|(code, value)| match (code, value) {
+            (0xdf41, ptp_core::PropValue::U32(value)) => Some(value),
+            _ => None,
+        })
+        .expect("DF41 reserved count in D212")
+}
+
+fn extract_exif_datetimes(jpeg: &[u8]) -> (String, String) {
+    assert!(jpeg.starts_with(&[0xff, 0xd8]));
+    let mut pos = 2usize;
+    while pos + 4 <= jpeg.len() {
+        assert_eq!(jpeg[pos], 0xff);
+        let marker = jpeg[pos + 1];
+        let seg_len = u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]) as usize;
+        let data_start = pos + 4;
+        let data_end = pos + 2 + seg_len;
+        if marker == 0xe1 && jpeg[data_start..data_end].starts_with(b"Exif\0\0") {
+            let tiff = &jpeg[data_start + 6..data_end];
+            assert_eq!(&tiff[0..2], b"II");
+            let u16_le = |off: usize| u16::from_le_bytes([tiff[off], tiff[off + 1]]);
+            let u32_le = |off: usize| {
+                u32::from_le_bytes([tiff[off], tiff[off + 1], tiff[off + 2], tiff[off + 3]])
+            };
+            let ifd0 = u32_le(4) as usize;
+            let count0 = u16_le(ifd0) as usize;
+            let mut date_time = None;
+            let mut exif_ifd = None;
+            for i in 0..count0 {
+                let entry = ifd0 + 2 + i * 12;
+                let tag = u16_le(entry);
+                let count = u32_le(entry + 4) as usize;
+                let value_or_offset = u32_le(entry + 8) as usize;
+                match tag {
+                    0x0132 => {
+                        date_time = Some(
+                            std::str::from_utf8(&tiff[value_or_offset..value_or_offset + count])
+                                .unwrap()
+                                .to_string(),
+                        );
+                    }
+                    0x8769 => exif_ifd = Some(value_or_offset),
+                    _ => {}
+                }
+            }
+            let exif_offset = exif_ifd.expect("ExifIFDPointer tag 0x8769");
+            let count_exif = u16_le(exif_offset) as usize;
+            let mut date_time_original = None;
+            for i in 0..count_exif {
+                let entry = exif_offset + 2 + i * 12;
+                let tag = u16_le(entry);
+                let count = u32_le(entry + 4) as usize;
+                let offset = u32_le(entry + 8) as usize;
+                if tag == 0x9003 {
+                    date_time_original = Some(
+                        std::str::from_utf8(&tiff[offset..offset + count])
+                            .unwrap()
+                            .to_string(),
+                    );
+                }
+            }
+            return (
+                date_time.expect("DateTime tag 0x0132"),
+                date_time_original.expect("DateTimeOriginal tag 0x9003"),
+            );
+        }
+        pos = data_end;
+    }
+    panic!("no EXIF APP1 segment found");
+}
+
 #[test]
 fn dated_card_reconciles_still_captures_burst_missing_delayed_failed_cancelled_and_reset() {
     let static_card = tmp_static_card();
+    let manifest_yaml = real_gfx_manifest();
+    let manifest = CameraManifest::from_yaml(&manifest_yaml).expect("parse gfx100ii manifest");
     let raw_fixture = std::fs::read_to_string(repo_path(SHIPPED_DATED_CARD_FIXTURE))
         .expect("read shipped fixture");
     let parsed_fixture: DatedCardFixtureConfig =
@@ -274,7 +391,7 @@ fn dated_card_reconciles_still_captures_burst_missing_delayed_failed_cancelled_a
                 instance_id: "dated-card-e2e".into(),
                 profile: "fuji/gfx100ii/fw0230".into(),
                 connection: "app".into(),
-                manifest_yaml: real_gfx_manifest(),
+                manifest_yaml,
                 media_root: static_card.path().to_path_buf(),
                 command_bind: Some("127.0.0.1:0".parse().unwrap()),
                 liveview_bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -321,6 +438,7 @@ fn dated_card_reconciles_still_captures_burst_missing_delayed_failed_cancelled_a
     let mut tid = 1u32;
 
     enter_image_transfer_and_bootstrap(&mut cmd, &mut tid);
+    assert_eq!(read_d212_reserved_count(&mut cmd, &mut tid, &manifest), 4);
     let (baseline_count, baseline_handles) = read_object_count_and_handles(&mut cmd, &mut tid);
     assert_eq!(baseline_count, 4);
     assert_eq!(baseline_handles, vec![3, 4, 5, 6]);
@@ -368,6 +486,13 @@ fn dated_card_reconciles_still_captures_burst_missing_delayed_failed_cancelled_a
         baseline_jpg_info.object_compressed_size,
     );
     assert_decodable_jpeg(&baseline_jpg_bytes);
+    assert_eq!(
+        extract_exif_datetimes(&baseline_jpg_bytes),
+        (
+            "2026:05:18 11:49:00\0".to_string(),
+            "2026:05:18 11:49:00\0".to_string(),
+        )
+    );
     let baseline_raf_bytes = download_object_partial(
         &mut cmd,
         &mut tid,
@@ -375,6 +500,19 @@ fn dated_card_reconciles_still_captures_burst_missing_delayed_failed_cancelled_a
         baseline_raf_info.object_compressed_size,
     );
     assert!(baseline_raf_bytes.starts_with(b"FUJIFILMCCD-RAW"));
+    let raf_preview_offset =
+        u32::from_be_bytes(baseline_raf_bytes[0x54..0x58].try_into().unwrap()) as usize;
+    let raf_preview_len =
+        u32::from_be_bytes(baseline_raf_bytes[0x58..0x5c].try_into().unwrap()) as usize;
+    assert_eq!(
+        extract_exif_datetimes(
+            &baseline_raf_bytes[raf_preview_offset..raf_preview_offset + raf_preview_len]
+        ),
+        (
+            "2026:05:18 11:49:00\0".to_string(),
+            "2026:05:18 11:49:00\0".to_string(),
+        )
+    );
 
     // Switch mode in-session to shooting/stills and open live view.
     tid += 1;
@@ -412,8 +550,80 @@ fn dated_card_reconciles_still_captures_burst_missing_delayed_failed_cancelled_a
     );
     read_ok(&mut cmd);
 
-    // Verify neither failed nor cancelled release created a photo after mode change.
+    // Faulted 0x9022 postview read must not create a photo either.
+    tid += 1;
+    write_frame(
+        &mut cmd,
+        &op_frame(code::INITIATE_OPEN_CAPTURE, tid, vec![0, 0]),
+    );
+    read_ok(&mut cmd);
+    let (status, _) = http_request(
+        control_addr,
+        "POST",
+        "/faults",
+        Some(
+            r#"{"operation":"0x9022","count":1,"mutation":{"type":"failResponse","response":"0x2002"}}"#,
+        ),
+    );
+    assert_eq!(status, 200);
+    tid += 1;
+    write_frame(&mut cmd, &op_frame(code::INITIATE_CAPTURE, tid, vec![0, 0]));
+    read_ok(&mut cmd);
+    tid += 1;
+    write_frame(&mut cmd, &op_frame(0x9022, tid, vec![]));
+    assert_eq!(read_response_code(&mut cmd), resp::GENERAL_ERROR);
+    tid += 1;
+    write_frame(
+        &mut cmd,
+        &op_frame(code::TERMINATE_OPEN_CAPTURE, tid, vec![3]),
+    );
+    read_ok(&mut cmd);
+
+    // Cancelled release via CloseSession before 0x9022 must not create a photo.
+    tid += 1;
+    write_frame(
+        &mut cmd,
+        &op_frame(code::INITIATE_OPEN_CAPTURE, tid, vec![0, 0]),
+    );
+    read_ok(&mut cmd);
+    tid += 1;
+    write_frame(&mut cmd, &op_frame(code::INITIATE_CAPTURE, tid, vec![0, 0]));
+    read_ok(&mut cmd);
+    tid += 1;
+    write_frame(&mut cmd, &op_frame(code::CLOSE_SESSION, tid, vec![]));
+    read_ok(&mut cmd);
+    drop(cmd);
+
+    // Cancelled release via abrupt TCP disconnect before 0x9022 must not create a photo.
+    let mut cmd = connect_app_session(command_addr, 11);
+    let mut tid = 1u32;
+    tid += 1;
+    set_prop(&mut cmd, tid, 0xdf01, &0x16u16.to_le_bytes());
+    tid += 1;
+    write_frame(
+        &mut cmd,
+        &op_frame(code::INITIATE_OPEN_CAPTURE, tid, vec![0, 0]),
+    );
+    read_ok(&mut cmd);
+    tid += 1;
+    write_frame(&mut cmd, &op_frame(code::INITIATE_CAPTURE, tid, vec![0, 0]));
+    read_ok(&mut cmd);
+    drop(cmd);
+    // Allow the service to observe EOF and clear the prior session before reconnecting.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while http_request(control_addr, "GET", "/state", None).1["session_open"] == true {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "session should close after disconnect"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Verify none of the failed or cancelled releases created a photo.
+    let mut cmd = connect_app_session(command_addr, 12);
+    let mut tid = 1u32;
     enter_image_transfer_and_bootstrap(&mut cmd, &mut tid);
+    assert_eq!(read_d212_reserved_count(&mut cmd, &mut tid, &manifest), 4);
     let (after_failed_count, after_failed_handles) =
         read_object_count_and_handles(&mut cmd, &mut tid);
     assert_eq!(after_failed_count, 4);
@@ -452,6 +662,11 @@ fn dated_card_reconciles_still_captures_burst_missing_delayed_failed_cancelled_a
     let (burst_count, burst_handles) = read_object_count_and_handles(&mut cmd, &mut tid);
     assert_eq!(burst_count, 8);
     assert_eq!(burst_handles, vec![3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(read_d212_reserved_count(&mut cmd, &mut tid, &manifest), 8);
+    assert_eq!(
+        http_request(control_addr, "GET", "/state", None).1["props"]["0xdf41"],
+        8
+    );
 
     // Baseline bytes remain stable across mode change and reconnection.
     assert_eq!(
@@ -487,6 +702,20 @@ fn dated_card_reconciles_still_captures_burst_missing_delayed_failed_cancelled_a
         download_object_partial(&mut cmd, &mut tid, 8, shot1_raf.object_compressed_size);
     assert_decodable_jpeg(&shot1_jpg_bytes);
     assert_decodable_jpeg(&shot2_jpg_bytes);
+    assert_eq!(
+        extract_exif_datetimes(&shot1_jpg_bytes),
+        (
+            "2026:05:18 11:49:10\0".to_string(),
+            "2026:05:18 11:49:10\0".to_string(),
+        )
+    );
+    assert_eq!(
+        extract_exif_datetimes(&shot2_jpg_bytes),
+        (
+            "2026:05:18 11:49:10\0".to_string(),
+            "2026:05:18 11:49:10\0".to_string(),
+        )
+    );
     assert_ne!(shot1_jpg_bytes, shot2_jpg_bytes);
     assert!(shot1_raf_bytes.starts_with(b"FUJIFILMCCD-RAW"));
     assert_eq!(
@@ -519,11 +748,17 @@ fn dated_card_reconciles_still_captures_burst_missing_delayed_failed_cancelled_a
     assert_eq!(read_response_code(&mut cmd), resp::INVALID_OBJECT_HANDLE);
 
     // Enumeration pass 1: missing shutter added nothing, delayed shutter is still hidden.
+    assert_eq!(read_d212_reserved_count(&mut cmd, &mut tid, &manifest), 8);
     let (pass1_count, pass1_handles) = read_object_count_and_handles(&mut cmd, &mut tid);
     assert_eq!(pass1_count, 8);
     assert_eq!(pass1_handles, vec![3, 4, 5, 6, 7, 8, 9, 10]);
 
-    // Enumeration pass 2: delayed capture is now exposed with its capture date and bytes.
+    // Enumeration pass 2: delayed capture is now exposed, and 0xdf41 stays in sync.
+    assert_eq!(read_d212_reserved_count(&mut cmd, &mut tid, &manifest), 10);
+    assert_eq!(
+        http_request(control_addr, "GET", "/state", None).1["props"]["0xdf41"],
+        10
+    );
     let (pass2_count, pass2_handles) = read_object_count_and_handles(&mut cmd, &mut tid);
     assert_eq!(pass2_count, 10);
     assert_eq!(pass2_handles, vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
@@ -543,6 +778,7 @@ fn dated_card_reconciles_still_captures_burst_missing_delayed_failed_cancelled_a
     assert_eq!(status, 200);
     assert_eq!(reset_json["visibleObjects"], 4);
     assert_eq!(reset_json["capturesCompleted"], 0);
+    assert_eq!(read_d212_reserved_count(&mut cmd, &mut tid, &manifest), 4);
 
     let (reset_count, reset_handles) = read_object_count_and_handles(&mut cmd, &mut tid);
     assert_eq!(reset_count, 4);
@@ -639,6 +875,28 @@ fn dated_card_supports_runtime_opt_in_reveal_and_rejects_pcss_conflicts() {
     });
     let (status, body) = http_request(pcss_control, "PUT", "/control/dated-card", Some("{}"));
     assert_eq!(status, 400, "PCSS server must reject dated card: {body}");
+
+    // DELETE /control/dated-card while disabled must be a no-op that never rescans
+    // --media-root or disturbs an active PCSS transfer queue.
+    let pcss_state_before = http_request(pcss_control, "GET", "/state", None).1;
+    std::fs::write(
+        static_card.path().join("DCIM/100_FUJI/ADDED_LATER.JPG"),
+        b"\xff\xd8LATER\xff\xd9",
+    )
+    .unwrap();
+    let (status, deleted) = http_request(pcss_control, "DELETE", "/control/dated-card", None);
+    assert_eq!(status, 200);
+    assert_eq!(deleted["enabled"], false);
+    let pcss_state_after = http_request(pcss_control, "GET", "/state", None).1;
+    assert_eq!(
+        pcss_state_after["media"]["objects"],
+        pcss_state_before["media"]["objects"]
+    );
+    assert_eq!(
+        pcss_state_after["transfer_queues"],
+        pcss_state_before["transfer_queues"]
+    );
+    std::fs::remove_file(static_card.path().join("DCIM/100_FUJI/ADDED_LATER.JPG")).unwrap();
     let _ = pcss_stop.send(());
     rt.block_on(pcss_handle).unwrap();
 
@@ -677,10 +935,20 @@ fn dated_card_supports_runtime_opt_in_reveal_and_rejects_pcss_conflicts() {
     let custom = DatedCardFixtureConfig {
         card_id: "runtime-card".into(),
         baseline_pairs: 1,
-        shutters: vec![DatedCardShutterPlanSpec {
-            delay_enumerations: 5,
-            ..Default::default()
-        }],
+        shutters: vec![
+            DatedCardShutterPlanSpec {
+                delay_enumerations: 5,
+                ..Default::default()
+            },
+            DatedCardShutterPlanSpec {
+                files: DatedCardShutterFilesSpec::JpegOnly,
+                ..Default::default()
+            },
+            DatedCardShutterPlanSpec {
+                delay_enumerations: 1,
+                ..Default::default()
+            },
+        ],
         ..DatedCardFixtureConfig::default()
     };
     let (status, enabled) = http_request(
@@ -716,10 +984,21 @@ fn dated_card_supports_runtime_opt_in_reveal_and_rejects_pcss_conflicts() {
     assert_eq!(revealed["visibleObjects"], 4);
     assert_eq!(revealed["pendingObjects"], 0);
 
+    // Second shutter exercises files: "jpegOnly" (adds DSCF0003.JPG with no RAF sibling).
+    let _ = fire_app_still_shutter(&mut cmd, &mut tid);
+    // Third shutter adds a 1-enumeration delayed pair to check upper-bit narrowed 0x0001_d621.
+    let _ = fire_app_still_shutter(&mut cmd, &mut tid);
+
     enter_image_transfer_and_bootstrap(&mut cmd, &mut tid);
-    let (count, handles) = read_object_count_and_handles(&mut cmd, &mut tid);
-    assert_eq!(count, 4);
-    assert_eq!(handles, vec![3, 4, 5, 6]);
+    // Narrowed property code 0x0001_d621 enumerates handles AND ticks delayed visibility.
+    tid += 1;
+    write_frame(
+        &mut cmd,
+        &op_frame(code::GET_DEVICE_PROP_VALUE, tid, vec![0x0001_d621]),
+    );
+    let narrowed_bytes = read_data_reply(&mut cmd);
+    let narrowed_handles = Reader::new(&narrowed_bytes).ptp_array(|r| r.u32()).unwrap();
+    assert_eq!(narrowed_handles, vec![3, 4, 5, 6, 7]);
     assert_eq!(
         read_object_info(&mut cmd, &mut tid, 5).filename,
         "DSCF0002.JPG"
@@ -727,6 +1006,22 @@ fn dated_card_supports_runtime_opt_in_reveal_and_rejects_pcss_conflicts() {
     assert_eq!(
         read_object_info(&mut cmd, &mut tid, 6).filename,
         "DSCF0002.RAF"
+    );
+    let jpeg_only = read_object_info(&mut cmd, &mut tid, 7);
+    assert_eq!(jpeg_only.filename, "DSCF0003.JPG");
+    assert_eq!(jpeg_only.object_format, format::EXIF_JPEG);
+
+    // Next enumeration sees the delayed pair revealed by the narrowed 0x0001_d621 read.
+    let (count, handles) = read_object_count_and_handles(&mut cmd, &mut tid);
+    assert_eq!(count, 7);
+    assert_eq!(handles, vec![3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(
+        read_object_info(&mut cmd, &mut tid, 8).filename,
+        "DSCF0004.JPG"
+    );
+    assert_eq!(
+        read_object_info(&mut cmd, &mut tid, 9).filename,
+        "DSCF0004.RAF"
     );
 
     drop(cmd);
