@@ -1818,6 +1818,42 @@ fn algorithmic_value_decode_crosses_the_ffi_seam() {
 }
 
 #[test]
+fn algorithmic_fnumber_encode_crosses_the_ffi_seam() {
+    for s in [store(), consolidated_store()] {
+        assert_eq!(
+            s.encode_property(0x5007, "F3.6".into())
+                .expect("unlisted f-number encodes"),
+            360_u16.to_le_bytes().to_vec()
+        );
+        for (raw, label) in [
+            (95_u16, "F0.95"),
+            (200_u16, "F2.0"),
+            (360_u16, "F3.6"),
+            (1000_u16, "F10"),
+            (1050_u16, "F10.5"),
+            (1200_u16, "F12"),
+            (4500_u16, "F45"),
+        ] {
+            let decoded = s
+                .decode_property(0x5007, i64::from(raw))
+                .unwrap_or_else(|| panic!("0x5007 raw {raw} decodes"));
+            assert_eq!(decoded.label, label);
+            assert_eq!(
+                s.encode_property(0x5007, decoded.label)
+                    .unwrap_or_else(|e| panic!("0x5007 label {label} encodes: {e}")),
+                raw.to_le_bytes().to_vec()
+            );
+        }
+        for invalid in ["F0", "F-2.8", "F3.655", "f3.6", "F700", "AUTO"] {
+            assert!(
+                s.encode_property(0x5007, invalid.into()).is_err(),
+                "0x5007 must reject {invalid:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn property_sentinel_codec_does_not_require_legacy_label_rows() {
     let yaml = r#"
 schema: camera-config/v1
