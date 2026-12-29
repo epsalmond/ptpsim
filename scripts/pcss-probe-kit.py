@@ -74,6 +74,53 @@ MANIFEST_TYPE_MAP: dict[str, str] = {
     "string": "str",
 }
 
+OBSERVATION_TYPE_TO_PTP: dict[str, str] = {
+    "undef": "UNDEF",
+    "i8": "INT8",
+    "int8": "INT8",
+    "u8": "UINT8",
+    "uint8": "UINT8",
+    "i16": "INT16",
+    "int16": "INT16",
+    "u16": "UINT16",
+    "uint16": "UINT16",
+    "i32": "INT32",
+    "int32": "INT32",
+    "u32": "UINT32",
+    "uint32": "UINT32",
+    "i64": "INT64",
+    "int64": "INT64",
+    "u64": "UINT64",
+    "uint64": "UINT64",
+    "str": "STR",
+    "string": "STR",
+    "u8a": "ARRAY_UINT8",
+    "u16a": "ARRAY_UINT16",
+    "u32a": "ARRAY_UINT32",
+}
+
+KIND_TO_PTP_CODE: dict[str, int] = {
+    "undef": 0x0000,
+    "i8": 0x0001,
+    "int8": 0x0001,
+    "u8": 0x0002,
+    "uint8": 0x0002,
+    "i16": 0x0003,
+    "int16": 0x0003,
+    "u16": 0x0004,
+    "uint16": 0x0004,
+    "i32": 0x0005,
+    "int32": 0x0005,
+    "u32": 0x0006,
+    "uint32": 0x0006,
+    "i64": 0x0007,
+    "int64": 0x0007,
+    "u64": 0x0008,
+    "uint64": 0x0008,
+    "str": 0xFFFF,
+    "string": 0xFFFF,
+}
+
 PTP_OBJECT_FORMATS: dict[int, str] = {
     0x300D: "MOV",
     0x3801: "JPEG",
@@ -143,12 +190,23 @@ STEP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 
 def normalize_hex_code(code: int | str) -> tuple[int, str]:
-    """Return (int_code, '0xabcd') for an integer or hex string code."""
+    """Return (int_code, '0xabcd') for an integer or hexadecimal string code."""
+    if isinstance(code, bool):
+        raise ValueError(f"Boolean is not a valid 16-bit code: {code!r}")
     if isinstance(code, int):
         val = code
     elif isinstance(code, str):
-        text = code.strip().lower()
-        val = int(text, 16) if text.startswith("0x") else int(text, 16 if any(c in text for c in "abcdef") else 0)
+        text = code.strip()
+        if not text:
+            raise ValueError("Empty property or operation code")
+        if text.lower().startswith("0x"):
+            val = int(text, 16)
+        elif re.fullmatch(r"[0-9A-Fa-f]{4}", text):
+            val = int(text, 16)
+        else:
+            raise ValueError(
+                f"Ambiguous string code {code!r}: use '0x' prefix or a 4-digit hex code"
+            )
     else:
         raise ValueError(f"Unsupported property or operation code: {code!r}")
     if not (0 <= val <= 0xFFFF):
@@ -1046,12 +1104,65 @@ def extract_census_from_transactions(txns: list[dict[str, Any]]) -> tuple[dict[s
     return dev_info, props
 
 
+def _is_jsonl_census_file(path: Path, raw: str) -> bool:
+    """Distinguish JSONL (even single-line) from a single census.json object."""
+    suffix = path.suffix.lower()
+    if suffix == ".jsonl":
+        return True
+    if suffix == ".json":
+        return False
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    if len(lines) > 1:
+        try:
+            json.loads(lines[0])
+            return True
+        except json.JSONDecodeError:
+            return False
+    try:
+        first_obj = json.loads(lines[0])
+    except json.JSONDecodeError:
+        return False
+    if isinstance(first_obj, dict):
+        if first_obj.get("schema") == "camera-observation/v1":
+            return True
+        if first_obj.get("kind") in (
+            "wire",
+            "wireStart",
+            "wireChunk",
+            "step",
+            "session",
+            "outcome",
+            "bundleHeader",
+            "capability",
+        ):
+            return True
+    return False
+
+
+def _forms_differ(base_form: Any, target_form: Any) -> bool:
+    """Compare two DevicePropDesc forms, tolerating partial range records without bounds."""
+    if base_form == target_form:
+        return False
+    if not isinstance(base_form, dict) or not isinstance(target_form, dict):
+        return True
+    if base_form.get("kind") != target_form.get("kind"):
+        return True
+    if base_form.get("kind") == "range":
+        bound_keys = ("min", "max", "step")
+        base_has_bounds = any(k in base_form for k in bound_keys)
+        target_has_bounds = any(k in target_form for k in bound_keys)
+        if not base_has_bounds or not target_has_bounds:
+            return False
+    return base_form != target_form
+
+
 def load_census_source(path: str | Path) -> dict[int, dict[str, Any]]:
     """Load a census map from census.json, a trace .jsonl, or a camera-observation/v1 .jsonl."""
     p = Path(path)
     raw = p.read_text(encoding="utf-8")
-    stripped = raw.lstrip()
-    if p.suffix == ".json" or stripped.startswith("{") and "\n{" not in stripped:
+    if not _is_jsonl_census_file(p, raw):
         data = json.loads(raw)
         src = data.get("properties", data) if isinstance(data, dict) else {}
         out: dict[int, dict[str, Any]] = {}
@@ -1080,27 +1191,40 @@ def load_census_source(path: str | Path) -> dict[int, dict[str, Any]]:
                 continue
             code_int, code_hex = normalize_hex_code(subj["code"])
             supported = bool(subj.get("supported", True))
-            desc = subj.get("descriptor") or {}
-            access_str = subj.get("access")
-            get_set = 1 if access_str == "readWrite" else 0
-            form_kind = desc.get("form", "none")
-            form: dict[str, Any] = {"kind": form_kind}
-            if form_kind == "enum":
-                form["values"] = desc.get("values", [])
-            elif form_kind == "range":
-                for fld in ("min", "max", "step"):
-                    if fld in desc:
-                        form[fld] = desc[fld]
-            out[code_int] = {
+            entry: dict[str, Any] = {
                 "prop_code": code_int,
                 "prop_hex": code_hex,
                 "resp_code": 0x2001 if supported else 0x2002,
                 "resp_hex": "0x2001" if supported else "0x2002",
-                "datatype_name": str(subj.get("propertyType", "")).upper() or None,
-                "get_set": get_set,
-                "access": "RW" if get_set == 1 else "RO",
-                "form": form,
             }
+            raw_ptype = subj.get("propertyType")
+            if isinstance(raw_ptype, str) and raw_ptype.strip():
+                entry["datatype_name"] = OBSERVATION_TYPE_TO_PTP.get(
+                    raw_ptype.strip().lower(), raw_ptype.strip().upper()
+                )
+            access_str = subj.get("access")
+            if isinstance(access_str, str) and access_str.strip():
+                if access_str == "readWrite":
+                    entry["get_set"] = 1
+                    entry["access"] = "RW"
+                elif access_str == "readOnly":
+                    entry["get_set"] = 0
+                    entry["access"] = "RO"
+                elif access_str.startswith("gs") and access_str[2:].isdigit():
+                    entry["get_set"] = int(access_str[2:])
+                    entry["access"] = access_str
+            desc = subj.get("descriptor")
+            if isinstance(desc, dict) and desc.get("form"):
+                form_kind = desc["form"]
+                form: dict[str, Any] = {"kind": form_kind}
+                if form_kind == "enum":
+                    form["values"] = desc.get("values", [])
+                elif form_kind == "range":
+                    for fld in ("min", "max", "step"):
+                        if fld in desc:
+                            form[fld] = desc[fld]
+                entry["form"] = form
+            out[code_int] = entry
         return out
 
     txns = parse_compressed_trace(p)
@@ -1200,11 +1324,16 @@ def diff_censuses(
         else:
             diffs: dict[str, dict[str, Any]] = {}
             for field in ("datatype_name", "get_set", "default", "current", "form"):
-                bv = b.get(field)
-                tv = t.get(field)
-                if bv is None and tv is None:
+                if field not in b or field not in t:
                     continue
-                if bv != tv:
+                bv = b[field]
+                tv = t[field]
+                if bv is None or tv is None:
+                    continue
+                if field == "form":
+                    if _forms_differ(bv, tv):
+                        diffs[field] = {"before": bv, "after": tv}
+                elif bv != tv:
                     diffs[field] = {"before": bv, "after": tv}
             if diffs:
                 changed.append(enrich(code, {"changes": diffs}))
@@ -1350,11 +1479,11 @@ def build_restore_action_and_step(
             runtime_args[rarg[0]] = rarg[1]
 
     if drain_queue:
+        # ptpU32Array capture must not be tolerant (camera-config contract).
         steps.append(
             {
                 "sendOp": "0x1007",
                 "params": [0xFFFFFFFF, 0],
-                "tolerant": True,
                 "captures": [{"bind": "objectHandles", "as": "ptpU32Array"}],
             }
         )
@@ -1520,7 +1649,10 @@ def build_contact_sheet(
 
     loaded: list[tuple[str, Any]] = []
     for tile in tiles:
-        img_path = Path(tile["path"])
+        raw_path = tile.get("path")
+        if not raw_path:
+            continue
+        img_path = Path(raw_path)
         if not img_path.is_file():
             continue
         with Image.open(img_path) as im:
@@ -1808,33 +1940,76 @@ def build_write_sweep_manifest_and_plan(
     return manifest, plan, restore_items
 
 
+def _fallback_datatype_for_entry(entry: dict[str, Any]) -> int:
+    kind = entry.get("kind")
+    if isinstance(kind, str) and kind.strip():
+        mapped = KIND_TO_PTP_CODE.get(kind.strip().lower())
+        if mapped is not None:
+            return mapped
+    val = entry.get("test_value")
+    if isinstance(val, str):
+        return 0xFFFF
+    if isinstance(val, int) and val < 0:
+        return 0x0003
+    return 0x0004
+
+
 def _parse_write_sweep_results(
     entries: list[dict[str, Any]],
     txns: list[dict[str, Any]],
+    catalog_names: dict[int, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Correlate write-sweep spec entries with trace 0x1014/0x1015/0x1016 transactions."""
-    by_prop: dict[int, list[dict[str, Any]]] = {}
-    for txn in txns:
-        if txn["op"] in (0x1014, 0x1015, 0x1016) and txn["params"]:
-            by_prop.setdefault(txn["params"][0], []).append(txn)
-
+    """Correlate write-sweep spec entries sequentially with trace 0x1014/0x1015/0x1016 txns."""
+    cat = catalog_names or {}
+    prop_ops = [t for t in txns if t["op"] in (0x1014, 0x1015, 0x1016) and t["params"]]
+    cursor = 0
     rows: list[dict[str, Any]] = []
+
     for entry in entries:
         code_int, code_hex = normalize_hex_code(entry["prop"])
-        prop_txns = by_prop.get(code_int, [])
-        datatype = 0xFFFF if isinstance(entry["test_value"], str) else 0x0004
-        for t in prop_txns:
+        # Advance to this entry's leading 0x1014 (or first matching op for code_int).
+        while cursor < len(prop_ops) and prop_ops[cursor]["params"][0] != code_int:
+            cursor += 1
+        entry_txns: list[dict[str, Any]] = []
+        if cursor < len(prop_ops) and prop_ops[cursor]["params"][0] == code_int:
+            # Each write-sweep entry emits: 0x1014, 0x1015, 0x1016, 0x1015, 0x1016, 0x1015.
+            expected_ops = (0x1014, 0x1015, 0x1016, 0x1015, 0x1016, 0x1015)
+            # Consume up to 6 ops matching code_int, stopping before a second 0x1014.
+            for exp_op in expected_ops:
+                if cursor >= len(prop_ops):
+                    break
+                cand = prop_ops[cursor]
+                if cand["params"][0] != code_int:
+                    break
+                if cand["op"] == 0x1014 and entry_txns:
+                    break
+                if cand["op"] == exp_op:
+                    entry_txns.append(cand)
+                    cursor += 1
+
+        datatype = _fallback_datatype_for_entry(entry)
+        for t in entry_txns:
             if t["op"] == 0x1014 and t["resp_code"] == 0x2001 and t["rx_data"]:
-                desc = decode_device_prop_desc(t["rx_data"])
-                datatype = desc["datatype"]
+                try:
+                    desc = decode_device_prop_desc(t["rx_data"])
+                    if desc["datatype"] != 0x0000:
+                        datatype = desc["datatype"]
+                except (ValueError, struct.error):
+                    pass
                 break
-        sets = [t for t in prop_txns if t["op"] == 0x1016]
-        gets = [t for t in prop_txns if t["op"] == 0x1015]
+
+        sets = [t for t in entry_txns if t["op"] == 0x1016]
+        gets = [t for t in entry_txns if t["op"] == 0x1015]
+        decode_errors: list[str] = []
 
         def val_at(seq: list[dict[str, Any]], i: int) -> Any:
             if i >= len(seq) or seq[i]["resp_code"] != 0x2001:
                 return None
-            return decode_prop_value(seq[i]["rx_data"], datatype)
+            try:
+                return decode_prop_value(seq[i]["rx_data"], datatype)
+            except (ValueError, struct.error) as exc:
+                decode_errors.append(str(exc))
+                return None
 
         set_test_rc = sets[0]["resp_code"] if len(sets) >= 1 else None
         set_restore_rc = sets[1]["resp_code"] if len(sets) >= 2 else None
@@ -1847,20 +2022,22 @@ def _parse_write_sweep_results(
             and set_restore_rc == 0x2001
             and after_restore_val == entry["restore_value"]
         )
-        rows.append(
-            {
-                "prop_hex": code_hex,
-                "name": entry.get("name", ""),
-                "test_value": entry["test_value"],
-                "restore_value": entry["restore_value"],
-                "before": before_val,
-                "set_test_resp": format_hex(set_test_rc),
-                "after_test": after_test_val,
-                "set_restore_resp": format_hex(set_restore_rc),
-                "after_restore": after_restore_val,
-                "passed": passed,
-            }
-        )
+        name = entry.get("name") or (cat[code_int].get("catalog_name") if code_int in cat else "") or ""
+        row: dict[str, Any] = {
+            "prop_hex": code_hex,
+            "name": name,
+            "test_value": entry["test_value"],
+            "restore_value": entry["restore_value"],
+            "before": before_val,
+            "set_test_resp": format_hex(set_test_rc),
+            "after_test": after_test_val,
+            "set_restore_resp": format_hex(set_restore_rc),
+            "after_restore": after_restore_val,
+            "passed": passed,
+        }
+        if decode_errors:
+            row["decode_errors"] = decode_errors
+        rows.append(row)
     return rows
 
 
@@ -1868,6 +2045,7 @@ def cmd_write_sweep(args: argparse.Namespace) -> int:
     initiator_bin = resolve_initiator_bin(args.initiator_bin)
     base_manifest = load_yaml_file(args.manifest)
     spec = load_yaml_file(args.spec)
+    catalog = load_catalog_names(args.catalog)
     entries = spec["entries"] if isinstance(spec, dict) else spec
     if not isinstance(entries, list) or not entries:
         print("write-sweep spec must contain a non-empty list of entries", file=sys.stderr)
@@ -1934,7 +2112,7 @@ def cmd_write_sweep(args: argparse.Namespace) -> int:
         return rc or 1
 
     txns = parse_compressed_trace(trace_path)
-    rows = _parse_write_sweep_results(entries, txns)
+    rows = _parse_write_sweep_results(entries, txns, catalog_names=catalog)
     queue_count = _check_queue_count_from_trace(txns)
 
     report = {
@@ -1994,7 +2172,8 @@ def build_capture_trial_manifest_and_plan(
     prop_hints: list[tuple[int | str, str | None, Any]] = []
 
     if check_cap:
-        prop_hints.append(("0xd20d", "u32", 0))
+        # 0xD20D (getMediaCapacity) is a PTP UTF-16LE STR property.
+        prop_hints.append(("0xd20d", "str", ""))
         cfg_steps.append({"getProp": "0xd20d", "tolerant": True})
 
     for idx, (code_hex, val, kind) in enumerate(set_items):
@@ -2101,6 +2280,19 @@ def build_capture_trial_manifest_and_plan(
     return manifest, plan, restore_items
 
 
+def decode_media_capacity(buf: bytes) -> dict[str, Any]:
+    """Decode 0xD20D (getMediaCapacity) PTP UTF-16LE string payload."""
+    raw_str, _ = decode_ptp_string(buf, 0)
+    sample: dict[str, Any] = {"raw": raw_str}
+    if raw_str:
+        parts = [p.strip() for p in raw_str.split(",")]
+        try:
+            sample["values"] = [int(p) for p in parts]
+        except ValueError:
+            pass
+    return sample
+
+
 def summarize_trace_objects(
     txns: list[dict[str, Any]],
     extract_dir: Path | None = None,
@@ -2108,7 +2300,7 @@ def summarize_trace_objects(
     """Decode 0x1007/0x1008/0x100A/0x1009/0x100B transactions and media metadata."""
     handle_lists: list[list[int]] = []
     objects: dict[int, dict[str, Any]] = {}
-    d20d_samples: list[int] = []
+    d20d_samples: list[dict[str, Any]] = []
 
     if extract_dir is not None:
         extract_dir.mkdir(parents=True, exist_ok=True)
@@ -2116,9 +2308,11 @@ def summarize_trace_objects(
     for txn in txns:
         op = txn["op"]
         rc = txn["resp_code"]
-        if op == 0x1015 and txn["params"] and txn["params"][0] == 0xD20D and rc == 0x2001 and len(txn["rx_data"]) >= 4:
-            (cap_val,) = struct.unpack_from("<I", txn["rx_data"], 0)
-            d20d_samples.append(cap_val)
+        if op == 0x1015 and txn["params"] and txn["params"][0] == 0xD20D and rc == 0x2001 and txn["rx_data"]:
+            try:
+                d20d_samples.append(decode_media_capacity(txn["rx_data"]))
+            except ValueError as exc:
+                d20d_samples.append({"raw": None, "decode_error": str(exc)})
         elif op == 0x1007 and rc == 0x2001 and len(txn["rx_data"]) >= 4:
             handles, _ = decode_ptp_u32_array(txn["rx_data"], 0)
             handle_lists.append(handles)
@@ -2256,7 +2450,8 @@ def cmd_capture_matrix(args: argparse.Namespace) -> int:
 
         print(f"\n=== Trial: {tname} (final queue={obj_summary['final_queue_count']}) ===")
         if obj_summary["d20d_capacity_samples"]:
-            print(f"  0xD20D capacity samples (pre/post/post-del): {obj_summary['d20d_capacity_samples']}")
+            rendered = [s.get("raw") for s in obj_summary["d20d_capacity_samples"]]
+            print(f"  0xD20D capacity samples (pre/post/post-del): {rendered}")
         for obj in obj_summary["objects"]:
             oinfo = obj.get("object_info", {})
             fname = oinfo.get("filename", obj["handle_hex"])
@@ -2336,39 +2531,56 @@ def build_visual_sheet_manifest_and_plan(
 
     session_steps.append({"id": "start-lv", "kind": "action", "action": "startLiveView"})
 
-    # Collect every unique property mutated across visual steps into one
-    # optional-parameter action (completeObjectTransfer) using ifMissing: skip so
-    # each visual step can interleave real session `hold` settle delays, live-view
-    # polls (0x9018), and parameterized hardware scope reads (0x1015).
-    seen_prop_params: dict[str, tuple[str, str]] = {}  # code_hex -> (param_name, param_kind)
-    setter_steps: list[dict[str, Any]] = []
-    setter_params: list[dict[str, Any]] = []
+    # Dispatch per-step property writes through one completeObjectTransfer action
+    # keyed by `stepIndex`. Integer properties are baked directly as signed or
+    # unsigned YAML literals (preserving negative i8/i16/i32/i64 values cleanly);
+    # only STR properties use runtime string parameters.
+    str_prop_params: dict[str, str] = {}
+    setter_params: list[dict[str, Any]] = [{"name": "stepIndex", "kind": "u64", "required": True}]
+    dispatch_branches: list[dict[str, Any]] = []
     has_any_scopes = False
 
-    for step_cfg in steps_spec:
-        for code_hex, val, kind in _normalize_prop_map(step_cfg.get("set_props")):
+    for idx, step_cfg in enumerate(steps_spec):
+        set_items = _normalize_prop_map(step_cfg.get("set_props"))
+        if step_cfg.get("scopes"):
+            has_any_scopes = True
+        if not set_items:
+            continue
+        branch_steps: list[dict[str, Any]] = []
+        for code_hex, val, kind in set_items:
             prop_hints.append((code_hex, kind, val))
-            if code_hex not in seen_prop_params:
-                pname = f"p_{code_hex[2:]}"
-                pkind = "string" if isinstance(val, str) else "u64"
-                seen_prop_params[code_hex] = (pname, pkind)
-                setter_params.append({"name": pname, "kind": pkind, "required": False})
-                setter_steps.append(
+            if isinstance(val, str):
+                if code_hex not in str_prop_params:
+                    pname = f"s_{code_hex[2:]}"
+                    str_prop_params[code_hex] = pname
+                    setter_params.append({"name": pname, "kind": "string", "required": False})
+                branch_steps.append(
                     {
                         "setProp": code_hex,
-                        "value": {"runtime": pname, "ifMissing": "skip"},
+                        "value": {"runtime": str_prop_params[code_hex], "ifMissing": "skip"},
                         "tolerant": True,
                     }
                 )
-        if step_cfg.get("scopes"):
-            has_any_scopes = True
+            elif isinstance(val, int) and not isinstance(val, bool):
+                branch_steps.append({"setProp": code_hex, "value": int(val), "tolerant": True})
+            else:
+                raise ValueError(f"Unsupported property value for {code_hex}: {val!r}")
+        dispatch_branches.append(
+            {
+                "if": {
+                    "slot": "stepIndex",
+                    "equals": idx,
+                    "then": branch_steps,
+                }
+            }
+        )
 
-    if setter_steps:
+    if dispatch_branches:
         manifest_actions["completeObjectTransfer"] = {
             "mode": "",
             "initiator": {
                 "params": setter_params,
-                "steps": setter_steps,
+                "steps": dispatch_branches,
             },
         }
 
@@ -2397,23 +2609,14 @@ def build_visual_sheet_manifest_and_plan(
         scopes = [normalize_hex_code(sc)[1] for sc in step_cfg.get("scopes", [])]
         poll_lv = bool(step_cfg.get("poll_live_view", True))
         settle_ms = int(step_cfg.get("settle_ms", default_scope_settle_ms if scopes else 0))
-        step_meta.append(
-            {
-                "index": idx,
-                "name": sname,
-                "poll_live_view": poll_lv,
-                "scopes": scopes,
-                "webcam": bool(step_cfg.get("webcam", False)),
-            }
-        )
+        lv_step_id = sanitize_step_id(f"s{idx}-{sname}-lv") if poll_lv else None
+        scope_step_ids: list[tuple[str, str]] = []
+
         if set_items:
-            call_args: dict[str, Any] = {}
+            call_args: dict[str, Any] = {"stepIndex": idx}
             for code_hex, val, _ in set_items:
-                pname, pkind = seen_prop_params[code_hex]
-                if pkind == "u64" and isinstance(val, int) and val < 0:
-                    call_args[pname] = val & 0xFFFF
-                else:
-                    call_args[pname] = val
+                if isinstance(val, str):
+                    call_args[str_prop_params[code_hex]] = val
             session_steps.append(
                 {
                     "id": sanitize_step_id(f"s{idx}-{sname}-set"),
@@ -2430,23 +2633,37 @@ def build_visual_sheet_manifest_and_plan(
                     "durationMs": settle_ms,
                 }
             )
-        if poll_lv:
+        if poll_lv and lv_step_id is not None:
             session_steps.append(
                 {
-                    "id": sanitize_step_id(f"s{idx}-{sname}-lv"),
+                    "id": lv_step_id,
                     "kind": "action",
                     "action": "pollLiveView",
                 }
             )
         for s_idx, sc_hex in enumerate(scopes):
+            sc_sid = sanitize_step_id(f"s{idx}-{sname}-sc{s_idx}")
+            scope_step_ids.append((sc_hex, sc_sid))
             session_steps.append(
                 {
-                    "id": sanitize_step_id(f"s{idx}-{sname}-sc{s_idx}"),
+                    "id": sc_sid,
                     "kind": "action",
                     "action": "getObjectInfo",
                     "parameters": {"scopeProp": int(sc_hex, 16)},
                 }
             )
+
+        step_meta.append(
+            {
+                "index": idx,
+                "name": sname,
+                "poll_live_view": poll_lv,
+                "lv_step_id": lv_step_id,
+                "scopes": scopes,
+                "scope_step_ids": scope_step_ids,
+                "webcam": bool(step_cfg.get("webcam", False)),
+            }
+        )
 
     session_steps.append({"id": "stop-lv", "kind": "action", "action": "stopLiveView"})
 
@@ -2470,17 +2687,246 @@ def build_visual_sheet_manifest_and_plan(
     return manifest, plan, restore_items, step_meta
 
 
-def _capture_webcam_jpeg(webcam_cmd: str, dest: Path) -> bool:
+def build_visual_sheet_fallback_manifest_and_plan(
+    base_manifest: dict[str, Any],
+    restore_items: list[tuple[int | str, Any, str | None]],
+    connection: str = DEFAULT_CONNECTION,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build fallback restore manifest with tolerant stopLiveView so restore always runs."""
+    restore_action, restore_step, restore_hints = build_restore_action_and_step(
+        restore_items,
+        verify_empty_queue=True,
+        step_id="fallback-restore",
+        action_verb="autofocusRelease",
+    )
+    tolerant_stop_lv: dict[str, Any] = {
+        "mode": "",
+        "initiator": {
+            "steps": [{"sendOp": "0x1018", "params": [1], "tolerant": True}],
+        },
+    }
+    fb_manifest = build_probe_manifest(
+        base_manifest,
+        actions_override={
+            "stopLiveView": tolerant_stop_lv,
+            "autofocusRelease": restore_action,
+        },
+        connection=connection,
+        property_hints=restore_hints,
+    )
+    fb_plan = build_session_plan(
+        [
+            {"id": "stop-lv-fb", "kind": "action", "action": "stopLiveView"},
+            restore_step,
+        ]
+    )
+    return fb_manifest, fb_plan
+
+
+def parse_webcam_cmd(webcam_cmd: str) -> list[str]:
+    """Validate and split --webcam-cmd with shlex.split (no implicit shell)."""
+    argv = shlex.split(webcam_cmd)
+    if not argv:
+        raise ValueError("--webcam-cmd must not be empty")
+    return argv
+
+
+def _capture_webcam_jpeg(
+    webcam_cmd: list[str] | str,
+    dest: Path,
+    timeout_s: float = 20.0,
+) -> tuple[bool, str | None]:
     """Invoke user-supplied webcam command that emits JPEG bytes on stdout."""
-    proc = subprocess.run(shlex.split(webcam_cmd), capture_output=True, check=False)
-    if proc.returncode != 0 or not proc.stdout:
-        return False
-    jpg = extract_embedded_jpeg(proc.stdout) or proc.stdout
+    try:
+        argv = parse_webcam_cmd(webcam_cmd) if isinstance(webcam_cmd, str) else list(webcam_cmd)
+    except ValueError as exc:
+        msg = f"invalid --webcam-cmd: {exc}"
+        print(f"webcam capture failed: {msg}", file=sys.stderr)
+        return False, msg
+
+    try:
+        proc = subprocess.run(argv, capture_output=True, timeout=timeout_s, check=False)
+    except subprocess.TimeoutExpired:
+        msg = f"command timed out after {timeout_s}s"
+        print(f"webcam capture failed: {msg}", file=sys.stderr)
+        return False, msg
+    except OSError as exc:
+        msg = f"command execution error: {exc}"
+        print(f"webcam capture failed: {msg}", file=sys.stderr)
+        return False, msg
+
+    if proc.returncode != 0:
+        err_tail = proc.stderr.decode("utf-8", errors="replace").strip()
+        msg = f"exit code {proc.returncode}" + (f": {err_tail}" if err_tail else "")
+        print(f"webcam capture failed: {msg}", file=sys.stderr)
+        return False, msg
+
+    jpg = extract_embedded_jpeg(proc.stdout)
+    if jpg is None or not jpg.startswith(b"\xff\xd8"):
+        msg = "stdout did not contain JPEG SOI (0xFFD8)"
+        print(f"webcam capture failed: {msg}", file=sys.stderr)
+        return False, msg
+
     dest.write_bytes(jpg)
-    return True
+    return True, None
+
+
+def _group_retry_attempts(
+    txns: list[dict[str, Any]],
+    op: int,
+    param0: int | None = None,
+) -> list[dict[str, Any]]:
+    """Collapse retry bursts of a single op into one terminal txn per logical attempt."""
+    attempts: list[dict[str, Any]] = []
+    i = 0
+    n = len(txns)
+    while i < n:
+        t = txns[i]
+        matches = t["op"] == op and (param0 is None or (t["params"] and t["params"][0] == param0))
+        if not matches:
+            i += 1
+            continue
+        # A retry burst consists of consecutive retryable errors (0x2002/0x2019)
+        # immediately followed by the final attempt for the same op/param.
+        last = t
+        if t["resp_code"] in (0x2002, 0x2019):
+            j = i + 1
+            while j < n:
+                nxt = txns[j]
+                nxt_matches = nxt["op"] == op and (
+                    param0 is None or (nxt["params"] and nxt["params"][0] == param0)
+                )
+                if not nxt_matches:
+                    break
+                last = nxt
+                j += 1
+                if nxt["resp_code"] == 0x2001:
+                    break
+            i = j
+        else:
+            i += 1
+        attempts.append(last)
+    return attempts
+
+
+def align_visual_step_frames(
+    step_meta: list[dict[str, Any]],
+    txns: list[dict[str, Any]],
+    frames_dir: Path,
+    session_report: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Align visual-sheet steps 1:1 with live-view and scope transactions without label shift."""
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    txn_by_id = {t["txid"]: t for t in txns}
+    step_txids: dict[str, list[int]] = {}
+    if isinstance(session_report, dict):
+        for st in session_report.get("steps", []):
+            if isinstance(st, dict) and st.get("id"):
+                step_txids[str(st["id"])] = list(st.get("transactionIds") or [])
+
+    use_report = bool(step_txids)
+    lv_attempts = [] if use_report else _group_retry_attempts(txns, 0x9018)
+    lv_cursor = 0
+    scope_attempts_cache: dict[int, list[dict[str, Any]]] = {}
+    scope_cursors: dict[int, int] = {}
+
+    tiles: list[dict[str, Any]] = []
+    for meta in step_meta:
+        sname = meta["name"]
+        if meta["poll_live_view"]:
+            txn: dict[str, Any] | None = None
+            lv_sid = meta.get("lv_step_id")
+            if use_report and lv_sid and lv_sid in step_txids:
+                candidates = [txn_by_id[tid] for tid in step_txids[lv_sid] if tid in txn_by_id and txn_by_id[tid]["op"] == 0x9018]
+                txn = candidates[-1] if candidates else None
+            elif not use_report and lv_cursor < len(lv_attempts):
+                txn = lv_attempts[lv_cursor]
+                lv_cursor += 1
+
+            jpg = extract_embedded_jpeg(txn["rx_data"]) if (txn and txn["resp_code"] == 0x2001 and txn["rx_data"]) else None
+            if jpg is not None:
+                fp = frames_dir / f"{meta['index']:02d}-{sname}.jpg"
+                fp.write_bytes(jpg)
+                info = inspect_jpeg(jpg)
+                label = f"{sname} ({info['width']}x{info['height']}, {len(jpg) // 1024}KB)"
+                tiles.append(
+                    {
+                        "step": sname,
+                        "kind": "liveView",
+                        "status": "ok",
+                        "path": str(fp),
+                        "label": label,
+                        "jpeg": info,
+                    }
+                )
+            else:
+                tiles.append(
+                    {
+                        "step": sname,
+                        "kind": "liveView",
+                        "status": "missing",
+                        "resp_hex": format_hex(txn["resp_code"]) if txn else "none",
+                        "label": f"{sname} (missing)",
+                    }
+                )
+
+        scope_pairs = meta.get("scope_step_ids") or [(sc, None) for sc in meta.get("scopes", [])]
+        for sc_hex, sc_sid in scope_pairs:
+            sc_int = int(sc_hex, 16)
+            txn = None
+            if use_report and sc_sid and sc_sid in step_txids:
+                candidates = [
+                    txn_by_id[tid]
+                    for tid in step_txids[sc_sid]
+                    if tid in txn_by_id and txn_by_id[tid]["op"] == 0x1015
+                ]
+                txn = candidates[-1] if candidates else None
+            elif not use_report:
+                if sc_int not in scope_attempts_cache:
+                    scope_attempts_cache[sc_int] = _group_retry_attempts(txns, 0x1015, param0=sc_int)
+                cur = scope_cursors.get(sc_int, 0)
+                if cur < len(scope_attempts_cache[sc_int]):
+                    txn = scope_attempts_cache[sc_int][cur]
+                    scope_cursors[sc_int] = cur + 1
+
+            jpg = extract_embedded_jpeg(txn["rx_data"]) if (txn and txn["resp_code"] == 0x2001 and txn["rx_data"]) else None
+            if jpg is not None:
+                fp = frames_dir / f"{meta['index']:02d}-{sname}-scope-{sc_hex}.jpg"
+                fp.write_bytes(jpg)
+                info = inspect_jpeg(jpg)
+                label = f"{sname} scope {sc_hex} ({info['width']}x{info['height']})"
+                tiles.append(
+                    {
+                        "step": sname,
+                        "kind": f"scope:{sc_hex}",
+                        "status": "ok",
+                        "path": str(fp),
+                        "label": label,
+                        "jpeg": info,
+                    }
+                )
+            else:
+                tiles.append(
+                    {
+                        "step": sname,
+                        "kind": f"scope:{sc_hex}",
+                        "status": "missing",
+                        "resp_hex": format_hex(txn["resp_code"]) if txn else "none",
+                        "label": f"{sname} scope {sc_hex} (missing)",
+                    }
+                )
+    return tiles
 
 
 def cmd_visual_sheet(args: argparse.Namespace) -> int:
+    webcam_argv: list[str] | None = None
+    if args.webcam_cmd is not None:
+        try:
+            webcam_argv = parse_webcam_cmd(args.webcam_cmd)
+        except ValueError as exc:
+            print(f"invalid --webcam-cmd: {exc}", file=sys.stderr)
+            return 2
+
     initiator_bin = resolve_initiator_bin(args.initiator_bin)
     base_manifest = load_yaml_file(args.manifest)
     spec = load_yaml_file(args.spec)
@@ -2497,9 +2943,10 @@ def cmd_visual_sheet(args: argparse.Namespace) -> int:
 
     rc = 1
     trace_path: Path | None = None
+    session_out_dir: Path | None = None
     stderr_text = ""
     try:
-        rc, trace_path, _, _, _, stderr_text = run_initiator_session(
+        rc, trace_path, _, session_out_dir, _, stderr_text = run_initiator_session(
             initiator_bin=initiator_bin,
             manifest_obj=manifest,
             manufacturer_path=args.manufacturer,
@@ -2514,24 +2961,8 @@ def cmd_visual_sheet(args: argparse.Namespace) -> int:
         )
     finally:
         if rc != 0:
-            restore_action, restore_step, restore_hints = build_restore_action_and_step(
-                restore_items,
-                verify_empty_queue=True,
-                step_id="fallback-restore",
-                action_verb="autofocusRelease",
-            )
-            fb_manifest = build_probe_manifest(
-                base_manifest,
-                actions_override={"autofocusRelease": restore_action},
-                connection=args.connection,
-                property_hints=restore_hints,
-                mode_neutral_verbs=["stopLiveView"],
-            )
-            fb_plan = build_session_plan(
-                [
-                    {"id": "stop-lv-fb", "kind": "action", "action": "stopLiveView"},
-                    restore_step,
-                ]
+            fb_manifest, fb_plan = build_visual_sheet_fallback_manifest_and_plan(
+                base_manifest, restore_items, connection=args.connection
             )
             run_initiator_session(
                 initiator_bin=initiator_bin,
@@ -2552,52 +2983,41 @@ def cmd_visual_sheet(args: argparse.Namespace) -> int:
         return rc or 1
 
     txns = parse_compressed_trace(trace_path)
-    lv_frames = [t for t in txns if t["op"] == 0x9018 and t["resp_code"] == 0x2001 and t["rx_data"]]
-    scope_frames: dict[int, list[dict[str, Any]]] = {}
-    for t in txns:
-        if t["op"] == 0x1015 and t["resp_code"] == 0x2001 and t["params"] and t["rx_data"]:
-            jpg = extract_embedded_jpeg(t["rx_data"])
-            if jpg:
-                scope_frames.setdefault(t["params"][0], []).append({"txn": t, "jpeg": jpg})
+    session_report: dict[str, Any] | None = None
+    if session_out_dir is not None:
+        report_file = session_out_dir / "session-report.json"
+        if report_file.is_file():
+            try:
+                session_report = json.loads(report_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                session_report = None
 
-    tiles: list[dict[str, Any]] = []
-    lv_idx = 0
-    scope_cursors: dict[int, int] = {}
+    tiles = align_visual_step_frames(step_meta, txns, frames_dir, session_report=session_report)
 
-    for meta in step_meta:
-        sname = meta["name"]
-        if meta["poll_live_view"] and lv_idx < len(lv_frames):
-            raw = lv_frames[lv_idx]["rx_data"]
-            lv_idx += 1
-            jpg = extract_embedded_jpeg(raw) or raw
-            fp = frames_dir / f"{meta['index']:02d}-{sname}.jpg"
-            fp.write_bytes(jpg)
-            info = inspect_jpeg(jpg)
-            label = f"{sname} ({info['width']}x{info['height']}, {len(jpg) // 1024}KB)"
-            tiles.append({"step": sname, "kind": "liveView", "path": str(fp), "label": label, "jpeg": info})
-        for sc_hex in meta["scopes"]:
-            sc_int = int(sc_hex, 16)
-            cur = scope_cursors.get(sc_int, 0)
-            avail = scope_frames.get(sc_int, [])
-            if cur < len(avail):
-                jpg = avail[cur]["jpeg"]
-                scope_cursors[sc_int] = cur + 1
-                fp = frames_dir / f"{meta['index']:02d}-{sname}-scope-{sc_hex}.jpg"
-                fp.write_bytes(jpg)
-                info = inspect_jpeg(jpg)
-                label = f"{sname} scope {sc_hex} ({info['width']}x{info['height']})"
-                tiles.append({"step": sname, "kind": f"scope:{sc_hex}", "path": str(fp), "label": label, "jpeg": info})
-        if args.webcam_cmd and meta["webcam"]:
-            fp = frames_dir / f"{meta['index']:02d}-{sname}-webcam.jpg"
-            if _capture_webcam_jpeg(args.webcam_cmd, fp):
+    if webcam_argv is not None:
+        webcam_steps = [m for m in step_meta if m["webcam"]]
+        if webcam_steps:
+            for meta in webcam_steps:
+                sname = meta["name"]
+                fp = frames_dir / f"{meta['index']:02d}-{sname}-webcam.jpg"
+                ok, err = _capture_webcam_jpeg(webcam_argv, fp, timeout_s=args.webcam_timeout)
+                if ok:
+                    info = inspect_jpeg(fp.read_bytes())
+                    tiles.append(
+                        {"step": sname, "kind": "webcam", "status": "ok", "path": str(fp), "label": f"{sname} webcam", "jpeg": info}
+                    )
+                else:
+                    tiles.append({"step": sname, "kind": "webcam", "status": "missing", "error": err, "label": f"{sname} webcam (missing)"})
+        else:
+            fp = frames_dir / "webcam-snapshot.jpg"
+            ok, err = _capture_webcam_jpeg(webcam_argv, fp, timeout_s=args.webcam_timeout)
+            if ok:
                 info = inspect_jpeg(fp.read_bytes())
-                tiles.append({"step": sname, "kind": "webcam", "path": str(fp), "label": f"{sname} webcam", "jpeg": info})
-
-    if args.webcam_cmd and not any(m["webcam"] for m in step_meta):
-        fp = frames_dir / "webcam-snapshot.jpg"
-        if _capture_webcam_jpeg(args.webcam_cmd, fp):
-            info = inspect_jpeg(fp.read_bytes())
-            tiles.append({"step": "webcam", "kind": "webcam", "path": str(fp), "label": "webcam", "jpeg": info})
+                tiles.append(
+                    {"step": "webcam", "kind": "webcam", "status": "ok", "path": str(fp), "label": "webcam", "jpeg": info}
+                )
+            else:
+                tiles.append({"step": "webcam", "kind": "webcam", "status": "missing", "error": err, "label": "webcam (missing)"})
 
     sheet_path = out_dir / "contact-sheet.jpg"
     sheet_built = build_contact_sheet(tiles, sheet_path, tile_width=args.tile_width, cols=args.cols)
@@ -2610,7 +3030,8 @@ def cmd_visual_sheet(args: argparse.Namespace) -> int:
     }
     (out_dir / "visual-sheet.json").write_text(json.dumps(manifest_out, indent=2) + "\n", encoding="utf-8")
 
-    print(f"Saved {len(tiles)} frame(s) under {frames_dir}")
+    ok_count = sum(1 for t in tiles if t.get("status") == "ok")
+    print(f"Saved {ok_count}/{len(tiles)} frame(s) under {frames_dir}")
     if sheet_built:
         print(f"Contact sheet written to {sheet_path}")
     elif not HAS_PILLOW:
@@ -2804,8 +3225,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_vis.add_argument(
         "--webcam-cmd",
         default=None,
-        help="Optional user command printing JPEG bytes to stdout for external camera snapshots",
+        help="Optional user command (split via shlex.split) printing JPEG bytes to stdout",
     )
+    p_vis.add_argument("--webcam-timeout", type=float, default=20.0, help="Webcam command timeout in seconds")
     p_vis.add_argument("--scope-settle-ms", type=int, default=800, help="Default settle delay for hardware scopes")
     p_vis.add_argument("--tile-width", type=int, default=640, help="Contact-sheet tile width in pixels")
     p_vis.add_argument("--cols", type=int, default=3, help="Number of columns in the contact sheet")

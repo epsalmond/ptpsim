@@ -673,5 +673,321 @@ class TestOfflineParseTraceCli(unittest.TestCase):
                 kit.HAS_PILLOW = orig
 
 
+class TestReviewRegressions(unittest.TestCase):
+    def _sample_base_manifest(self) -> dict[str, Any]:
+        return {
+            "schema": "camera-config/v1",
+            "camera": {"manufacturer": "FUJIFILM", "model": "GFX100 II", "firmware": "2.51"},
+            "connections": {
+                "wireless-tether": {
+                    "actions": {
+                        "shutter": {"mode": "shooting/stills", "initiator": {"steps": []}},
+                        "startLiveView": {"mode": "shooting/stills", "initiator": {"steps": []}},
+                        "pollLiveView": {"mode": "shooting/stills", "initiator": {"steps": []}},
+                        "stopLiveView": {
+                            "mode": "shooting/stills",
+                            "initiator": {"steps": [{"sendOp": "0x1018", "params": [1]}]},
+                        },
+                    }
+                }
+            },
+            "properties": {
+                "0x5007": {"name": "aperture", "type": "u16", "access": "readWrite"},
+                "0x5010": {"name": "exposureBias", "type": "i16", "access": "readWrite"},
+                "0xd171": {"name": "focusPosition", "type": "i16", "access": "readWrite"},
+                "0xd20d": {"name": "mediaCapacity", "type": "str", "access": "readOnly"},
+                "0xd395": {"name": "focusArea", "type": "str", "access": "readWrite"},
+            },
+        }
+
+    def test_1_restore_drain_queue_capture_not_tolerant(self) -> None:
+        action_def, _, _ = kit.build_restore_action_and_step(
+            [("0x5007", 280, "u16")],
+            verify_empty_queue=True,
+            drain_queue=True,
+        )
+        steps = action_def["initiator"]["steps"]
+        found_capture = False
+        found_delete = False
+        for step in steps:
+            for cap in step.get("captures", []):
+                if cap.get("as") == "ptpU32Array":
+                    found_capture = True
+                    self.assertFalse(step.get("tolerant", False))
+            if "loop" in step:
+                for body_step in step["loop"]["forEach"]["body"]:
+                    if body_step.get("sendOp") == "0x100b":
+                        found_delete = True
+                        self.assertTrue(body_step.get("tolerant", False))
+        self.assertTrue(found_capture)
+        self.assertTrue(found_delete)
+
+    def test_2_d20d_media_capacity_decoded_as_ptp_str(self) -> None:
+        base = self._sample_base_manifest()
+        trial = {"name": "cap-check", "check_card_capacity": True}
+        manifest, _, _ = kit.build_capture_trial_manifest_and_plan(base, trial)
+        self.assertEqual(manifest["properties"]["0xd20d"]["type"], "str")
+
+        cap_str = "0,0,0,0,541,16,222801664,9,0,0,0,0"
+        txns = [
+            {
+                "txid": 1,
+                "op": 0x1015,
+                "op_hex": "0x1015",
+                "params": [0xD20D],
+                "resp_code": 0x2001,
+                "rx_data": encode_ptp_string(cap_str),
+                "dt_ms": 5,
+            }
+        ]
+        summary = kit.summarize_trace_objects(txns)
+        self.assertEqual(len(summary["d20d_capacity_samples"]), 1)
+        sample = summary["d20d_capacity_samples"][0]
+        self.assertEqual(sample["raw"], cap_str)
+        self.assertEqual(sample["values"], [0, 0, 0, 0, 541, 16, 222801664, 9, 0, 0, 0, 0])
+
+    def test_3_visual_sheet_fallback_stop_live_view_is_tolerant(self) -> None:
+        base = self._sample_base_manifest()
+        fb_manifest, fb_plan = kit.build_visual_sheet_fallback_manifest_and_plan(
+            base, [("0xd01b", 1, "u16")]
+        )
+        stop_lv = fb_manifest["connections"]["wireless-tether"]["actions"]["stopLiveView"]
+        self.assertEqual(stop_lv["mode"], "")
+        self.assertEqual(len(stop_lv["initiator"]["steps"]), 1)
+        self.assertEqual(stop_lv["initiator"]["steps"][0]["sendOp"], "0x1018")
+        self.assertTrue(stop_lv["initiator"]["steps"][0].get("tolerant", False))
+        self.assertEqual([s["id"] for s in fb_plan["steps"]], ["stop-lv-fb", "fallback-restore"])
+
+    def test_4_diff_trace_against_observation_bundle_and_single_line_jsonl(self) -> None:
+        obs_lines = [
+            json.dumps({"schema": "camera-observation/v1", "kind": "bundleHeader", "ordinal": 0}),
+            json.dumps(
+                {
+                    "schema": "camera-observation/v1",
+                    "kind": "capability",
+                    "subject": {
+                        "type": "property",
+                        "code": "0x5007",
+                        "propertyType": "u16",
+                        "access": "readWrite",
+                        "supported": True,
+                        "descriptor": {"form": "enum", "values": [280, 400]},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "schema": "camera-observation/v1",
+                    "kind": "capability",
+                    "subject": {
+                        "type": "property",
+                        "code": "0xd158",
+                        "propertyType": "i16",
+                        "supported": True,
+                        "descriptor": {"form": "range", "values": []},
+                    },
+                }
+            ),
+        ]
+        # Decoded trace props have full UINT16/INT16 names, default/current, and range bounds.
+        trace_props = {
+            0x5007: {
+                "prop_code": 0x5007,
+                "resp_code": 0x2001,
+                "datatype_name": "UINT16",
+                "get_set": 1,
+                "default": 280,
+                "current": 400,
+                "form": {"kind": "enum", "values": [280, 400]},
+            },
+            0xD158: {
+                "prop_code": 0xD158,
+                "resp_code": 0x2001,
+                "datatype_name": "INT16",
+                "get_set": 1,
+                "default": 0,
+                "current": 0,
+                "form": {"kind": "range", "min": -10, "max": 10, "step": 1},
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            obs_path = Path(tmp) / "bundle.jsonl"
+            obs_path.write_text("\n".join(obs_lines) + "\n", encoding="utf-8")
+            base_props = kit.load_census_source(obs_path)
+            self.assertEqual(base_props[0x5007]["datatype_name"], "UINT16")
+            self.assertEqual(base_props[0xD158]["datatype_name"], "INT16")
+            self.assertNotIn("get_set", base_props[0xD158])
+
+            diff = kit.diff_censuses(base_props, trace_props)
+            self.assertEqual(diff["changed"], [])
+            self.assertEqual(diff["unchanged_count"], 2)
+
+            # Single-line .jsonl must still be recognized as JSONL, not census.json.
+            single_path = Path(tmp) / "single.jsonl"
+            single_path.write_text(obs_lines[1] + "\n", encoding="utf-8")
+            single_loaded = kit.load_census_source(single_path)
+            self.assertIn(0x5007, single_loaded)
+
+    def test_5_visual_sheet_preserves_negative_signed_int_literals(self) -> None:
+        base = self._sample_base_manifest()
+        spec = {
+            "steps": [
+                {"name": "focus-near", "set_props": {"0xd171": {"value": -20, "kind": "i16"}}, "poll_live_view": True},
+                {
+                    "name": "bias-neg",
+                    "set_props": {"0xd901": {"value": -1000, "kind": "i32"}, "0xd395": {"value": "0,0,4", "kind": "str"}},
+                    "poll_live_view": True,
+                },
+            ],
+            "restore": {"0xd171": {"value": 0, "kind": "i16"}},
+        }
+        manifest, plan, _, _ = kit.build_visual_sheet_manifest_and_plan(base, spec)
+        action = manifest["connections"]["wireless-tether"]["actions"]["completeObjectTransfer"]
+        # Only stepIndex (u64) and STR properties should appear in params (never u64 for signed ints).
+        param_map = {p["name"]: p["kind"] for p in action["initiator"]["params"]}
+        self.assertEqual(param_map, {"stepIndex": "u64", "s_d395": "string"})
+
+        branches = action["initiator"]["steps"]
+        self.assertEqual(len(branches), 2)
+        self.assertEqual(branches[0]["if"]["equals"], 0)
+        self.assertEqual(branches[0]["if"]["then"][0]["value"], -20)
+        self.assertEqual(branches[1]["if"]["equals"], 1)
+        self.assertEqual(branches[1]["if"]["then"][0]["value"], -1000)
+        self.assertEqual(branches[1]["if"]["then"][1]["value"], {"runtime": "s_d395", "ifMissing": "skip"})
+
+        set_steps = [s for s in plan["steps"] if s.get("action") == "completeObjectTransfer"]
+        self.assertEqual(set_steps[0]["parameters"], {"stepIndex": 0})
+        self.assertEqual(set_steps[1]["parameters"], {"stepIndex": 1, "s_d395": "0,0,4"})
+
+    def test_6_write_sweep_duplicate_prop_fallback_kind_decode_err_and_catalog(self) -> None:
+        entries = [
+            {"prop": "0x5007", "test_value": 400, "restore_value": 280, "kind": "u16"},
+            {"prop": "0x5007", "test_value": 560, "restore_value": 280, "kind": "u16"},
+        ]
+        # First entry: 0x1014 fails (0x2002), falls back to kind='u16', succeeds cleanly.
+        # Second entry: 0x1014 fails, after_test returns truncated 1-byte payload (caught cleanly).
+        txns = [
+            # Entry 0
+            {"op": 0x1014, "params": [0x5007], "resp_code": 0x2002, "rx_data": b""},
+            {"op": 0x1015, "params": [0x5007], "resp_code": 0x2001, "rx_data": struct.pack("<H", 280)},
+            {"op": 0x1016, "params": [0x5007], "resp_code": 0x2001, "rx_data": b""},
+            {"op": 0x1015, "params": [0x5007], "resp_code": 0x2001, "rx_data": struct.pack("<H", 400)},
+            {"op": 0x1016, "params": [0x5007], "resp_code": 0x2001, "rx_data": b""},
+            {"op": 0x1015, "params": [0x5007], "resp_code": 0x2001, "rx_data": struct.pack("<H", 280)},
+            # Entry 1 (same prop code 0x5007!)
+            {"op": 0x1014, "params": [0x5007], "resp_code": 0x2002, "rx_data": b""},
+            {"op": 0x1015, "params": [0x5007], "resp_code": 0x2001, "rx_data": struct.pack("<H", 280)},
+            {"op": 0x1016, "params": [0x5007], "resp_code": 0x2001, "rx_data": b""},
+            {"op": 0x1015, "params": [0x5007], "resp_code": 0x2001, "rx_data": b"\x01"},  # truncated!
+            {"op": 0x1016, "params": [0x5007], "resp_code": 0x2001, "rx_data": b""},
+            {"op": 0x1015, "params": [0x5007], "resp_code": 0x2001, "rx_data": struct.pack("<H", 280)},
+        ]
+        catalog = {0x5007: {"catalog_name": "aperture", "native_names": []}}
+        rows = kit._parse_write_sweep_results(entries, txns, catalog_names=catalog)
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(rows[0]["passed"])
+        self.assertEqual(rows[0]["name"], "aperture")
+        self.assertEqual(rows[0]["after_test"], 400)
+        self.assertFalse(rows[1]["passed"])
+        self.assertIsNone(rows[1]["after_test"])
+        self.assertIn("decode_errors", rows[1])
+
+    def test_7_webcam_cmd_validation_timeout_and_jpeg_check(self) -> None:
+        with self.assertRaises(ValueError):
+            kit.parse_webcam_cmd("")
+        with self.assertRaises(ValueError):
+            kit.parse_webcam_cmd("echo 'unterminated")
+        self.assertEqual(kit.parse_webcam_cmd("python3 -c 'print(1)'"), ["python3", "-c", "print(1)"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "out.jpg"
+            # Non-JPEG stdout must be rejected and must not create file.
+            ok, err = kit._capture_webcam_jpeg(["python3", "-c", "print('not a jpeg')"], dest, timeout_s=5.0)
+            self.assertFalse(ok)
+            self.assertIn("JPEG SOI", err or "")
+            self.assertFalse(dest.exists())
+
+            # Missing executable returns clean OSError failure.
+            ok_os, err_os = kit._capture_webcam_jpeg(["nonexistent-webcam-bin-xyz"], dest, timeout_s=5.0)
+            self.assertFalse(ok_os)
+            self.assertIn("execution error", err_os or "")
+
+            # Valid JPEG bytes succeed and write file.
+            jpg_hex = build_synthetic_jpeg(width=320, height=240).hex()
+            ok_good, err_good = kit._capture_webcam_jpeg(
+                ["python3", "-c", f"import sys; sys.stdout.buffer.write(bytes.fromhex('{jpg_hex}'))"],
+                dest,
+                timeout_s=5.0,
+            )
+            self.assertTrue(ok_good)
+            self.assertIsNone(err_good)
+            self.assertTrue(dest.read_bytes().startswith(b"\xff\xd8"))
+
+    def test_8_visual_sheet_alignment_preserves_labels_on_failed_step(self) -> None:
+        jpg1 = build_synthetic_jpeg(width=640, height=480)
+        scope1 = build_synthetic_jpeg(width=320, height=240)
+        step_meta = [
+            {
+                "index": 0,
+                "name": "zoom-1x",
+                "poll_live_view": True,
+                "lv_step_id": "s0-zoom-1x-lv",
+                "scopes": ["0xd2a1"],
+                "scope_step_ids": [("0xd2a1", "s0-zoom-1x-sc0")],
+                "webcam": False,
+            },
+            {
+                "index": 1,
+                "name": "zoom-2x",
+                "poll_live_view": True,
+                "lv_step_id": "s1-zoom-2x-lv",
+                "scopes": ["0xd2a1"],
+                "scope_step_ids": [("0xd2a1", "s1-zoom-2x-sc0")],
+                "webcam": False,
+            },
+        ]
+        # Step 0 fails both live-view (0x2002) and scope (0x2002); step 1 succeeds both.
+        txns = [
+            {"txid": 10, "op": 0x9018, "params": [], "resp_code": 0x2002, "rx_data": b""},
+            {"txid": 11, "op": 0x1015, "params": [0xD2A1], "resp_code": 0x2002, "rx_data": b""},
+            {"txid": 12, "op": 0x9018, "params": [], "resp_code": 0x2001, "rx_data": jpg1},
+            {"txid": 13, "op": 0x1015, "params": [0xD2A1], "resp_code": 0x2001, "rx_data": scope1},
+        ]
+        session_report = {
+            "steps": [
+                {"id": "s0-zoom-1x-lv", "transactionIds": [10]},
+                {"id": "s0-zoom-1x-sc0", "transactionIds": [11]},
+                {"id": "s1-zoom-2x-lv", "transactionIds": [12]},
+                {"id": "s1-zoom-2x-sc0", "transactionIds": [13]},
+            ]
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # With session-report.json
+            tiles_rep = kit.align_visual_step_frames(step_meta, txns, Path(tmp) / "f1", session_report=session_report)
+            self.assertEqual([t["step"] for t in tiles_rep], ["zoom-1x", "zoom-1x", "zoom-2x", "zoom-2x"])
+            self.assertEqual([t["status"] for t in tiles_rep], ["missing", "missing", "ok", "ok"])
+            self.assertIn("zoom-2x", tiles_rep[2]["label"])
+            self.assertIn("zoom-2x scope 0xd2a1", tiles_rep[3]["label"])
+
+            # Without session-report.json (trace-only fallback)
+            tiles_raw = kit.align_visual_step_frames(step_meta, txns, Path(tmp) / "f2", session_report=None)
+            self.assertEqual([t["step"] for t in tiles_raw], ["zoom-1x", "zoom-1x", "zoom-2x", "zoom-2x"])
+            self.assertEqual([t["status"] for t in tiles_raw], ["missing", "missing", "ok", "ok"])
+            self.assertIn("zoom-2x", tiles_raw[2]["label"])
+
+    def test_9_normalize_hex_code_rules(self) -> None:
+        self.assertEqual(kit.normalize_hex_code("0x5007"), (0x5007, "0x5007"))
+        self.assertEqual(kit.normalize_hex_code("5007"), (0x5007, "0x5007"))
+        self.assertEqual(kit.normalize_hex_code("500a"), (0x500A, "0x500a"))
+        self.assertEqual(kit.normalize_hex_code(0x5007), (0x5007, "0x5007"))
+        with self.assertRaises(ValueError):
+            kit.normalize_hex_code(True)
+        with self.assertRaises(ValueError):
+            kit.normalize_hex_code(False)
+        with self.assertRaises(ValueError):
+            kit.normalize_hex_code("42")
+
+
 if __name__ == "__main__":
     unittest.main()

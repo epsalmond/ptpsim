@@ -38,7 +38,9 @@ cargo build -p camera-initiator
    enter Git.
 5. For physical rear-LCD verification during `visual-sheet`, optionally pass
    `--webcam-cmd "<command>"`, where the command prints JPEG bytes to standard
-   output.
+   output. The argument is split with `shlex.split` without a shell, so
+   pipelines or redirections require wrapping in `sh -c '...'`. Use
+   `--webcam-timeout` (default `20` seconds) to bound external capture time.
 
 See [REAL_CAMERA_PTPIP.md](REAL_CAMERA_PTPIP.md) for `camera-initiator` flags,
 session plan rules, and PCSS handshake behavior.
