@@ -3351,9 +3351,14 @@ fn truncate_reply_data(reply: &mut Reply, keep: u64) {
                     bytes.truncate(len as usize);
                     ByteSource::Memory(bytes)
                 }
-                ByteSource::FileRange { path, offset, .. } => {
-                    ByteSource::FileRange { path, offset, len }
-                }
+                ByteSource::FileRange {
+                    root, path, offset, ..
+                } => ByteSource::FileRange {
+                    root,
+                    path,
+                    offset,
+                    len,
+                },
                 ByteSource::Generated { seed, .. } => ByteSource::Generated { len, seed },
             };
             *completion = None;

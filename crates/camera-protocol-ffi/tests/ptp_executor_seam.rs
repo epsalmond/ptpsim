@@ -3551,6 +3551,249 @@ fn unclassified_activity_failure_keeps_kind_other() {
     )));
 }
 
+/// The GFX100 II manifest extended so `importObjects` declares failure
+/// conditions across both projected preparation steps (with a leading step that
+/// shifts `object_info_step_index` to 1) and unprojected steps (the preamble
+/// `0x9050`, a preamble `sendOp: "0x1015"`, and the chunk-loop `0x101b`).
+fn store_with_selected_object_preparation_conditions() -> Arc<ConfigStore> {
+    let original = data("fuji/gfx100ii/gfx100ii.yaml");
+    let preamble_anchor =
+        "            - { sendOp: \"0x9054\", params: [0x10000001], tolerant: true }\n";
+    let body = original.replacen(
+        preamble_anchor,
+        &format!(
+            "{preamble_anchor}            - {{ sendOp: \"0x1015\", params: [0xd212], tolerant: true }}\n"
+        ),
+        1,
+    );
+    assert_ne!(body, original, "importObjects preamble anchor missing");
+
+    let prep_anchor = "                  body:\n                    - sendOp: \"0x1008\"\n";
+    let with_shifted_prep = body.replacen(
+        prep_anchor,
+        "                  body:\n                    - { getProp: \"0xd212\", tolerant: true }\n                    - sendOp: \"0x1008\"\n",
+        1,
+    );
+    assert_ne!(
+        with_shifted_prep, body,
+        "importObjects forEach body anchor missing"
+    );
+
+    let rules_anchor = "          failureConditions:\n            - operation: \"0x9050\"\n              whenResponseCodes: [\"0x2019\"]\n              condition: mediaSlotUnavailable\n              context: { slot: \"1\" }\n              evidence: [fieldImageImportSlot1Empty20260718]\n        triggers: []\n";
+    let with_rules = with_shifted_prep.replacen(
+        rules_anchor,
+        r#"          failureConditions:
+            - operation: "0x9050"
+              whenResponseCodes: ["0x2019"]
+              condition: mediaSlotUnavailable
+              context: { slot: "1" }
+              evidence: [fieldImageImportSlot1Empty20260718]
+            - operation: "0x1015"
+              whenResponseCodes: ["0x2019"]
+              condition: mediaSlotUnavailable
+              context: { slot: "4" }
+              evidence: [fieldImageImportSlot1Empty20260718]
+            - operation: "0x1008"
+              whenResponseCodes: ["0x2019"]
+              condition: mediaSlotUnavailable
+              context: { slot: "1" }
+              evidence: [fieldImageImportSlot1Empty20260718]
+            - operation: "0x9803"
+              whenResponseCodes: ["0x2019"]
+              condition: mediaSlotUnavailable
+              context: { slot: "2" }
+              evidence: [fieldImageImportSlot1Empty20260718]
+            - operation: "0x101b"
+              whenResponseCodes: ["0x2019"]
+              condition: mediaSlotUnavailable
+              context: { slot: "3" }
+              evidence: [fieldImageImportSlot1Empty20260718]
+        triggers: []
+"#,
+        1,
+    );
+    assert_ne!(
+        with_rules, with_shifted_prep,
+        "importObjects failureConditions anchor missing"
+    );
+    store_from_body(with_rules)
+}
+
+fn run_selected_object_prep(
+    store: Arc<ConfigStore>,
+    transport: Arc<EngineTransport>,
+    handle_slot: String,
+    handle: u32,
+) -> Result<PtpExecutionOutcome, PtpExecutorError> {
+    block_on(run_selected_object_preparation(
+        store,
+        "app".into(),
+        transport,
+        Arc::new(Reports::default()),
+        Arc::new(Activities::default()),
+        vec![PtpRuntimeValue {
+            key: handle_slot,
+            value: handle as u64,
+        }],
+    ))
+}
+
+fn assert_classified_condition(
+    error: &PtpExecutorError,
+    expected_step: &str,
+    expected_operation: &str,
+    expected_response: &str,
+    expected_slot: &str,
+) {
+    let PtpExecutorError::StepFailed {
+        step,
+        kind,
+        detail,
+        context,
+    } = error
+    else {
+        panic!("expected StepFailed, got {error:?}");
+    };
+    assert_eq!(*kind, ExecutorStepFailureKind::ConditionRejected);
+    assert_eq!(step, expected_step);
+    assert_eq!(
+        detail,
+        &format!("operation {expected_operation} returned {expected_response}")
+    );
+    assert_eq!(
+        context_keys(context),
+        [
+            "operation",
+            "response",
+            "transactionId",
+            "condition",
+            "slot"
+        ]
+    );
+    assert_eq!(context_value(context, "operation"), expected_operation);
+    assert_eq!(context_value(context, "response"), expected_response);
+    assert!(context_value(context, "transactionId")
+        .parse::<u32>()
+        .is_ok());
+    assert_eq!(context_value(context, "condition"), "mediaSlotUnavailable");
+    assert_eq!(context_value(context, "slot"), expected_slot);
+}
+
+#[test]
+fn selected_object_preparation_classifies_declared_projected_conditions() {
+    let store = store_with_selected_object_preparation_conditions();
+    let projection = store
+        .selected_object_transfer("app".into())
+        .expect("projection query")
+        .expect("app projection");
+    assert_eq!(projection.object_info_step_index, 1);
+    let handle_slot = projection.params[0].clone();
+
+    // Direct projected step (0x1008) remapped to steps[1].sendOp.
+    let transport = image_transfer_transport(&store);
+    let handle = transport.first_handle();
+    transport.install_fault(fault(
+        0x1008,
+        Some(vec![handle]),
+        None,
+        FaultMutation::FailResponse { response: 0x2019 },
+    ));
+    let error = run_selected_object_prep(store.clone(), transport, handle_slot.clone(), handle)
+        .expect_err("projected 0x1008 refusal ends preparation");
+    assert_classified_condition(&error, "steps[1].sendOp", "0x1008", "0x2019", "1");
+
+    // Nested projected step (0x9803 inside if.then) remapped to steps[2].if.then[0].sendOp.
+    let transport = image_transfer_transport(&store);
+    let handle = transport.first_handle();
+    let mut sentinel_object_info = ptp_core::Writer::new();
+    ptp_core::ObjectInfo {
+        storage_id: 0x0001_0001,
+        object_format: ptp_core::codes::format::EXIF_JPEG,
+        object_compressed_size: u32::MAX,
+        filename: "DSCF0001.MOV".into(),
+        ..Default::default()
+    }
+    .encode(&mut sentinel_object_info)
+    .expect("encode sentinel ObjectInfo");
+    transport.override_next_data(0x1008, vec![handle], sentinel_object_info.into_vec());
+    transport.install_fault(fault(
+        0x9803,
+        Some(vec![handle, 0xdc04]),
+        None,
+        FaultMutation::FailResponse { response: 0x2019 },
+    ));
+    let error = run_selected_object_prep(store, transport, handle_slot, handle)
+        .expect_err("projected nested 0x9803 refusal ends preparation");
+    assert_classified_condition(
+        &error,
+        "steps[2].if.then[0].sendOp",
+        "0x9803",
+        "0x2019",
+        "2",
+    );
+}
+
+#[test]
+fn selected_object_preparation_leaves_unclassified_and_unprojected_failures_other() {
+    let custom_store = store_with_selected_object_preparation_conditions();
+    let projection = custom_store
+        .selected_object_transfer("app".into())
+        .expect("projection query")
+        .expect("app projection");
+    let handle_slot = projection.params[0].clone();
+
+    // Unclassified response code on a projected step with a declared rule.
+    let transport = image_transfer_transport(&custom_store);
+    let handle = transport.first_handle();
+    transport.install_fault(fault(
+        0x1008,
+        Some(vec![handle]),
+        None,
+        FaultMutation::FailResponse { response: 0x2005 },
+    ));
+    let error =
+        run_selected_object_prep(custom_store.clone(), transport, handle_slot.clone(), handle)
+            .expect_err("unclassified 0x1008 response fails preparation");
+    assert_unclassified(&error, "0x1008", "0x2005");
+
+    // Rule bound only to an unprojected preamble `sendOp: "0x1015"` must not
+    // classify the projected `getProp: "0xd235"` step's wire 0x1015 failure.
+    let transport = image_transfer_transport(&custom_store);
+    let handle = transport.first_handle();
+    transport.install_fault(fault(
+        0x1015,
+        Some(vec![0xd235]),
+        None,
+        FaultMutation::FailResponse { response: 0x2019 },
+    ));
+    let error = run_selected_object_prep(custom_store, transport, handle_slot, handle)
+        .expect_err("unprojected 0x1015 condition stays out of preparation");
+    assert_unclassified(&error, "0x1015", "0x2019");
+
+    // Shipped manifest: importObjects declares only an unprojected 0x9050 rule.
+    let shipped = store();
+    let shipped_projection = shipped
+        .selected_object_transfer("app".into())
+        .expect("shipped projection")
+        .expect("shipped app projection");
+    let transport = image_transfer_transport(&shipped);
+    let handle = transport.first_handle();
+    transport.install_fault(fault(
+        0x1008,
+        Some(vec![handle]),
+        None,
+        FaultMutation::FailResponse { response: 0x2019 },
+    ));
+    let error = run_selected_object_prep(
+        shipped,
+        transport,
+        shipped_projection.params[0].clone(),
+        handle,
+    )
+    .expect_err("unclassified 0x1008 fails on shipped manifest");
+    assert_unclassified(&error, "0x1008", "0x2019");
+}
+
 impl EngineTransport {
     fn from_manifest_yaml(
         yaml: &str,

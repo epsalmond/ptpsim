@@ -55,6 +55,8 @@ pub enum MediaError {
 pub enum ByteSource {
     Memory(Vec<u8>),
     FileRange {
+        /// Optional canonical media root confining `path` on every open.
+        root: Option<PathBuf>,
         path: PathBuf,
         offset: u64,
         len: u64,
@@ -86,8 +88,13 @@ impl ByteSource {
     pub fn read(&self) -> Result<Vec<u8>, MediaError> {
         match self {
             ByteSource::Memory(b) => Ok(b.clone()),
-            ByteSource::FileRange { path, offset, len } => {
-                let mut f = File::open(path)?;
+            ByteSource::FileRange {
+                root,
+                path,
+                offset,
+                len,
+            } => {
+                let mut f = open_file_range(root.as_deref(), path)?;
                 f.seek(SeekFrom::Start(*offset))?;
                 let mut buf = vec![0u8; *len as usize];
                 let n = read_full(&mut f, &mut buf)?;
@@ -115,8 +122,10 @@ impl ByteSource {
                 let start = chunk_offset as usize;
                 Ok(b[start..start + want].to_vec())
             }
-            ByteSource::FileRange { path, offset, .. } => {
-                let mut f = File::open(path)?;
+            ByteSource::FileRange {
+                root, path, offset, ..
+            } => {
+                let mut f = open_file_range(root.as_deref(), path)?;
                 f.seek(SeekFrom::Start(*offset + chunk_offset))?;
                 let mut buf = vec![0u8; want];
                 let n = read_full(&mut f, &mut buf)?;
@@ -127,6 +136,249 @@ impl ByteSource {
                 .map(|i| (i.wrapping_mul(2654435761).wrapping_add(*seed)) as u8)
                 .collect()),
         }
+    }
+}
+
+fn is_card_path_under(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root)
+        .ok()
+        .and_then(|relative| relative.iter().next())
+        .is_some_and(|name| !name.as_encoded_bytes().eq_ignore_ascii_case(b".ptpsim"))
+}
+
+fn confined_relative_path<'a>(root: &Path, path: &'a Path) -> Result<&'a Path, MediaError> {
+    let relative = path.strip_prefix(root).map_err(|_| {
+        MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "media backing path escapes root",
+        ))
+    })?;
+    let mut components = relative.components();
+    let Some(std::path::Component::Normal(first)) = components.next() else {
+        return Err(MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "media backing path escapes root",
+        )));
+    };
+    if first.as_encoded_bytes().eq_ignore_ascii_case(b".ptpsim") {
+        return Err(MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "media backing path targets reserved directory",
+        )));
+    }
+    if !components.all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return Err(MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "media backing path contains non-normal component",
+        )));
+    }
+    Ok(relative)
+}
+
+#[cfg(unix)]
+fn map_openat_error(err: rustix::io::Errno) -> MediaError {
+    if err == rustix::io::Errno::LOOP {
+        MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "media path traverses a symlink",
+        ))
+    } else {
+        MediaError::Io(std::io::Error::from(err))
+    }
+}
+
+#[cfg(unix)]
+fn finalize_regular_file(fd: rustix::fd::OwnedFd) -> Result<File, MediaError> {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+
+    let file = File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "media path is not a regular file",
+        )));
+    }
+    if let Ok(flags) = fcntl_getfl(&file) {
+        let _ = fcntl_setfl(&file, flags - OFlags::NONBLOCK);
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn map_openat_dir_error(
+    dir_fd: &rustix::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    err: rustix::io::Errno,
+) -> MediaError {
+    use rustix::fs::{statat, AtFlags, FileType};
+
+    if err == rustix::io::Errno::LOOP {
+        return MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "media path traverses a symlink",
+        ));
+    }
+    // Linux returns ENOTDIR (rather than ELOOP) when O_DIRECTORY | O_NOFOLLOW
+    // hits a symlink. Check the entry with AT_SYMLINK_NOFOLLOW so symlinked
+    // ancestors consistently report PermissionDenied across Unix platforms.
+    if err == rustix::io::Errno::NOTDIR {
+        if let Ok(stat) = statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink {
+                return MediaError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "media path traverses a symlink",
+                ));
+            }
+        }
+    }
+    MediaError::Io(std::io::Error::from(err))
+}
+
+#[cfg(unix)]
+fn open_confined_regular_file(root: &Path, path: &Path) -> Result<File, MediaError> {
+    use rustix::fs::{openat, Mode, OFlags, CWD};
+
+    let relative = confined_relative_path(root, path)?;
+    // Walk component-by-component from the canonical root with O_NOFOLLOW on
+    // every segment below root, and O_NONBLOCK on the leaf so a swapped FIFO
+    // cannot block before fstat rejects it.
+    let mut dir_fd = openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(map_openat_error)?;
+
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let name = component.as_os_str();
+        if components.peek().is_some() {
+            dir_fd = openat(
+                &dir_fd,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| map_openat_dir_error(&dir_fd, name, err))?;
+        } else {
+            let file_fd = openat(
+                &dir_fd,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(map_openat_error)?;
+            return finalize_regular_file(file_fd);
+        }
+    }
+
+    Err(MediaError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "media path is empty",
+    )))
+}
+
+#[cfg(not(unix))]
+fn open_confined_regular_file(root: &Path, path: &Path) -> Result<File, MediaError> {
+    let relative = confined_relative_path(root, path)?;
+    // Verify each ancestor under root before checking the leaf so an escaping
+    // symlink to an empty directory fails with PermissionDenied rather than
+    // NotFound.
+    let mut current = root.to_path_buf();
+    if let Some(parent) = relative.parent() {
+        for component in parent.components() {
+            current.push(component.as_os_str());
+            let meta = std::fs::symlink_metadata(&current)?;
+            if meta.file_type().is_symlink() {
+                return Err(MediaError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "media path traverses a symlink",
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(MediaError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "media ancestor is not a directory",
+                )));
+            }
+        }
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "media path traverses a symlink",
+        )));
+    }
+    if !meta.is_file() {
+        return Err(MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "media path is not a regular file",
+        )));
+    }
+    let canonical = path.canonicalize()?;
+    if !is_card_path_under(root, &canonical) {
+        return Err(MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "media backing path escapes root",
+        )));
+    }
+    let file = File::open(&canonical)?;
+    if !file.metadata()?.is_file() {
+        return Err(MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "media path is not a regular file",
+        )));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_regular_file(path: &Path) -> Result<File, MediaError> {
+    use rustix::fs::{openat, Mode, OFlags, CWD};
+
+    // O_NOFOLLOW rejects a trailing symlink atomically and O_NONBLOCK keeps a
+    // FIFO from stalling before fstat checks is_file().
+    let file_fd = openat(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(map_openat_error)?;
+    finalize_regular_file(file_fd)
+}
+
+#[cfg(not(unix))]
+fn open_regular_file(path: &Path) -> Result<File, MediaError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "media path traverses a symlink",
+        )));
+    }
+    if !meta.is_file() {
+        return Err(MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "media path is not a regular file",
+        )));
+    }
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "media path is not a regular file",
+        )));
+    }
+    Ok(file)
+}
+
+fn open_file_range(root: Option<&Path>, path: &Path) -> Result<File, MediaError> {
+    match root {
+        Some(root) => open_confined_regular_file(root, path),
+        None => open_regular_file(path),
     }
 }
 
@@ -163,50 +415,14 @@ pub(crate) struct Entry {
     pub(crate) preview: OnceLock<Option<FileSpan>>,
 }
 
-impl Entry {
-    // A gallery may walk the whole card before the user chooses an image.
-    // Bound both metadata I/O and automatic previews, once per card scan.
-    fn preview(&self) -> Option<FileSpan> {
-        *self
-            .preview
-            .get_or_init(|| self.find_preview().ok().flatten())
-    }
+struct ScannedEntry {
+    path: PathBuf,
+    kind: ScannedKind,
+}
 
-    fn find_preview(&self) -> Result<Option<FileSpan>, MediaError> {
-        match &self.backing {
-            EntryBacking::Directory => Ok(None),
-            EntryBacking::File(path) => {
-                let mut file = File::open(path)?;
-                find_preview_in_reader(&mut file, self.size, self.format)
-            }
-            EntryBacking::Memory(bytes) => {
-                let mut cursor = Cursor::new(bytes.as_slice());
-                find_preview_in_reader(&mut cursor, self.size, self.format)
-            }
-        }
-    }
-
-    fn byte_source(&self, offset: u64, len: u64) -> Result<ByteSource, MediaError> {
-        match &self.backing {
-            EntryBacking::Directory => Ok(ByteSource::Memory(Vec::new())),
-            EntryBacking::File(path) => Ok(ByteSource::FileRange {
-                path: path.clone(),
-                offset,
-                len,
-            }),
-            EntryBacking::Memory(bytes) => {
-                let start = usize::try_from(offset)
-                    .unwrap_or(bytes.len())
-                    .min(bytes.len());
-                let end = usize::try_from(len)
-                    .ok()
-                    .and_then(|n| start.checked_add(n))
-                    .unwrap_or(bytes.len())
-                    .min(bytes.len());
-                Ok(ByteSource::Memory(bytes[start..end].to_vec()))
-            }
-        }
-    }
+enum ScannedKind {
+    Dir,
+    File { backing_path: PathBuf, size: u64 },
 }
 
 fn find_preview_in_reader<R: Read + Seek>(
@@ -377,49 +593,52 @@ impl MediaStore {
 
     /// Walk the card and assign stable handles. Handles are assigned in sorted
     /// path order so the same card yields the same handles across runs.
-    /// A file symlink is listed when its target resolves inside the root.
-    /// Symlinks that escape the root, dangle, or point at a directory are
-    /// skipped, so a link back to an ancestor cannot make the walk recurse.
+    /// Only regular files and file symlinks whose target resolves to a regular
+    /// file inside the root are listed; special files (FIFOs, sockets, device
+    /// nodes) are skipped. File symlinks bind to their resolved target path so
+    /// later reads cannot be redirected outside the root. Symlinks that escape
+    /// the root, dangle, or point at a directory are skipped, so a link back to
+    /// an ancestor cannot make the walk recurse.
     pub fn scan(&mut self) -> Result<ScanSummary, MediaError> {
-        let mut paths: Vec<(PathBuf, bool, u64)> = Vec::new();
-        self.collect(&self.root.clone(), &mut paths)?;
+        let mut entries: Vec<ScannedEntry> = Vec::new();
+        self.collect(&self.root.clone(), &mut entries)?;
         // Deterministic order -> stable handles.
-        paths.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
 
         self.dated_card = None;
         self.by_handle.clear();
         // First pass: assign handles to every path.
         let mut handle_of: BTreeMap<PathBuf, ObjectHandle> = BTreeMap::new();
-        for (i, (path, _, _)) in paths.iter().enumerate() {
-            handle_of.insert(path.clone(), (i as u32) + 1);
+        for (i, entry) in entries.iter().enumerate() {
+            handle_of.insert(entry.path.clone(), (i as u32) + 1);
         }
         let mut summary = ScanSummary::default();
-        for (path, is_dir, size) in paths {
-            let handle = handle_of[&path];
-            let parent = path
+        for scanned in entries {
+            let handle = handle_of[&scanned.path];
+            let parent = scanned
+                .path
                 .parent()
                 .and_then(|p| handle_of.get(p))
                 .copied()
                 .unwrap_or(0); // 0 = root association
-            let format = if is_dir {
-                format::ASSOCIATION
-            } else {
-                format_of(&path)
+            let (is_dir, size, format, backing) = match scanned.kind {
+                ScannedKind::Dir => (true, 0, format::ASSOCIATION, EntryBacking::Directory),
+                ScannedKind::File { backing_path, size } => {
+                    summary.bytes += size;
+                    (
+                        false,
+                        size,
+                        format_of(&scanned.path),
+                        EntryBacking::File(backing_path),
+                    )
+                }
             };
-            if !is_dir {
-                summary.bytes += size;
-            }
             summary.objects += 1;
-            let backing = if is_dir {
-                EntryBacking::Directory
-            } else {
-                EntryBacking::File(path.clone())
-            };
             self.by_handle.insert(
                 handle,
                 Entry {
                     handle,
-                    path,
+                    path: scanned.path,
                     parent,
                     is_dir,
                     size,
@@ -438,13 +657,66 @@ impl MediaStore {
     // The recorder writes in the card root, so a subsequent scan can see old logs.
     // Match the reserved name on case-insensitive volumes as well.
     fn is_card_path(&self, path: &Path) -> bool {
-        path.strip_prefix(&self.root)
-            .ok()
-            .and_then(|relative| relative.iter().next())
-            .is_some_and(|name| !name.as_encoded_bytes().eq_ignore_ascii_case(b".ptpsim"))
+        is_card_path_under(&self.root, path)
     }
 
-    fn collect(&self, dir: &Path, out: &mut Vec<(PathBuf, bool, u64)>) -> Result<(), MediaError> {
+    // A gallery may walk the whole card before the user chooses an image.
+    // Bound both metadata I/O and automatic previews, once per card scan.
+    fn preview(&self, entry: &Entry) -> Option<FileSpan> {
+        *entry
+            .preview
+            .get_or_init(|| self.find_preview(entry).ok().flatten())
+    }
+
+    fn find_preview(&self, entry: &Entry) -> Result<Option<FileSpan>, MediaError> {
+        match &entry.backing {
+            EntryBacking::Directory => Ok(None),
+            EntryBacking::File(path) => {
+                let mut file = open_confined_regular_file(&self.root, path)?;
+                find_preview_in_reader(&mut file, entry.size, entry.format)
+            }
+            EntryBacking::Memory(bytes) => {
+                let mut cursor = Cursor::new(bytes.as_slice());
+                find_preview_in_reader(&mut cursor, entry.size, entry.format)
+            }
+        }
+    }
+
+    fn byte_source(&self, entry: &Entry, offset: u64, len: u64) -> Result<ByteSource, MediaError> {
+        match &entry.backing {
+            EntryBacking::Directory => Ok(ByteSource::Memory(Vec::new())),
+            EntryBacking::File(path) => {
+                // Verify ancestor and leaf confinement up front. Defer only
+                // genuine NotFound (missing file under intact directories) to
+                // ByteSource reads so streaming callers observe transfer errors
+                // rather than invalid-handle errors.
+                match open_confined_regular_file(&self.root, path) {
+                    Ok(_) => {}
+                    Err(MediaError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+                Ok(ByteSource::FileRange {
+                    root: Some(self.root.clone()),
+                    path: path.clone(),
+                    offset,
+                    len,
+                })
+            }
+            EntryBacking::Memory(bytes) => {
+                let start = usize::try_from(offset)
+                    .unwrap_or(bytes.len())
+                    .min(bytes.len());
+                let end = usize::try_from(len)
+                    .ok()
+                    .and_then(|n| start.checked_add(n))
+                    .unwrap_or(bytes.len())
+                    .min(bytes.len());
+                Ok(ByteSource::Memory(bytes[start..end].to_vec()))
+            }
+        }
+    }
+
+    fn collect(&self, dir: &Path, out: &mut Vec<ScannedEntry>) -> Result<(), MediaError> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -462,18 +734,33 @@ impl MediaStore {
                     Ok(t) if self.is_card_path(&t) => t,
                     _ => continue,
                 };
-                let target_meta = std::fs::metadata(&target)?;
+                let target_meta = std::fs::symlink_metadata(&target)?;
                 if target_meta.is_file() {
-                    out.push((path, false, target_meta.len()));
+                    out.push(ScannedEntry {
+                        path,
+                        kind: ScannedKind::File {
+                            backing_path: target,
+                            size: target_meta.len(),
+                        },
+                    });
                 }
                 continue;
             }
             let meta = entry.metadata()?;
             if meta.is_dir() {
-                out.push((path.clone(), true, 0));
+                out.push(ScannedEntry {
+                    path: path.clone(),
+                    kind: ScannedKind::Dir,
+                });
                 self.collect(&path, out)?;
-            } else {
-                out.push((path, false, meta.len()));
+            } else if meta.is_file() {
+                out.push(ScannedEntry {
+                    path: path.clone(),
+                    kind: ScannedKind::File {
+                        backing_path: path,
+                        size: meta.len(),
+                    },
+                });
             }
         }
         Ok(())
@@ -506,7 +793,7 @@ impl MediaStore {
     pub fn object_info(&self, handle: ObjectHandle) -> Result<ObjectInfo, MediaError> {
         let e = self.entry(handle)?;
         let reported_size = e.size.min(SIZE_CEILING) as u32;
-        let preview = e.preview();
+        let preview = self.preview(e);
         let filename = e
             .path
             .file_name()
@@ -542,27 +829,27 @@ impl MediaStore {
         let e = self.entry(handle)?;
         let avail = e.size.saturating_sub(offset);
         let len = (len as u64).min(avail);
-        e.byte_source(offset, len)
+        self.byte_source(e, offset, len)
     }
 
     /// Return exactly the advertised preview. Preserve explicit GetThumb
     /// requests for files without a bounded preview.
     pub fn thumbnail(&self, handle: ObjectHandle) -> Result<ByteSource, MediaError> {
         let e = self.entry(handle)?;
-        if let Some(span) = e.preview() {
-            return e.byte_source(span.offset, span.len);
+        if let Some(span) = self.preview(e) {
+            return self.byte_source(e, span.offset, span.len);
         }
         match (&e.backing, e.format) {
-            (EntryBacking::File(path), fmt::RAF) => extract_raf_thumbnail(path),
+            (EntryBacking::File(path), fmt::RAF) => extract_raf_thumbnail(&self.root, path),
             (EntryBacking::Memory(bytes), fmt::RAF) => {
                 let mut cursor = Cursor::new(bytes.as_slice());
                 let preview =
                     raf_header_preview_reader(&mut cursor, e.size)?.ok_or(MediaError::NoPreview)?;
                 let thumb = jpeg_exif_thumbnail_reader(&mut cursor, preview)?
                     .ok_or(MediaError::NoPreview)?;
-                e.byte_source(thumb.offset, thumb.len)
+                self.byte_source(e, thumb.offset, thumb.len)
             }
-            (_, format::EXIF_JPEG) => e.byte_source(0, e.size),
+            (_, format::EXIF_JPEG) => self.byte_source(e, 0, e.size),
             // MOV/HEIF/etc: a generated poster placeholder until a real decoder lands.
             _ => Ok(ByteSource::Generated { len: 0, seed: 0 }),
         }
@@ -594,16 +881,20 @@ const RAF_HEADER_LEN: usize = 0x5c;
 const RAF_PREVIEW_OFFSET_AT: usize = 0x54;
 const RAF_PREVIEW_LENGTH_AT: usize = 0x58;
 
-fn extract_raf_thumbnail(path: &Path) -> Result<ByteSource, MediaError> {
-    let preview = raf_header_preview(path)?.ok_or(MediaError::NoPreview)?;
-    let thumbnail = jpeg_exif_thumbnail(path, preview)?.ok_or(MediaError::NoPreview)?;
+fn extract_raf_thumbnail(root: &Path, path: &Path) -> Result<ByteSource, MediaError> {
+    let mut file = open_confined_regular_file(root, path)?;
+    let file_len = file.metadata()?.len();
+    let preview = raf_header_preview_reader(&mut file, file_len)?.ok_or(MediaError::NoPreview)?;
+    let thumbnail = jpeg_exif_thumbnail_reader(&mut file, preview)?.ok_or(MediaError::NoPreview)?;
     Ok(ByteSource::FileRange {
+        root: Some(root.to_path_buf()),
         path: path.to_path_buf(),
         offset: thumbnail.offset,
         len: thumbnail.len,
     })
 }
 
+#[cfg(test)]
 fn raf_header_preview(path: &Path) -> Result<Option<FileSpan>, MediaError> {
     let mut f = File::open(path)?;
     let file_len = f.metadata()?.len();
@@ -632,11 +923,6 @@ fn raf_header_preview_reader<R: Read + Seek>(
         return Ok(None);
     }
     Ok(Some(FileSpan { offset, len }))
-}
-
-fn jpeg_exif_thumbnail(path: &Path, jpeg: FileSpan) -> Result<Option<FileSpan>, MediaError> {
-    let mut f = File::open(path)?;
-    jpeg_exif_thumbnail_reader(&mut f, jpeg)
 }
 
 fn jpeg_exif_thumbnail_reader<R: Read + Seek>(
@@ -989,26 +1275,37 @@ mod tests {
         );
     }
 
+    /// Run a potentially blocking filesystem check on a helper thread with a
+    /// bounded timeout so FIFO or symlink-loop regressions fail promptly.
+    #[cfg(unix)]
+    fn run_with_timeout<T: Send + 'static>(
+        label: &'static str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap_or_else(|err| panic!("{label} did not finish in time: {err}"))
+    }
+
     /// Scan `root` on a helper thread and return the filename of every object.
     /// The test fails instead of hanging if the scan does not finish in time.
     #[cfg(unix)]
     fn scan_names_with_timeout(root: &Path) -> Vec<String> {
         let root = root.to_path_buf();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        run_with_timeout("scan", move || {
             let mut store = MediaStore::open(&root).unwrap();
-            let result = store.scan().map(|_| {
+            store.scan().map(|_| {
                 store
                     .handles(ObjectQuery::default())
                     .into_iter()
                     .map(|h| store.object_info(h).unwrap().filename)
                     .collect::<Vec<String>>()
-            });
-            let _ = tx.send(result);
-        });
-        rx.recv_timeout(std::time::Duration::from_secs(20))
-            .expect("scan did not finish in time")
-            .expect("scan failed")
+            })
+        })
+        .expect("scan failed")
     }
 
     #[cfg(unix)]
@@ -1047,6 +1344,286 @@ mod tests {
         let mut names = scan_names_with_timeout(root);
         names.sort();
         assert_eq!(names, vec!["100_FUJI", "DCIM", "inlink.JPG", "real.JPG"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_skips_fifos_and_lists_regular_files() {
+        let _root = tmpdir();
+        let root = _root.path();
+        let real_bytes = b"\xFF\xD8real\xFF\xD9";
+        let real = root.join("DCIM/100_FUJI/real.JPG");
+        write(&real, real_bytes);
+
+        let fifo = root.join("DCIM/100_FUJI/pipe.JPG");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        std::os::unix::fs::symlink(&fifo, root.join("DCIM/100_FUJI/link_to_pipe.JPG")).unwrap();
+
+        let root_buf = root.to_path_buf();
+        let (objects, handle_count, bytes) = run_with_timeout("fifo scan", move || {
+            let mut store = MediaStore::open(&root_buf).unwrap();
+            let summary = store.scan().unwrap();
+            let handles = store.handles(ObjectQuery::default());
+            let jpg = store.handles(ObjectQuery {
+                parent: None,
+                format: Some(format::EXIF_JPEG),
+            });
+            assert_eq!(jpg.len(), 1);
+            let bytes = store
+                .read_range(jpg[0], 0, real_bytes.len() as u32)
+                .unwrap()
+                .read()
+                .unwrap();
+            (summary.objects, handles.len(), bytes)
+        });
+        assert_eq!(objects, 3, "only DCIM, 100_FUJI, and real.JPG");
+        assert_eq!(handle_count, 3);
+        assert_eq!(bytes, real_bytes);
+
+        let mut names = scan_names_with_timeout(root);
+        names.sort();
+        assert_eq!(names, vec!["100_FUJI", "DCIM", "real.JPG"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repointed_file_symlink_does_not_serve_outside_file() {
+        let _outside = tmpdir();
+        let outside = _outside.path();
+        let _root = tmpdir();
+        let root = _root.path();
+
+        let real_thumb = b"\xff\xd8REAL-THUMB\xff\xd9";
+        let secret_thumb = b"\xff\xd8SECRET-THB\xff\xd9";
+        let real_jpg = jpeg_with_exif_thumbnail(real_thumb, b"REAL-INROOT-JPG");
+        let secret_jpg = jpeg_with_exif_thumbnail(secret_thumb, b"SECRET-OUT-JPG!");
+        let real_raf = raf_with_header_preview(&real_jpg);
+        let secret_raf = raf_with_header_preview(&secret_jpg);
+
+        write(&outside.join("secret.JPG"), &secret_jpg);
+        write(&outside.join("secret.RAF"), &secret_raf);
+        write(&root.join("DCIM/100_FUJI/real.JPG"), &real_jpg);
+        write(&root.join("DCIM/100_FUJI/real.RAF"), &real_raf);
+
+        let inlink_jpg = root.join("DCIM/100_FUJI/inlink.JPG");
+        let inlink_raf = root.join("DCIM/100_FUJI/inlink.RAF");
+        std::os::unix::fs::symlink(root.join("DCIM/100_FUJI/real.JPG"), &inlink_jpg).unwrap();
+        std::os::unix::fs::symlink(root.join("DCIM/100_FUJI/real.RAF"), &inlink_raf).unwrap();
+
+        let mut store = MediaStore::open(root).unwrap();
+        store.scan().unwrap();
+
+        // Handles are assigned in sorted path order:
+        // 1: DCIM, 2: DCIM/100_FUJI, 3: inlink.JPG, 4: inlink.RAF, 5: real.JPG, 6: real.RAF.
+        let inlink_jpg_h = 3;
+        let inlink_raf_h = 4;
+        assert_eq!(
+            store.object_format(inlink_jpg_h).unwrap(),
+            format::EXIF_JPEG
+        );
+        assert_eq!(store.object_format(inlink_raf_h).unwrap(), fmt::RAF);
+
+        // Capture a FileRange before repointing and confirm the in-root symlink
+        // reads normally before any change on disk.
+        let pre_repoint_source = store
+            .read_range(inlink_jpg_h, 0, real_jpg.len() as u32)
+            .unwrap();
+        assert_eq!(pre_repoint_source.read().unwrap(), real_jpg);
+
+        // Repoint both symlinks to files outside the media root.
+        std::fs::remove_file(&inlink_jpg).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.JPG"), &inlink_jpg).unwrap();
+        std::fs::remove_file(&inlink_raf).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.RAF"), &inlink_raf).unwrap();
+
+        assert_eq!(pre_repoint_source.read().unwrap(), real_jpg);
+        assert_eq!(
+            pre_repoint_source.read_chunk(0, real_jpg.len()).unwrap(),
+            real_jpg
+        );
+
+        let jpg_src = store
+            .read_range(inlink_jpg_h, 0, real_jpg.len() as u32)
+            .unwrap();
+        assert_eq!(jpg_src.read().unwrap(), real_jpg);
+        assert_eq!(jpg_src.read_chunk(0, real_jpg.len()).unwrap(), real_jpg);
+
+        let info_jpg = store.object_info(inlink_jpg_h).unwrap();
+        assert_eq!(info_jpg.filename, "inlink.JPG");
+        assert_eq!(
+            store.thumbnail(inlink_jpg_h).unwrap().read().unwrap(),
+            real_thumb
+        );
+
+        // RAF thumbnail and range read must also stay bound to the scanned target.
+        assert_eq!(
+            store.thumbnail(inlink_raf_h).unwrap().read().unwrap(),
+            real_thumb
+        );
+        assert_eq!(
+            store.object_info(inlink_raf_h).unwrap().filename,
+            "inlink.RAF"
+        );
+        assert_eq!(
+            store
+                .read_range(inlink_raf_h, 0, real_raf.len() as u32)
+                .unwrap()
+                .read()
+                .unwrap(),
+            real_raf
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backing_file_replaced_with_escaping_symlink_or_fifo_is_rejected() {
+        let _outside = tmpdir();
+        let outside = _outside.path();
+        let _root = tmpdir();
+        let root = _root.path();
+
+        let real_jpg = jpeg_with_exif_thumbnail(b"\xff\xd8REAL\xff\xd9", b"REAL");
+        let secret_jpg = jpeg_with_exif_thumbnail(b"\xff\xd8SECR\xff\xd9", b"SECR");
+        write(&outside.join("secret.JPG"), &secret_jpg);
+        let real_path = root.join("DCIM/100_FUJI/real.JPG");
+        write(&real_path, &real_jpg);
+
+        let mut store = MediaStore::open(root).unwrap();
+        store.scan().unwrap();
+        let h = store.handles(ObjectQuery {
+            parent: None,
+            format: Some(format::EXIF_JPEG),
+        })[0];
+        // Populate cached preview span before replacing the backing file.
+        assert_eq!(
+            store.object_info(h).unwrap().thumb_format,
+            format::EXIF_JPEG
+        );
+        let pre_source = store.read_range(h, 0, real_jpg.len() as u32).unwrap();
+
+        std::fs::remove_file(&real_path).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.JPG"), &real_path).unwrap();
+
+        assert!(store.read_range(h, 0, real_jpg.len() as u32).is_err());
+        assert!(store.thumbnail(h).is_err());
+        assert!(pre_source.read().is_err());
+        assert!(pre_source.read_chunk(0, 64).is_err());
+
+        // Replacing the backing file with a FIFO fails closed instead of blocking.
+        std::fs::remove_file(&real_path).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&real_path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let real_len = real_jpg.len() as u32;
+        let pre_source_for_fifo = pre_source.clone();
+        let (read_range_err, thumb_err, pre_read_err, pre_chunk_err) =
+            run_with_timeout("fifo read rejection", move || {
+                let rr = store.read_range(h, 0, real_len).is_err();
+                let th = store.thumbnail(h).is_err();
+                let pr = pre_source_for_fifo.read().is_err();
+                let pc = pre_source_for_fifo.read_chunk(0, 64).is_err();
+                (rr, th, pr, pc)
+            });
+        assert!(read_range_err);
+        assert!(thumb_err);
+        assert!(pre_read_err);
+        assert!(pre_chunk_err);
+
+        // Re-open and scan a fresh store to test ancestor-directory symlink swaps.
+        std::fs::remove_file(&real_path).unwrap();
+        write(&real_path, &real_jpg);
+        let mut store = MediaStore::open(root).unwrap();
+        store.scan().unwrap();
+        let h = store.handles(ObjectQuery {
+            parent: None,
+            format: Some(format::EXIF_JPEG),
+        })[0];
+        let pre_source = store.read_range(h, 0, real_jpg.len() as u32).unwrap();
+
+        // Replacing an ancestor directory with a symlink to an empty outside
+        // directory fails immediately with PermissionDenied rather than
+        // deferring NotFound.
+        let empty_outside = tmpdir();
+        let dcim_sub = root.join("DCIM/100_FUJI");
+        std::fs::remove_dir_all(&dcim_sub).unwrap();
+        std::os::unix::fs::symlink(empty_outside.path(), &dcim_sub).unwrap();
+        assert!(matches!(
+            store.read_range(h, 0, 16),
+            Err(MediaError::Io(ref err)) if err.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(matches!(
+            pre_source.read(),
+            Err(MediaError::Io(ref err)) if err.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(matches!(
+            pre_source.read_chunk(0, 64),
+            Err(MediaError::Io(ref err)) if err.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+
+        // Replacing the ancestor directory with a symlink to an outside
+        // directory containing real.JPG also rejects store and pre-issued reads.
+        std::fs::remove_file(&dcim_sub).unwrap();
+        write(&outside.join("real.JPG"), &secret_jpg);
+        std::os::unix::fs::symlink(outside, &dcim_sub).unwrap();
+        assert!(matches!(
+            store.read_range(h, 0, real_jpg.len() as u32),
+            Err(MediaError::Io(ref err)) if err.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(store.thumbnail(h).is_err());
+        assert!(matches!(
+            pre_source.read(),
+            Err(MediaError::Io(ref err)) if err.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(matches!(
+            pre_source.read_chunk(0, 64),
+            Err(MediaError::Io(ref err)) if err.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_rejects_symlinks_and_fifos_without_blocking() {
+        let _outside = tmpdir();
+        let outside = _outside.path();
+        let _root = tmpdir();
+        let root = _root.path();
+
+        let regular = root.join("regular.JPG");
+        write(&regular, b"regular-bytes");
+        let outside_file = outside.join("secret.JPG");
+        write(&outside_file, b"secret-bytes");
+        let symlink = root.join("escape.JPG");
+        std::os::unix::fs::symlink(&outside_file, &symlink).unwrap();
+        let fifo = root.join("pipe.JPG");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let mut file = open_regular_file(&regular).unwrap();
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"regular-bytes");
+
+        assert!(matches!(
+            open_regular_file(&symlink),
+            Err(MediaError::Io(ref err)) if err.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+
+        let fifo_result = run_with_timeout("open_regular_file on fifo", move || {
+            open_regular_file(&fifo).map_err(|err| match err {
+                MediaError::Io(io) => io.kind(),
+                other => panic!("unexpected error: {other}"),
+            })
+        });
+        assert_eq!(fifo_result.unwrap_err(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -1170,6 +1747,7 @@ mod tests {
 
         // FileRange spanning the full file, larger than any sane buffer.
         let src = ByteSource::FileRange {
+            root: None,
             path: p.clone(),
             offset: 0,
             len: five_gib,

@@ -680,7 +680,7 @@ pub async fn run_selected_object_preparation(
     runtime_params: Vec<PtpRuntimeValue>,
 ) -> Result<PtpExecutionOutcome, PtpExecutorError> {
     let plan = store
-        .selected_object_transfer(connection.clone())
+        .selected_object_transfer_plan(&connection)
         .map_err(|error| PtpExecutorError::UnknownPlan {
             detail: error.to_string(),
         })?
@@ -690,14 +690,14 @@ pub async fn run_selected_object_preparation(
     run_steps(
         store,
         connection,
-        plan.preparation_steps,
+        plan.info.preparation_steps,
         Vec::new(),
         TxnBackend::Frame(transport),
         observer,
         activity_observer,
         numeric_runtime_params(runtime_params),
         None,
-        Vec::new(),
+        plan.preparation_failure_conditions,
     )
     .await
 }
@@ -716,7 +716,7 @@ pub async fn run_selected_object_preparation_txn(
     runtime_params: Vec<PtpRuntimeValue>,
 ) -> Result<PtpExecutionOutcome, PtpExecutorError> {
     let plan = store
-        .selected_object_transfer(connection.clone())
+        .selected_object_transfer_plan(&connection)
         .map_err(|error| PtpExecutorError::UnknownPlan {
             detail: error.to_string(),
         })?
@@ -726,14 +726,14 @@ pub async fn run_selected_object_preparation_txn(
     run_steps(
         store,
         connection,
-        plan.preparation_steps,
+        plan.info.preparation_steps,
         Vec::new(),
         TxnBackend::Transaction(transport),
         observer,
         activity_observer,
         numeric_runtime_params(runtime_params),
         None,
-        Vec::new(),
+        plan.preparation_failure_conditions,
     )
     .await
 }
@@ -1130,8 +1130,9 @@ struct PtpCtx {
     steps_run: u32,
     control_attempts: Option<u32>,
     deferred_tolerance: Option<StepError>,
-    /// The running action's failure conditions (§11.33); empty for mode
-    /// entries and other non-action plans.
+    /// The running action's failure conditions (§11.33), including rules
+    /// projected for selected-object preparation; empty for mode entries and
+    /// re-establishment exits.
     failure_conditions: Vec<cc::FailureConditionRule>,
 }
 

@@ -903,7 +903,7 @@ USB live-view behavior.
 | `actionCatalog()` / `resolveActionInvocation(request)` | fetch the deterministic role-aware registry, then reject stale revisions, wrong connection/mode/role, missing required or extra parameters, and argument-kind mismatches before any effect. Optional parameters may be absent. |
 | `runInitiatorAction(store, connection, action, transport, observer, activityObserver, runtimeParams)` | execute one action's explicit initiator binding on the current session. |
 | `runInitiatorActionToSink(store, connection, action, transport, observer, activityObserver, sink, runtimeParams)` | the same initiator walker, delivering each completed ordinary data output to `PtpDataOutputSink` after its response has been consumed instead of accumulating payloads in the outcome. A sink failure fails the step but leaves the synchronized command session reusable. |
-| `runSelectedObjectPreparation(store, connection, transport, observer, activityObserver, runtimeParams)` | the selected-object prefix projected from the canonical import action, preserving capture bindings for later chunk reads. |
+| `runSelectedObjectPreparation(store, connection, transport, observer, activityObserver, runtimeParams)` | the selected-object prefix projected from the canonical import action, preserving capture bindings for later chunk reads and any `importObjects` failure conditions whose operation is sent by the projected preparation steps. |
 | `runStreamingAction(store, connection, action, transport, sink, runtimeParams, expectedPayloadBytes)` | one compressed, single-`sendOp` data-in action through bounded raw reads. Rust validates the 12-byte data header, streams the exact body to `PtpStreamingSink` in chunks no larger than 1 MiB, then validates the separate final response. |
 | `run_mode_entry_txn(store, connection, from, to, transport, observer, activityObserver, runtimeParams)` | `runModeEntry` over `PtpTransactionTransport` (`usb-passthrough`, §11.29). The grammar and plan-shape rules are identical; only the transport seam differs. |
 | `run_selected_object_preparation_txn(store, connection, transport, observer, activityObserver, runtimeParams)` | Runs the selected-object preparation projection over `PtpTransactionTransport`. It retains the frame entry point's captures, retries, deadlines, cancellation, and response policy. |
@@ -1092,7 +1092,10 @@ matches one, `PtpExecutorError::StepFailed` has kind `ConditionRejected`, and
 `context` adds `condition` followed by the condition's declared keys. A semantic
 activity active at that point fails with the same kind and with `condition` and
 the declared keys as its context. Retries, tolerance, and fallbacks behave
-exactly as they would without the rule.
+exactly as they would without the rule. `runSelectedObjectPreparation` and
+`run_selected_object_preparation_txn` apply the subset of `importObjects`
+failure conditions whose operation is sent by a `sendOp` step in the projected
+preparation steps.
 
 | `condition` | extra context | suggested handling |
 |---|---|---|

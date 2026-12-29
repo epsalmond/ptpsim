@@ -81,18 +81,30 @@ pub fn parse(text: &str) -> Result<Vec<Item>, String> {
 ///
 /// A `config` name is its whole dotted path, which may contain JSON-quoted
 /// segments; it ends at the first ` = ` outside quotes. Other names are
-/// Rust identifiers, optionally dotted (`uniffi_trait Store.Display`).
+/// Rust identifiers, optionally crate-qualified (`other_crate::Descriptor`)
+/// and optionally dotted (`uniffi_trait other_crate::Store.Display`).
 pub fn key(line: &str) -> String {
     let line = line.trim_start();
     let (kind, rest) = line.split_once(' ').unwrap_or((line, ""));
     if kind == "config" {
         return format!("{kind} {}", config_path(rest));
     }
-    let name: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
-        .collect();
-    format!("{kind} {name}")
+    format!("{kind} {}", item_name(rest))
+}
+
+fn item_name(rest: &str) -> &str {
+    let bytes = rest.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() {
+        if bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'.') {
+            end += 1;
+        } else if bytes[end..].starts_with(b"::") {
+            end += 2;
+        } else {
+            break;
+        }
+    }
+    &rest[..end]
 }
 
 fn config_path(rest: &str) -> &str {
@@ -972,6 +984,83 @@ object Transport callback_trait
         assert_eq!(
             key("uniffi_trait Store.Display"),
             "uniffi_trait Store.Display"
+        );
+    }
+
+    #[test]
+    fn key_preserves_crate_qualifiers_without_swallowing_field_colon() {
+        assert_eq!(
+            key("record other_crate::Descriptor contains_object"),
+            "record other_crate::Descriptor"
+        );
+        assert_eq!(
+            key("fn other_crate::connect(host: String)"),
+            "fn other_crate::connect"
+        );
+        assert_eq!(
+            key("uniffi_trait other_crate::Store.Display"),
+            "uniffi_trait other_crate::Store.Display"
+        );
+        assert_eq!(
+            key("trait_impl Store.other_crate::Logger"),
+            "trait_impl Store.other_crate::Logger"
+        );
+        assert_eq!(
+            key("trait_impl other_crate::Store.other_crate::Logger"),
+            "trait_impl other_crate::Store.other_crate::Logger"
+        );
+        assert_eq!(key("  field mode: other_crate::Mode"), "field mode");
+    }
+
+    #[test]
+    fn moving_type_between_crates_is_breaking() {
+        let findings = pair(
+            "record Descriptor\n  field id: String\n\nfn read() -> Descriptor\n",
+            "record other_crate::Descriptor\n  field id: String\n\nfn read() -> other_crate::Descriptor\n",
+        );
+        assert_eq!(
+            breaking(&findings),
+            ["removed `record Descriptor`", "changed `fn read`"]
+        );
+        assert_eq!(
+            additive(&findings),
+            ["added `record other_crate::Descriptor`"]
+        );
+    }
+
+    #[test]
+    fn crate_qualified_object_reference_uses_same_crate_traits_only() {
+        let with_same_crate_traits = |header: &str| {
+            format!(
+                "{header}\n  field id: String\n\n\
+                 uniffi_trait other_crate::Descriptor.Eq\n\n\
+                 uniffi_trait other_crate::Descriptor.Hash\n"
+            )
+        };
+        let findings = pair(
+            &with_same_crate_traits("record other_crate::Descriptor"),
+            &with_same_crate_traits("record other_crate::Descriptor contains_object"),
+        );
+        assert!(breaking(&findings).is_empty());
+        assert_eq!(
+            additive(&findings),
+            ["changed `record other_crate::Descriptor`"]
+        );
+
+        let with_other_crate_traits = |header: &str| {
+            format!(
+                "{header}\n  field id: String\n\n\
+                 uniffi_trait Descriptor.Eq\n\n\
+                 uniffi_trait Descriptor.Hash\n"
+            )
+        };
+        let findings = pair(
+            &with_other_crate_traits("record other_crate::Descriptor"),
+            &with_other_crate_traits("record other_crate::Descriptor contains_object"),
+        );
+        assert_eq!(
+            breaking(&findings),
+            ["changed `record other_crate::Descriptor`"]
         );
     }
 

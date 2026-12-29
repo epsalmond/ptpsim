@@ -2330,6 +2330,50 @@ impl ActionInitiator {
             .iter()
             .find(|rule| rule.matches(operation, response))
     }
+
+    /// The declared failure conditions whose `operation` is sent by a `sendOp`
+    /// step in `steps`, preserving declaration order.
+    pub fn failure_conditions_for_steps(&self, steps: &[Step]) -> Vec<FailureConditionRule> {
+        self.failure_conditions
+            .iter()
+            .filter(|rule| {
+                parse_hex_code(&rule.operation)
+                    .is_some_and(|operation| steps_send_operation(steps, operation))
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// Whether any `sendOp` step in `steps`, including nested control flow, sends
+/// `operation`.
+pub fn steps_send_operation(steps: &[Step], operation: u16) -> bool {
+    steps.iter().any(|step| {
+        step.send_op.as_deref().and_then(parse_hex_code) == Some(operation)
+            || step
+                .await_until
+                .as_ref()
+                .is_some_and(|await_until| steps_send_operation(&await_until.on_each, operation))
+            || step.retry.as_ref().is_some_and(|retry| {
+                steps_send_operation(&retry.steps, operation)
+                    || retry
+                        .fallback
+                        .as_ref()
+                        .is_some_and(|fallback| steps_send_operation(fallback, operation))
+            })
+            || step
+                .r#loop
+                .as_ref()
+                .is_some_and(|loop_step| match loop_step {
+                    Loop::ForEach { body, .. } | Loop::Chunk { body, .. } => {
+                        steps_send_operation(body, operation)
+                    }
+                })
+            || step.if_step.as_ref().is_some_and(|condition| {
+                steps_send_operation(&condition.then_steps, operation)
+                    || steps_send_operation(&condition.else_steps, operation)
+            })
+    })
 }
 
 /// One `failureConditions` entry: when the failure that ends the action is
