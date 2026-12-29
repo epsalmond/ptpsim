@@ -62,7 +62,9 @@ These sites exist in the current code and are not covered by the tables above.
   takes `declared_aux_sync`, then the engine. Live-view polls and fixture
   selections lock the frame source before the engine. Session teardown takes
   the engine, then the session owner. The push stream drops the engine guard
-  from its phase check before pulling a frame. The engine guard is dropped before
+  from its idle phase check, then locks the frame source before the engine to
+  pull a frame through `Engine::next_live_view_frame`. The engine guard is
+  dropped before
   `DeclaredAuxListener::set_ready(...).await`, which takes the listener's
   `transition` mutex and can wait for an in-flight accept while rebinding. The
   cost is serialization: command operations and `PATCH /state` queue behind a

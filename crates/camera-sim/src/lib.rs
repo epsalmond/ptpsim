@@ -314,27 +314,39 @@ properties:
         assert_eq!(e.state().phase, Phase::Closed);
     }
 
-    /// Gate #4 (engine level): live view opens, frames keep coming, and ISO /
-    /// vendor-step / readback all work *while streaming*. The literal
-    /// three-socket TCP wiring is exercised at the service level.
+    /// Gate #4 (engine level): live view gates frame delivery on
+    /// `Phase::Streaming`, keeps producing frames across ISO, vendor-step, and
+    /// readback control operations, and stops delivering frames when live view
+    /// ends. The three-socket TCP wiring is exercised at the service level in
+    /// `services/camera-sim-service/tests/smoke.rs::service_streams_liveview_during_control_ops`.
     #[test]
     fn gate4_liveview_control_while_streaming() {
         let _tmp = tmp_card();
         let mut e = engine(_tmp.path());
-        let mut frames = LoopingFrameSource::new(vec![vec![0xFF, 0xD8, 0x42, 0xFF, 0xD9]]);
+        let frame_a = vec![0xFF, 0xD8, 0x01, 0xFF, 0xD9];
+        let frame_b = vec![0xFF, 0xD8, 0x02, 0xFF, 0xD9];
+        let mut frames = LoopingFrameSource::new(vec![frame_a.clone(), frame_b.clone()]);
 
+        // No frames flow before live-view streaming starts, and blocked pulls
+        // do not advance the frame source.
+        assert_eq!(e.next_live_view_frame(&mut frames), None);
         expect_ok(e.on_operation(&op(0x1002, 1, vec![1]), None)); // OpenSession
+        assert_eq!(e.next_live_view_frame(&mut frames), None);
         expect_ok(e.on_operation(&op(0x1016, 2, vec![0xdf01]), Some(&u16_data(22)))); // df01=22 -> LiveView
         assert_eq!(e.state().phase, Phase::LiveView);
+        assert_eq!(e.next_live_view_frame(&mut frames), None);
+
         expect_ok(e.on_operation(&op(0x101c, 3, vec![0, 0]), None)); // InitiateOpenCapture
         assert_eq!(e.state().phase, Phase::Streaming);
 
-        // Frames flow.
-        assert!(frames.next_frame().is_some());
+        // Frames flow through the engine starting at the first frame.
+        assert_eq!(e.next_live_view_frame(&mut frames), Some(frame_a.clone()));
 
-        // Absolute ISO write while streaming.
+        // Absolute ISO write while streaming keeps frames flowing.
         expect_ok(e.on_operation(&op(0x1016, 4, vec![0xd02a]), Some(&u32_data(800))));
         assert_eq!(e.state().props.get(&0xd02a), Some(&PropValue::U32(800)));
+        assert_eq!(e.state().phase, Phase::Streaming);
+        assert_eq!(e.next_live_view_frame(&mut frames), Some(frame_b.clone()));
 
         // Vendor step aperture wider (direction=1): 280 -> 400.
         let before = e.state().props.get(&0x5007).cloned();
@@ -347,8 +359,25 @@ properties:
         let mut r = Reader::new(&v);
         assert_eq!(r.u16().unwrap(), 400);
 
-        // Frames still flowing after the control ops.
-        assert!(frames.next_frame().is_some());
+        // Frames continue flowing through the engine after the control ops.
+        assert_eq!(e.state().phase, Phase::Streaming);
+        assert_eq!(e.next_live_view_frame(&mut frames), Some(frame_a.clone()));
+
+        // Leaving live-view mode stops engine frame delivery without advancing
+        // the source, and re-entering streaming resumes from the next frame.
+        expect_ok(e.on_operation(&op(0x1016, 7, vec![0xdf01]), Some(&u16_data(20)))); // df01=20 -> ImageImport
+        assert_eq!(e.state().phase, Phase::ImageImport);
+        assert_eq!(e.next_live_view_frame(&mut frames), None);
+
+        expect_ok(e.on_operation(&op(0x1016, 8, vec![0xdf01]), Some(&u16_data(22))));
+        expect_ok(e.on_operation(&op(0x101c, 9, vec![0, 0]), None));
+        assert_eq!(e.state().phase, Phase::Streaming);
+        assert_eq!(e.next_live_view_frame(&mut frames), Some(frame_b));
+
+        // Closing the session stops engine frame delivery.
+        expect_ok(e.on_operation(&op(0x1003, 10, vec![]), None));
+        assert_eq!(e.state().phase, Phase::Closed);
+        assert_eq!(e.next_live_view_frame(&mut frames), None);
     }
 
     #[test]

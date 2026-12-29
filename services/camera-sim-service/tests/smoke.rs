@@ -4407,6 +4407,161 @@ properties:
     });
 }
 
+/// Gate #4 (service level): three-socket live view keeps streaming frames across
+/// ISO write, vendor-step aperture, and readback control operations, stops
+/// emitting frames when leaving live-view mode, and closes the stream on
+/// session close.
+#[tokio::test(start_paused = true)]
+async fn service_streams_liveview_during_control_ops() {
+    use std::time::Duration;
+
+    let tmp_card = tmp_card();
+    let root = tmp_card.path().to_path_buf();
+    let lv_dir = root.join("liveview");
+    std::fs::create_dir_all(&lv_dir).unwrap();
+    let frame_a = b"\xFF\xD8\xFF\xE0FRAME-A\xFF\xD9";
+    let frame_b = b"\xFF\xD8\xFF\xE0FRAME-B\xFF\xD9";
+    std::fs::write(lv_dir.join("frame_001.jpg"), frame_a).unwrap();
+    std::fs::write(lv_dir.join("frame_002.jpg"), frame_b).unwrap();
+
+    let manifest = r#"
+schema: camera-config/v1
+camera:
+  manufacturer: FUJIFILM
+  model: GFX100 II
+  firmware: "2.30"
+connections:
+  app:
+    kind: ptpip-app
+    initShape: app82
+    liveViewDelivery: { kind: stream }
+    commandFraming: compressed
+    eventFraming: usb
+    bindings:
+      command: 55740
+      event: { port: 55741, availableAfter: { operation: "0x101c" } }
+      liveView: { port: 55742, availableAfter: { operation: "0x101c" } }
+    entries:
+      - to: shooting/stills
+        steps:
+          - { setProp: "0xdf01", value: 22 }
+          - { sendOp: "0x101c", params: [0, 0] }
+          - { openChannel: event }
+          - { openChannel: liveView }
+modes:
+  shooting/stills:
+    detect: { prop: "0xdf01", eq: 22 }
+    phase: liveView
+  image-transfer:
+    detect: { prop: "0xdf01", eq: 20 }
+    phase: imageImport
+operations:
+  "0x1002": { name: OpenSession, connections: [app] }
+  "0x1003": { name: CloseSession, connections: [app] }
+  "0x1015": { name: GetDevicePropValue, connections: [app] }
+  "0x1016": { name: SetDevicePropValue, connections: [app] }
+  "0x101c": { name: InitiateOpenCapture, connections: [app] }
+  "0x902d":
+    name: StepFNumber
+    owner: fuji-vendor
+    connections: [app]
+    workflows: [liveView]
+    handler: property.step
+    property: "0x5007"
+properties:
+  "0xdf01": { name: functionMode, type: u16, access: readWrite }
+  "0xd02a":
+    name: stillIso
+    type: u32
+    access: readWrite
+    descriptor: { form: range, values: [100, 12800, 1] }
+  "0x5007":
+    name: aperture
+    type: u16
+    access: readWrite
+    descriptor: { form: enum, values: [280, 400, 560, 800, 1600] }
+"#;
+
+    let server = Server::bind(Config {
+        instance_id: "gate4-control-streaming".into(),
+        profile: "fuji/gfx100ii".into(),
+        connection: "app".into(),
+        manifest_yaml: manifest.into(),
+        media_root: root,
+        command_bind: Some("127.0.0.1:0".parse().unwrap()),
+        liveview_bind: Some("127.0.0.1:0".parse().unwrap()),
+        event_bind: Some("127.0.0.1:0".parse().unwrap()),
+        knock_bind: None,
+        pcss_init_fails: 0,
+        pcss_shutter_enqueue_count: 0,
+        control_bind: "127.0.0.1:0".parse().unwrap(),
+        liveview_dir: Some(lv_dir),
+        state_callback: None,
+    })
+    .await
+    .unwrap();
+    let command_addr = server.command_addr();
+    let event_addr = server
+        .event_addr_opt()
+        .expect("app connection has event socket");
+    let liveview_addr = server
+        .liveview_addr_opt()
+        .expect("app connection has live-view socket");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(server.run(shutdown_rx));
+
+    tokio::task::spawn_blocking(move || {
+        let clock = tokio::runtime::Handle::current();
+        let advance = |ms| clock.block_on(tokio::time::advance(Duration::from_millis(ms)));
+
+        let mut cmd = connect_ptpip(command_addr, "gate4");
+        open_session(&mut cmd);
+        set_prop(&mut cmd, 2, 0xdf01, &22u16.to_le_bytes());
+        write_frame(&mut cmd, &op(0x101c, 3, vec![0, 0]));
+        read_ok(&mut cmd);
+
+        let mut lv = TcpStream::connect(liveview_addr).unwrap();
+        let _event = TcpStream::connect(event_addr).unwrap();
+        lv.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        let frame0 = read_frame_lv(&mut lv);
+        assert_eq!(frame0.frame_counter, 0);
+        assert_eq!(frame0.jpeg.as_slice(), frame_a);
+
+        // Run ISO write, vendor-step aperture, and readback while live view is open.
+        set_prop(&mut cmd, 4, 0xd02a, &800u32.to_le_bytes());
+        write_frame(&mut cmd, &op(0x1015, 5, vec![0xd02a]));
+        let iso_bytes = read_data_reply(&mut cmd);
+        assert_eq!(ptp_core::Reader::new(&iso_bytes).u32().unwrap(), 800);
+        write_frame(&mut cmd, &op(0x902d, 6, vec![1]));
+        read_ok(&mut cmd);
+        assert_eq!(read_u16_prop(&mut cmd, 7, 0x5007), 400);
+
+        // Frames continue flowing on the next live-view tick after control ops.
+        advance(33);
+        let frame1 = read_frame_lv(&mut lv);
+        assert_eq!(frame1.frame_counter, 1);
+        assert_eq!(frame1.jpeg.as_slice(), frame_b);
+
+        // Leaving live-view mode stops frame emission on the open stream.
+        set_prop(&mut cmd, 8, 0xdf01, &20u16.to_le_bytes());
+        advance(33);
+        lv.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        assert_read_timeout(&mut lv);
+
+        // Closing the session tears down the declared live-view channel.
+        write_frame(&mut cmd, &op(0x1003, 9, vec![]));
+        read_ok(&mut cmd);
+        assert_socket_closed(&mut lv);
+    })
+    .await
+    .unwrap();
+
+    let _ = shutdown_tx.send(());
+    handle.await.unwrap();
+}
+
 /// #26(1): a manifest authored against a schema this build doesn't support
 /// must fail at bind, not misbehave at request time.
 #[tokio::test]
