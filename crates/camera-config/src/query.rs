@@ -703,7 +703,7 @@ impl CameraManifest {
             return Availability::WrongConnection;
         }
         if let Some(mode_path) = mode_path {
-            if !mode_matches(&op.modes, mode_path) {
+            if !mode_matches(op.modes_for_connection(connection), mode_path) {
                 return Availability::WrongMode;
             }
         }
@@ -730,26 +730,31 @@ impl CameraManifest {
             .collect()
     }
 
-    /// Which mode does `observed` put the camera in on `connection`? Only modes
-    /// whose `detect` applies on `connection` are considered: an empty
-    /// `detectConnections` list applies everywhere, a non-empty one only on the
-    /// listed connections. A matching mode scoped to `connection` wins over a
-    /// matching unscoped mode; within each group the first path in BTreeMap
-    /// order wins (MANIFEST_SCHEMA §11.34). `None` means no predicate holds,
-    /// and the client should fall back to a picker over the keys of `modes`.
+    /// Which mode does `observed` put the camera in on `connection`? Scoped
+    /// predicates (`detectByConnection[connection]`, or `detect` when
+    /// `detectConnections` includes `connection`) are evaluated first and
+    /// outrank unscoped `detect` predicates. Within each group the first path
+    /// in BTreeMap order wins (MANIFEST_SCHEMA §11.34). `None` means no
+    /// predicate holds, and the client should fall back to a picker over the
+    /// keys of `modes`.
     pub fn detect_mode(&self, connection: &str, observed: &PropView) -> Option<&str> {
-        let matches = |scoped: bool| {
-            self.modes.iter().find(|(_, mode)| {
-                let applies = if scoped {
-                    mode.detect_connections.iter().any(|id| id == connection)
-                } else {
-                    mode.detect_connections.is_empty()
-                };
-                applies && mode.detect.as_ref().is_some_and(|p| p.eval(observed))
+        let scoped = self.modes.iter().find(|(_, mode)| {
+            if let Some(predicate) = mode.detect_by_connection.get(connection) {
+                predicate.eval(observed)
+            } else {
+                mode.detect_connections.iter().any(|id| id == connection)
+                    && mode.detect.as_ref().is_some_and(|p| p.eval(observed))
+            }
+        });
+        if let Some((path, _)) = scoped {
+            return Some(path.as_str());
+        }
+        self.modes
+            .iter()
+            .find(|(_, mode)| {
+                mode.detect_connections.is_empty()
+                    && mode.detect.as_ref().is_some_and(|p| p.eval(observed))
             })
-        };
-        matches(true)
-            .or_else(|| matches(false))
             .map(|(path, _)| path.as_str())
     }
 
@@ -792,7 +797,8 @@ impl CameraManifest {
                 }
                 connection_ok =
                     op.connections.is_empty() || op.connections.iter().any(|c| c == connection);
-                mode_ok = mode_matches(&op.modes, mode_path);
+                let modes = op.modes_for_connection(connection);
+                mode_ok = mode_matches(modes, mode_path);
                 requires = op.requires.as_ref().map(|p| p.explain(observed));
                 if !connection_ok {
                     (
@@ -802,7 +808,7 @@ impl CameraManifest {
                 } else if !mode_ok {
                     (
                         Availability::WrongMode,
-                        format!("op valid in modes {:?}, not '{mode_path}'", op.modes),
+                        format!("op valid in modes {:?}, not '{mode_path}'", modes),
                     )
                 } else if requires.as_ref().is_some_and(|r| !r.passed) {
                     (
@@ -1070,6 +1076,76 @@ modes:
         let m = scoped_detection();
         let both = PropView::new().with(0xdf01, 0x16).with(0xd001, 7);
         assert_eq!(m.detect_mode("app", &both), Some("a/scoped"));
+    }
+
+    #[test]
+    fn detect_by_connection_and_modes_by_connection_scope_independently() {
+        let m = CameraManifest::from_yaml(
+            r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: Test, firmware: "1" }
+connections:
+  app: { kind: ptpip, modes: [shooting/stills, shooting/video] }
+  wireless-tether: { kind: ptpip, modes: [shooting/stills, shooting/video] }
+  usb: { kind: usb, modes: [shooting/stills] }
+properties:
+  "0xdf01": { name: functionMode, type: u16 }
+  "0xd246": { name: appSelector, type: u8 }
+  "0xd037": { name: tetherSelector, type: u16 }
+modes:
+  shooting/stills:
+    detect: { prop: "0xdf01", eq: 0x16 }
+    detectByConnection:
+      wireless-tether: { prop: "0xd037", eq: 1 }
+  shooting/video:
+    detectByConnection:
+      app: { all: [ { prop: "0xdf01", eq: 0x16 }, { prop: "0xd246", eq: 1 } ] }
+      wireless-tether: { prop: "0xd037", eq: 257 }
+operations:
+  "0x100e":
+    name: InitiateCapture
+    modes: [shooting/stills]
+    modesByConnection:
+      wireless-tether: [shooting/stills, shooting/video]
+    connections: [app, wireless-tether]
+"#,
+        )
+        .unwrap();
+
+        let app_video = PropView::new().with(0xdf01, 0x16).with(0xd246, 1);
+        assert_eq!(m.detect_mode("app", &app_video), Some("shooting/video"));
+        assert_eq!(
+            m.detect_mode("wireless-tether", &app_video),
+            Some("shooting/stills")
+        );
+        assert_eq!(m.detect_mode("usb", &app_video), Some("shooting/stills"));
+
+        let pcss_video = PropView::new().with(0xd037, 257);
+        assert_eq!(
+            m.detect_mode("wireless-tether", &pcss_video),
+            Some("shooting/video")
+        );
+        assert_eq!(m.detect_mode("app", &pcss_video), None);
+
+        let pcss_stills = PropView::new().with(0xd037, 1);
+        assert_eq!(
+            m.detect_mode("wireless-tether", &pcss_stills),
+            Some("shooting/stills")
+        );
+
+        let empty = PropView::new();
+        assert_eq!(
+            m.operation_available("app", "shooting/video", 0x100e, &empty),
+            Availability::WrongMode
+        );
+        assert_eq!(
+            m.operation_available("wireless-tether", "shooting/video", 0x100e, &empty),
+            Availability::Available
+        );
+        let (avail, trace) =
+            m.operation_available_explained("wireless-tether", "shooting/video", 0x100e, &empty);
+        assert_eq!(avail, Availability::Available);
+        assert!(trace.mode_ok);
     }
 
     #[test]

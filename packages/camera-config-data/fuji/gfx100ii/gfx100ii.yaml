@@ -740,7 +740,7 @@ connections:
     discovery: { mechanism: pcss-knock, announces: callback, autoDiscoverable: true }
     # remote-trigger here is the SAME mode node as over BLE — transport-independent (its
     # PTP/IP form can also push images to the camera; per-connection capability TODO).
-    modes: [shooting/stills, image-transfer, remote-trigger]
+    modes: [shooting/stills, shooting/video, image-transfer, remote-trigger]
     objectTransfer:
       strategy: wholeObject
       resumePolicy: restartFromZero
@@ -788,8 +788,7 @@ connections:
     # (0xD208 = 0x0804 / 0x0080), live telemetry (0xD284/0xD285/0xD292),
     # in-recording live view and 0xD171 focus drive, and hardware scope JPEGs
     # (0xD2A1 -> 0xD2A2/0xD2A8/0xD2A3). Recorded clips stay on card (0x1007
-    # count 0), so PCSS MOV transfer stays unmodeled and PCSS shooting/video
-    # actions are tracked in #718.
+    # count 0), so PCSS MOV transfer stays unmodeled.
     actions:
       # Session-scoped identity read (#173): the actual body's unit serial (the
       # saved-camera merge key) + supported ops, via parse_device_info on the
@@ -815,7 +814,7 @@ connections:
       # stills, [1, 2, 3] in movie) after startLiveView, then write 0xD395 to pan
       # the magnified crop.
       startLiveView:
-        mode: shooting/stills
+        mode: shooting
         initiator:
           steps:
             # Field-observed fw 2.30 (2026-07-18): delivery cleanup keeps the
@@ -830,15 +829,16 @@ connections:
                   - { sendOp: "0x1018", params: [1] }
             - { setProp: "0xd1bc", value: 2 }
             - { sendOp: "0x101c", params: [0, 0] }
-        evidence: [wirePCSSShootDownload20260523]
+        evidence: [wirePCSSShootDownload20260523, docPcssFw251]
       # Exactly one polled PCSS live-view payload. Callers own repetition and
       # may follow this with another action on the same open session; docPcssFw251
       # confirmed 0x9018 continues returning frames immediately after shutter and
-      # object queue drain without re-calling startLiveView. General Error is
-      # transient while the camera arms the stream; no other response selects
-      # replay for this opcode.
+      # object queue drain without re-calling startLiveView, and also streams
+      # uninterrupted during active movie recording. General Error is transient
+      # while the camera arms the stream; no other response selects replay for
+      # this opcode.
       pollLiveView:
-        mode: shooting/stills
+        mode: shooting
         initiator:
           steps:
             - retry:
@@ -847,15 +847,40 @@ connections:
                 retryDelayMs: 100
                 steps:
                   - { sendOp: "0x9018", params: [] }
-        evidence: [wireTether, wirePCSSShootDownload20260523]
+        evidence: [wireTether, wirePCSSShootDownload20260523, docPcssFw251]
       # Every PCSS TerminateOpenCapture request in the full-session capture
-      # carries literal 1 even though the request transaction ids vary.
+      # carries literal 1 even though the request transaction ids vary. After
+      # stopRecording, allow finalization before calling stopLiveView
+      # (docPcssFw251 observed 0xA002 at ~135 ms and 0x2001 at ~1.3 s).
       stopLiveView:
-        mode: shooting/stills
+        mode: shooting
         initiator:
           steps:
             - { sendOp: "0x1018", params: [1] }
-        evidence: [wirePCSSShootDownload20260523]
+        evidence: [wirePCSSShootDownload20260523, docPcssFw251]
+      # PCSS movie-mode recording start (0xD037 = 257, #718, docPcssFw251).
+      # Verified on firmware 2.51 (0x2001 in 12 ms). Live view (0x9018) and
+      # absolute focus drive (0xD171) remain active while recording; recorded
+      # clips stay on the physical card (0x1007 count remains 0).
+      startRecording:
+        mode: shooting/video
+        initiator:
+          steps:
+            - { setProp: "0xd230", value: 1 }
+            - { setProp: "0xd208", value: 0x0804 }
+            - { sendOp: "0x100e", params: [0, 0] }
+        evidence: [docPcssFw251]
+      # PCSS movie-mode recording stop (0xD037 = 257, #718, docPcssFw251).
+      # Verified on firmware 2.51 (0x2001 in 7 ms). Callers should allow clip
+      # finalization (~300-500 ms or more; 0x1018 returned 0xA002 at ~135 ms
+      # and 0x2001 at ~1.3 s) before calling stopLiveView.
+      stopRecording:
+        mode: shooting/video
+        initiator:
+          steps:
+            - { setProp: "0xd208", value: 0x0080 }
+            - { sendOp: "0x100e", params: [0, 0] }
+        evidence: [docPcssFw251]
       # One caller-scheduled PCSS session keepalive iteration. D21C=0 is the
       # high-cadence write; cadence remains caller-owned because the capture
       # shows variable bursts/periodic intervals. D207 is the SDK priority-mode
@@ -1042,16 +1067,21 @@ modes:
   shooting/stills:                   # live-view: app drives the camera, screen taken over
     capabilities: [liveView, remoteControl, screenTakeover]
     detect: { prop: "0xdf01", eq: 0x16 }
+    detectByConnection:
+      wireless-tether: { prop: "0xd037", eq: 1 }
     phase: liveView
-  # App live view with the in-shooter selector 0xD246 set to video
-  # (wireAppVideoSelectorOps20260518, wireAppPropertyDescriptorSnapshots).
-  # Detection is scoped to the app connection, where it outranks the stills
-  # predicate (MANIFEST_SCHEMA 11.34). Other connections keep stills
-  # detection whatever 0xD246 holds. Consumer capabilities stay unset.
+  # Video mode detection is connection-scoped (MANIFEST_SCHEMA 11.34):
+  # - app: in-shooter selector 0xD246=1 with function mode 0xDF01=0x16
+  #   (wireAppVideoSelectorOps20260518, wireAppPropertyDescriptorSnapshots).
+  # - wireless-tether: physical STILL/MOVIE lever state 0xD037=257
+  #   (docPcssFw251, #718).
+  # Other connections keep unscoped stills detection whatever 0xD246 or
+  # 0xD037 holds. Consumer capabilities stay unset.
   shooting/video:
     capabilities: []
-    detect: { all: [ { prop: "0xdf01", eq: 0x16 }, { prop: "0xd246", eq: 1 } ] }
-    detectConnections: [app]
+    detectByConnection:
+      app: { all: [ { prop: "0xdf01", eq: 0x16 }, { prop: "0xd246", eq: 1 } ] }
+      wireless-tether: { prop: "0xd037", eq: 257 }
     phase: liveView
   image-transfer:
     capabilities: [browse, download]
@@ -1070,17 +1100,36 @@ operations:
   # wire-confirmed: 0x1007(0xFFFFFFFF, 0) → 0x1008(handle) → 0x100A(handle, optional)
   # → 0x1009(handle) → 0x100B(handle, optional delete). No 0x101B chunking; whole
   # objects only on this connection. Evidence: wirePCSSShootDownload20260523.
-  "0x1007": { name: GetObjectHandles,     owner: standard-ptp, modes: [shooting/stills, image-transfer], connections: [wireless-tether], evidence: [wirePCSSShootDownload20260523] }
+  "0x1007":
+    name: GetObjectHandles
+    owner: standard-ptp
+    modes: [shooting/stills, shooting/video, image-transfer]
+    connections: [wireless-tether]
+    observedScopes:
+      - { connection: wireless-tether, mode: shooting/video, state: open-capture }
+    evidence: [wirePCSSShootDownload20260523, docPcssFw251]
   "0x1008": { name: GetObjectInfo,        owner: standard-ptp, modes: [image-transfer, reserved-photo-receive], connections: [app, wireless-tether], evidence: [docImageTransfer, wireAutoImageTransfer, wirePCSSShootDownload20260523] }
   "0x100a": { name: GetThumb,             owner: standard-ptp, modes: [image-transfer], connections: [app, wireless-tether], evidence: [docImageTransfer, wirePCSSShootDownload20260523] }
   "0x100b": { name: DeleteObject,         owner: standard-ptp, modes: [image-transfer], connections: [wireless-tether], evidence: [wirePCSSShootDownload20260523] }
   # wireAppPostview describes the postview sequence on the app connection only.
-  # The row stays stills-only so the simulator refuses 0x100E in app video with
-  # 0x2005. On real firmware 2.51 hardware in shooting/video (0xD246=1),
-  # 0x100E(0, 0) did not return 0x2005: it emitted 0xC004, left the command
-  # transaction unacknowledged past 5 s, and reduced 0xD22A by 5 s until
-  # 0x1018 + 0x1003 replied 0x2001 (docAppFw251, #605).
-  "0x100e": { name: InitiateCapture,      owner: standard-ptp, modes: [shooting/stills], connections: [app, wireless-tether], emits: ["0xc001"], evidence: [wireAppPostview, docLiveControls, wireTetherCaps20260527, docAppFw251] }
+  # The default modes list stays stills-only so app shooting/video refuses
+  # 0x100E with 0x2005 in the simulator (on real firmware 2.51 hardware in app
+  # shooting/video with 0xD246=1, 0x100E(0, 0) emitted 0xC004 and left the
+  # command transaction unacknowledged past 5 s; docAppFw251, #605).
+  # On wireless-tether (docPcssFw251, #718), 0x100E(0, 0) executes PCSS
+  # movie-mode startRecording (0xD208=0x0804) and stopRecording (0xD208=0x0080),
+  # so modesByConnection enables shooting/video on wireless-tether only.
+  "0x100e":
+    name: InitiateCapture
+    owner: standard-ptp
+    modes: [shooting/stills]
+    modesByConnection:
+      wireless-tether: [shooting/stills, shooting/video]
+    connections: [app, wireless-tether]
+    emits: ["0xc001"]
+    observedScopes:
+      - { connection: wireless-tether, mode: shooting/video, state: open-capture }
+    evidence: [wireAppPostview, docLiveControls, wireTetherCaps20260527, docAppFw251, docPcssFw251]
   "0x1014": { name: GetDevicePropDesc,    owner: standard-ptp, modes: [shooting], connections: [app, wireless-tether], evidence: [wireTetherCaps20260527] }
   "0x1015": { name: GetDevicePropValue,   owner: standard-ptp, modes: [shooting, image-transfer, reserved-photo-receive], connections: [app, wireless-tether], evidence: [docImageTransfer, wireAutoImageTransfer, wireTetherCaps20260527, wirePCSSShootDownload20260523] }
   "0x1016": { name: SetDevicePropValue,   owner: standard-ptp, modes: [shooting, image-transfer, reserved-photo-receive], connections: [app, wireless-tether], evidence: [docImageTransfer, wireAutoImageTransfer, wireTether] }
@@ -1289,8 +1338,16 @@ operations:
   # of 0x100C SendObjectInfo for settings-checkpoint files. Source: single doc.
   "0x9040": { name: FujiSendObjectInfoDatHypothesis,  owner: fuji-vendor, modes: [image-transfer], connections: [app], evidence: [docFujiPtpPropReference] }
   "0x1009": { name: GetObject,               owner: standard-ptp, modes: [image-transfer], connections: [wireless-tether], evidence: [wirePCSSShootDownload20260523] }
-  # PCSS live view polls 0x9018. App live view uses the push socket after 0x101c.
-  "0x9018": { name: PcssPollLiveViewData,    owner: fuji-vendor,  modes: [shooting/stills], connections: [wireless-tether], evidence: [wireTether] }
+  # PCSS live view polls 0x9018 in both stills and movie mode (docPcssFw251).
+  # App live view uses the push socket after 0x101c.
+  "0x9018":
+    name: PcssPollLiveViewData
+    owner: fuji-vendor
+    modes: [shooting/stills, shooting/video]
+    connections: [wireless-tether]
+    observedScopes:
+      - { connection: wireless-tether, mode: shooting/video, state: open-capture }
+    evidence: [wireTether, docPcssFw251]
 
 properties:
   "0xdf00": { name: functionModeMajor, type: u16, access: readWrite, evidence: [restoredStartupPendingHardware] }
@@ -1703,6 +1760,76 @@ properties:
               controls: { wireless-tether: { setMethod: absolute, operation: "0x1016" } },
               evidence: [wirePcssParity20260714, wirePcssAutofocus20260718, docPcssFw251] }
 
+  # Absolute lens focus encoder position (RW INT16). Unlocked in MF (0x500A=1)
+  # and verified to drive the lens focus motor both in stills MF and during
+  # active PCSS movie recording (0xD037=257, docPcssFw251).
+  "0xd171":
+    name: focusPos
+    type: i16
+    access: readWrite
+    controls: { wireless-tether: { setMethod: absolute, operation: "0x1016" } }
+    evidence: [docPcssFw251]
+  # Movie recording target card media selector (0xD285 reports remaining
+  # recording time on the selected 0xD24E card; docPcssFw251).
+  "0xd24e":
+    name: movieMediaRecord
+    type: u16
+    access: readWrite
+    controls: { wireless-tether: { setMethod: absolute, operation: "0x1016" } }
+    evidence: [docPcssFw251]
+  # PCSS movie-mode live telemetry strings (docPcssFw251, #718):
+  # 0xD284 elapsed clip time (HH:MM:SS), 0xD285 remaining time on the 0xD24E
+  # target card, and 0xD292 running timecode (HH:MM:SS.FF).
+  "0xd284":
+    name: movieElapsedTime
+    type: str
+    access: readOnly
+    evidence: [docPcssFw251]
+  "0xd285":
+    name: movieRemainingTime
+    type: str
+    access: readOnly
+    evidence: [docPcssFw251]
+  "0xd292":
+    name: movieTimecode
+    type: str
+    access: readOnly
+    evidence: [docPcssFw251]
+  # Hardware ISP cinema scope selector and JPEG feeds (docPcssFw251, #718).
+  # Active while live view is running; wait ~300-500 ms after changing 0xD2A1
+  # before polling the selected scope JPEG (immediate reads returned 0x2002;
+  # 500 ms succeeded).
+  "0xd2a1":
+    name: movieScopeMode
+    type: u16
+    access: readWrite
+    descriptor: { form: enum, values: [1, 2, 3, 4] }
+    controls: { wireless-tether: { setMethod: absolute, operation: "0x1016" } }
+    valueRows:
+      - { label: off, raw: 1, evidence: [docPcssFw251] }
+      - { label: waveform, raw: 2, evidence: [docPcssFw251] }
+      - { label: rgbParade, raw: 3, evidence: [docPcssFw251] }
+      - { label: vectorscope, raw: 4, evidence: [docPcssFw251] }
+    evidence: [docPcssFw251]
+  # Hardware ISP waveform scope JPEG (640x272 when 0xD2A1 = 2; docPcssFw251).
+  "0xd2a2":
+    name: movieWaveformJpeg
+    type: undef
+    access: readOnly
+    evidence: [docPcssFw251]
+  # Hardware ISP vectorscope JPEG (320x320 when 0xD2A1 = 4; docPcssFw251).
+  "0xd2a3":
+    name: movieVectorscopeJpeg
+    type: undef
+    access: readOnly
+    evidence: [docPcssFw251]
+  # Hardware ISP RGB parade scope JPEG (1920x272 when 0xD2A1 = 3; docPcssFw251).
+  "0xd2a8":
+    name: movieRgbParadeJpeg
+    type: undef
+    access: readOnly
+    evidence: [docPcssFw251]
+
   # ------------------------------------------------------------------------------
   # PROTOCOL SCAFFOLDING — these props look like settings (RW, accept arbitrary
   # writes) but their semantics are wire-protocol mechanics, NOT user-facing
@@ -1725,7 +1852,9 @@ properties:
     valueRows:
       - { label: instantAf, raw: 0xa000, evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718] }
       - { label: aeOffS1Off, raw: 0x0006, evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718] }
-    evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718]
+      - { label: movieRecordStart, raw: 0x0804, evidence: [docPcssFw251] }
+      - { label: movieRecordStop, raw: 0x0080, evidence: [docPcssFw251] }
+    evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718, docPcssFw251]
   # The captured descriptor also advertises raw value 2, whose meaning remains
   # unlabeled. Only raw 1 is curated from the static SDK label.
   "0xd230":
@@ -1752,12 +1881,17 @@ properties:
   # the name + evidence here win.
   #
   # 0xD037: PCSS stills/movie state (1 = stills, 257 = movie). Firmware 2.51
-  # PCSS (docPcssFw251) confirmed 0xD037 is hardware-locked to the physical
-  # STILL/MOVIE lever and verified movie recording, live telemetry, and hardware
-  # scopes in 0xD037 = 257 (PCSS shooting/video modeling is tracked in #718).
-  # Scaffold-classified so a generic settings-by-name path does not reach it.
-  "0xd037": { name: pcssStillsVideoToggleHypothesis, kind: scaffold,
-              evidence: [docFujiPtpPropReference, docPcssFw251] }
+  # PCSS (docPcssFw251, #718) confirmed 0xD037 is hardware-locked to the
+  # physical STILL/MOVIE lever and drives wireless-tether shooting/stills vs
+  # shooting/video mode detection. Scaffold-classified so a generic
+  # settings-by-name path does not reach it.
+  "0xd037":
+    name: pcssStillsVideoToggleHypothesis
+    type: u16
+    access: readWrite
+    kind: scaffold
+    labels: { "1": stills, "257": movie }
+    evidence: [docFujiPtpPropReference, docPcssFw251]
   # 0xD246: reference-app Take in-screen toggle (`0`=stills, `1`=video). PCSS
   # equivalent is 0xD037 above. DevicePropDesc enum reports `[0x00, 0x00]`
   # (Fuji bool quirk). Firmware 2.51 (docAppFw251, #605): setting 0xD246=1

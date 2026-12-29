@@ -2233,7 +2233,7 @@ fn pcss_live_view_verbs_are_exact_and_preserve_connection_specific_shapes() {
     let start = s
         .action("wireless-tether".into(), ActionVerb::StartLiveView)
         .expect("wireless-tether.actions.startLiveView");
-    assert_eq!(start.mode, "shooting/stills");
+    assert_eq!(start.mode, "shooting");
     assert!(start.initiator.as_ref().unwrap().params.is_empty());
     assert!(matches!(
         start.initiator.as_ref().unwrap().steps.as_slice(),
@@ -2290,7 +2290,7 @@ fn pcss_live_view_verbs_are_exact_and_preserve_connection_specific_shapes() {
     let poll = s
         .action("wireless-tether".into(), ActionVerb::PollLiveView)
         .expect("wireless-tether.actions.pollLiveView");
-    assert_eq!(poll.mode, "shooting/stills");
+    assert_eq!(poll.mode, "shooting");
     assert!(poll.initiator.as_ref().unwrap().params.is_empty());
     assert!(matches!(
         poll.initiator.as_ref().unwrap().steps.as_slice(),
@@ -2321,7 +2321,7 @@ fn pcss_live_view_verbs_are_exact_and_preserve_connection_specific_shapes() {
     let stop = s
         .action("wireless-tether".into(), ActionVerb::StopLiveView)
         .expect("wireless-tether.actions.stopLiveView");
-    assert_eq!(stop.mode, "shooting/stills");
+    assert_eq!(stop.mode, "shooting");
     assert!(stop.initiator.as_ref().unwrap().params.is_empty());
     assert!(matches!(
         stop.initiator.as_ref().unwrap().steps.as_slice(),
@@ -2893,6 +2893,182 @@ fn detect_mode_uses_the_connection_for_the_app_video_selector() {
 }
 
 #[test]
+fn pcss_movie_mode_verbs_detection_and_scope_properties_cross_ffi() {
+    let s = store();
+
+    assert_eq!(
+        parse_action_verb("startRecording".into()),
+        Some(ActionVerb::StartRecording)
+    );
+    assert_eq!(
+        parse_action_verb("stopRecording".into()),
+        Some(ActionVerb::StopRecording)
+    );
+    assert_eq!(parse_action_verb("StartRecording".into()), None);
+    assert_eq!(parse_action_verb("stop-recording".into()), None);
+
+    // PCSS mode detection uses 0xD037 (257=shooting/video, 1=shooting/stills).
+    assert_eq!(
+        s.detect_mode(
+            "wireless-tether".into(),
+            vec![PropObservation {
+                code: 0xd037,
+                value: 257,
+            }]
+        )
+        .as_deref(),
+        Some("shooting/video")
+    );
+    assert_eq!(
+        s.detect_mode(
+            "wireless-tether".into(),
+            vec![PropObservation {
+                code: 0xd037,
+                value: 1,
+            }]
+        )
+        .as_deref(),
+        Some("shooting/stills")
+    );
+    assert_eq!(
+        s.detect_mode(
+            "app".into(),
+            vec![PropObservation {
+                code: 0xd037,
+                value: 257,
+            }]
+        ),
+        None
+    );
+
+    // 0x100E is available in wireless-tether shooting/video and remains
+    // WrongMode in app shooting/video.
+    assert!(matches!(
+        s.operation_available(
+            "wireless-tether".into(),
+            "shooting/video".into(),
+            0x100e,
+            vec![]
+        ),
+        Availability::Available
+    ));
+    assert!(matches!(
+        s.operation_available("app".into(), "shooting/video".into(), 0x100e, vec![]),
+        Availability::WrongMode
+    ));
+
+    let start_rec = s
+        .action("wireless-tether".into(), ActionVerb::StartRecording)
+        .expect("wireless-tether.actions.startRecording");
+    assert_eq!(start_rec.mode, "shooting/video");
+    assert!(matches!(
+        start_rec.initiator.as_ref().unwrap().steps.as_slice(),
+        [
+            EntryStep::SetProp {
+                prop: 0xd230,
+                value: 1,
+                tolerant: false,
+                timeout_ms: None,
+            },
+            EntryStep::SetProp {
+                prop: 0xd208,
+                value: 0x0804,
+                tolerant: false,
+                timeout_ms: None,
+            },
+            EntryStep::SendOp {
+                op: 0x100e,
+                params,
+                captures,
+                repeat: 1,
+                tolerant: false,
+                timeout_ms: None,
+            }
+        ] if matches!(
+            params.as_slice(),
+            [
+                EntryParam::Literal { value: 0 },
+                EntryParam::Literal { value: 0 }
+            ]
+        ) && captures.is_empty()
+    ));
+
+    let stop_rec = s
+        .action("wireless-tether".into(), ActionVerb::StopRecording)
+        .expect("wireless-tether.actions.stopRecording");
+    assert_eq!(stop_rec.mode, "shooting/video");
+    assert!(matches!(
+        stop_rec.initiator.as_ref().unwrap().steps.as_slice(),
+        [
+            EntryStep::SetProp {
+                prop: 0xd208,
+                value: 0x0080,
+                tolerant: false,
+                timeout_ms: None,
+            },
+            EntryStep::SendOp {
+                op: 0x100e,
+                params,
+                captures,
+                repeat: 1,
+                tolerant: false,
+                timeout_ms: None,
+            }
+        ] if matches!(
+            params.as_slice(),
+            [
+                EntryParam::Literal { value: 0 },
+                EntryParam::Literal { value: 0 }
+            ]
+        ) && captures.is_empty()
+    ));
+
+    assert!(s.action("app".into(), ActionVerb::StartRecording).is_none());
+    assert!(s.action("app".into(), ActionVerb::StopRecording).is_none());
+
+    // Scope selector labels and movie telemetry properties cross FFI cleanly.
+    let props = s.properties();
+    let scope_mode = props
+        .iter()
+        .find(|p| p.code == 0xd2a1)
+        .expect("0xD2A1 crosses FFI");
+    assert_eq!(scope_mode.name, "movieScopeMode");
+    assert_eq!(scope_mode.ptype.as_deref(), Some("u16"));
+    assert_eq!(scope_mode.access, Some(PropertyAccess::ReadWrite));
+    assert_eq!(
+        scope_mode
+            .value_rows
+            .iter()
+            .map(|row| (row.raw, row.label.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (1, "off"),
+            (2, "waveform"),
+            (3, "rgbParade"),
+            (4, "vectorscope"),
+        ]
+    );
+
+    for (code, expected_name, expected_type) in [
+        (0xd24e, "movieMediaRecord", "u16"),
+        (0xd284, "movieElapsedTime", "str"),
+        (0xd285, "movieRemainingTime", "str"),
+        (0xd292, "movieTimecode", "str"),
+        (0xd2a2, "movieWaveformJpeg", "undef"),
+        (0xd2a3, "movieVectorscopeJpeg", "undef"),
+        (0xd2a8, "movieRgbParadeJpeg", "undef"),
+        (0xd171, "focusPos", "i16"),
+    ] {
+        let prop = props
+            .iter()
+            .find(|p| p.code == code)
+            .unwrap_or_else(|| panic!("{code:#06x} crosses FFI"));
+        assert_eq!(prop.name, expected_name, "{code:#06x}");
+        assert_eq!(prop.ptype.as_deref(), Some(expected_type), "{code:#06x}");
+    }
+}
+
+#[test]
 fn client_derived_friendly_name_defers_the_init_packet() {
     // #109: the PTP/IP friendly name is the host's OWN device name — client-derived
     // from the `terminalName` slot, identical to the BLE deviceNameString — NOT a
@@ -3328,7 +3504,6 @@ fn firmware_audit_inventory_does_not_extend_callable_ffi_scopes() {
         (0x9018, "usb", "shooting/stills"),
         (0x9018, "usb", "shooting/stills/pc-priority"),
         (0x9018, "usb", "shooting/video"),
-        (0x9018, "wireless-tether", "shooting/video"),
         (0x101b, "usb", "card-reader"),
         (0x101b, "usb", "tether-auto"),
         (0x9803, "usb", "card-reader"),
@@ -3346,6 +3521,7 @@ fn firmware_audit_inventory_does_not_extend_callable_ffi_scopes() {
     }
     for (code, connection, mode) in [
         (0x9018, "wireless-tether", "shooting/stills"),
+        (0x9018, "wireless-tether", "shooting/video"),
         (0x101b, "app", "image-transfer"),
         (0x101b, "app", "reserved-photo-receive"),
         (0x9803, "app", "image-transfer"),

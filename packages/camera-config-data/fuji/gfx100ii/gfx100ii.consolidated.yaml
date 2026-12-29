@@ -2167,6 +2167,7 @@ operations:
     property: null
     modes:
     - shooting/stills
+    - shooting/video
     - image-transfer
     connections:
     - wireless-tether
@@ -2175,6 +2176,7 @@ operations:
     emits: []
     evidence:
     - wirePCSSShootDownload20260523
+    - docPcssFw251
     observedScopes:
     - connection: usb
       mode: card-reader
@@ -2200,6 +2202,9 @@ operations:
     - connection: wireless-tether
       mode: shooting/video
       state: descriptor-enumeration
+    - connection: wireless-tether
+      mode: shooting/video
+      state: open-capture
   '0x1008':
     name: GetObjectInfo
     owner: standard-ptp
@@ -2482,6 +2487,10 @@ operations:
     property: null
     modes:
     - shooting/stills
+    modesByConnection:
+      wireless-tether:
+      - shooting/stills
+      - shooting/video
     connections:
     - app
     - wireless-tether
@@ -2494,6 +2503,7 @@ operations:
     - docLiveControls
     - wireTetherCaps20260527
     - docAppFw251
+    - docPcssFw251
     observedScopes:
     - connection: usb
       mode: shooting/stills
@@ -2510,6 +2520,9 @@ operations:
     - connection: wireless-tether
       mode: shooting/video
       state: descriptor-enumeration
+    - connection: wireless-tether
+      mode: shooting/video
+      state: open-capture
   '0x100f':
     name: FormatStore
     kind: advertisedOnly
@@ -2921,6 +2934,7 @@ operations:
     property: null
     modes:
     - shooting/stills
+    - shooting/video
     connections:
     - wireless-tether
     requires: null
@@ -2928,6 +2942,7 @@ operations:
     emits: []
     evidence:
     - wireTether
+    - docPcssFw251
     observedScopes:
     - connection: usb
       mode: shooting/stills
@@ -2944,6 +2959,9 @@ operations:
     - connection: wireless-tether
       mode: shooting/video
       state: descriptor-enumeration
+    - connection: wireless-tether
+      mode: shooting/video
+      state: open-capture
   '0x901d':
     name: raw_0x901d
     kind: advertisedOnly
@@ -5927,7 +5945,9 @@ properties:
     kind: scaffold
     descriptor: null
     controls: {}
-    labels: {}
+    labels:
+      '1': stills
+      '257': movie
     valueProfiles:
     - connection: usb
       mode: shooting/stills
@@ -7489,7 +7509,6 @@ properties:
     ptpName: null
     type: i16
     access: readWrite
-    kind: catalogOnly
     descriptor:
       form: enum
       values:
@@ -7500,10 +7519,14 @@ properties:
       - 0
       - 0
       source: camera
-    controls: {}
+    controls:
+      wireless-tether:
+        setMethod: absolute
+        operation: '0x1016'
+        readback: null
     labels: {}
     evidence:
-    - canonicalObservation
+    - docPcssFw251
     - staticCandidateFF0018
     observedScopes:
     - connection: usb
@@ -9386,6 +9409,14 @@ properties:
       evidence:
       - wirePcssAutofocus20260718
       - sdkPcssAutofocus20260718
+    - label: movieRecordStart
+      raw: 2052
+      evidence:
+      - docPcssFw251
+    - label: movieRecordStop
+      raw: 128
+      evidence:
+      - docPcssFw251
     valueProfiles:
     - connection: usb
       mode: shooting/stills
@@ -9669,6 +9700,7 @@ properties:
       - canonicalObservation
     evidence:
     - canonicalObservation
+    - docPcssFw251
     - sdkPcssAutofocus20260718
     - wirePcssAutofocus20260718
     observedScopes:
@@ -11847,7 +11879,6 @@ properties:
     ptpName: null
     type: u16
     access: readWrite
-    kind: catalogOnly
     descriptor:
       form: enum
       values:
@@ -11857,10 +11888,14 @@ properties:
       - 4
       - 7
       source: camera
-    controls: {}
+    controls:
+      wireless-tether:
+        setMethod: absolute
+        operation: '0x1016'
+        readback: null
     labels: {}
     evidence:
-    - canonicalObservation
+    - docPcssFw251
     - staticCandidateFF0018
     observedScopes:
     - connection: usb
@@ -13695,11 +13730,10 @@ properties:
       mode: shooting/video
       state: descriptor-enumeration
   '0xd284':
-    name: raw_0xd284
+    name: movieElapsedTime
     ptpName: null
     type: str
     access: readOnly
-    kind: catalogOnly
     descriptor:
       form: none
       values: []
@@ -13707,7 +13741,7 @@ properties:
     controls: {}
     labels: {}
     evidence:
-    - canonicalObservation
+    - docPcssFw251
     observedScopes:
     - connection: usb
       mode: shooting/stills
@@ -13725,11 +13759,10 @@ properties:
       mode: shooting/video
       state: descriptor-enumeration
   '0xd285':
-    name: raw_0xd285
+    name: movieRemainingTime
     ptpName: null
     type: str
     access: readOnly
-    kind: catalogOnly
     descriptor:
       form: none
       values: []
@@ -13737,7 +13770,7 @@ properties:
     controls: {}
     labels: {}
     evidence:
-    - canonicalObservation
+    - docPcssFw251
     observedScopes:
     - connection: usb
       mode: shooting/stills
@@ -14207,11 +14240,10 @@ properties:
       mode: shooting/video
       state: descriptor-enumeration
   '0xd292':
-    name: raw_0xd292
+    name: movieTimecode
     ptpName: null
     type: str
     access: readOnly
-    kind: catalogOnly
     descriptor:
       form: none
       values: []
@@ -14219,7 +14251,7 @@ properties:
     controls: {}
     labels: {}
     evidence:
-    - canonicalObservation
+    - docPcssFw251
     observedScopes:
     - connection: usb
       mode: shooting/stills
@@ -14409,11 +14441,10 @@ properties:
       mode: shooting/video
       state: descriptor-enumeration
   '0xd2a1':
-    name: raw_0xd2a1
+    name: movieScopeMode
     ptpName: null
     type: u16
     access: readWrite
-    kind: catalogOnly
     descriptor:
       form: enum
       values:
@@ -14422,10 +14453,31 @@ properties:
       - 3
       - 4
       source: camera
-    controls: {}
+    controls:
+      wireless-tether:
+        setMethod: absolute
+        operation: '0x1016'
+        readback: null
     labels: {}
+    valueRows:
+    - label: off
+      raw: 1
+      evidence:
+      - docPcssFw251
+    - label: waveform
+      raw: 2
+      evidence:
+      - docPcssFw251
+    - label: rgbParade
+      raw: 3
+      evidence:
+      - docPcssFw251
+    - label: vectorscope
+      raw: 4
+      evidence:
+      - docPcssFw251
     evidence:
-    - canonicalObservation
+    - docPcssFw251
     observedScopes:
     - connection: usb
       mode: shooting/stills
@@ -14443,11 +14495,10 @@ properties:
       mode: shooting/video
       state: descriptor-enumeration
   '0xd2a2':
-    name: raw_0xd2a2
+    name: movieWaveformJpeg
     ptpName: null
     type: undef
     access: readOnly
-    kind: catalogOnly
     descriptor:
       form: none
       values: []
@@ -14455,7 +14506,7 @@ properties:
     controls: {}
     labels: {}
     evidence:
-    - canonicalObservation
+    - docPcssFw251
     observedScopes:
     - connection: usb
       mode: shooting/stills
@@ -14473,11 +14524,10 @@ properties:
       mode: shooting/video
       state: descriptor-enumeration
   '0xd2a3':
-    name: raw_0xd2a3
+    name: movieVectorscopeJpeg
     ptpName: null
     type: undef
     access: readOnly
-    kind: catalogOnly
     descriptor:
       form: none
       values: []
@@ -14485,7 +14535,7 @@ properties:
     controls: {}
     labels: {}
     evidence:
-    - canonicalObservation
+    - docPcssFw251
     observedScopes:
     - connection: usb
       mode: shooting/stills
@@ -14631,11 +14681,10 @@ properties:
       mode: shooting/video
       state: descriptor-enumeration
   '0xd2a8':
-    name: raw_0xd2a8
+    name: movieRgbParadeJpeg
     ptpName: null
     type: undef
     access: readOnly
-    kind: catalogOnly
     descriptor:
       form: none
       values: []
@@ -14643,7 +14692,7 @@ properties:
     controls: {}
     labels: {}
     evidence:
-    - canonicalObservation
+    - docPcssFw251
     observedScopes:
     - connection: usb
       mode: shooting/stills
@@ -16762,20 +16811,27 @@ modes:
     detect:
       prop: '0xdf01'
       eq: 22
+    detectByConnection:
+      wireless-tether:
+        prop: '0xd037'
+        eq: 1
     phase: liveView
   shooting/stills/pc-priority:
     capabilities: []
     detect: null
   shooting/video:
     capabilities: []
-    detect:
-      all:
-      - prop: '0xdf01'
-        eq: 22
-      - prop: '0xd246'
-        eq: 1
-    detectConnections:
-    - app
+    detect: null
+    detectByConnection:
+      app:
+        all:
+        - prop: '0xdf01'
+          eq: 22
+        - prop: '0xd246'
+          eq: 1
+      wireless-tether:
+        prop: '0xd037'
+        eq: 257
     phase: liveView
   tether-auto:
     capabilities: []
@@ -18620,6 +18676,7 @@ connections:
           effectiveOwner: client
     modes:
     - shooting/stills
+    - shooting/video
     - image-transfer
     - remote-trigger
     entries: []
@@ -19069,7 +19126,7 @@ connections:
         evidence:
         - wireTetherCaps20260527
       startLiveView:
-        mode: shooting/stills
+        mode: shooting
         initiator:
           params: []
           steps:
@@ -19130,8 +19187,9 @@ connections:
         triggers: []
         evidence:
         - wirePCSSShootDownload20260523
+        - docPcssFw251
       pollLiveView:
-        mode: shooting/stills
+        mode: shooting
         initiator:
           params: []
           steps:
@@ -19168,8 +19226,9 @@ connections:
         evidence:
         - wireTether
         - wirePCSSShootDownload20260523
+        - docPcssFw251
       stopLiveView:
-        mode: shooting/stills
+        mode: shooting
         initiator:
           params: []
           steps:
@@ -19189,6 +19248,84 @@ connections:
         triggers: []
         evidence:
         - wirePCSSShootDownload20260523
+        - docPcssFw251
+      startRecording:
+        mode: shooting/video
+        initiator:
+          params: []
+          steps:
+          - setProp: '0xd230'
+            getProp: null
+            readEcho: null
+            sendOp: null
+            reopenSession: null
+            closeSession: null
+            value: 1
+            params: []
+            tolerant: false
+            repeat: 1
+            awaitUntil: null
+          - setProp: '0xd208'
+            getProp: null
+            readEcho: null
+            sendOp: null
+            reopenSession: null
+            closeSession: null
+            value: 2052
+            params: []
+            tolerant: false
+            repeat: 1
+            awaitUntil: null
+          - setProp: null
+            getProp: null
+            readEcho: null
+            sendOp: '0x100e'
+            reopenSession: null
+            closeSession: null
+            value: null
+            params:
+            - 0
+            - 0
+            tolerant: false
+            repeat: 1
+            awaitUntil: null
+          activities: []
+        triggers: []
+        evidence:
+        - docPcssFw251
+      stopRecording:
+        mode: shooting/video
+        initiator:
+          params: []
+          steps:
+          - setProp: '0xd208'
+            getProp: null
+            readEcho: null
+            sendOp: null
+            reopenSession: null
+            closeSession: null
+            value: 128
+            params: []
+            tolerant: false
+            repeat: 1
+            awaitUntil: null
+          - setProp: null
+            getProp: null
+            readEcho: null
+            sendOp: '0x100e'
+            reopenSession: null
+            closeSession: null
+            value: null
+            params:
+            - 0
+            - 0
+            tolerant: false
+            repeat: 1
+            awaitUntil: null
+          activities: []
+        triggers: []
+        evidence:
+        - docPcssFw251
       keepalive:
         mode: ''
         initiator:

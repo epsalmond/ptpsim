@@ -2262,6 +2262,8 @@ pub enum ActionVerb {
     StartLiveView,
     PollLiveView,
     StopLiveView,
+    StartRecording,
+    StopRecording,
     Keepalive,
 }
 
@@ -4994,6 +4996,8 @@ fn ffi_to_cc_verb(v: ActionVerb) -> cc::ActionVerb {
         ActionVerb::StartLiveView => cc::ActionVerb::StartLiveView,
         ActionVerb::PollLiveView => cc::ActionVerb::PollLiveView,
         ActionVerb::StopLiveView => cc::ActionVerb::StopLiveView,
+        ActionVerb::StartRecording => cc::ActionVerb::StartRecording,
+        ActionVerb::StopRecording => cc::ActionVerb::StopRecording,
         ActionVerb::Keepalive => cc::ActionVerb::Keepalive,
     }
 }
@@ -5014,6 +5018,8 @@ fn cc_to_ffi_verb(v: cc::ActionVerb) -> ActionVerb {
         cc::ActionVerb::StartLiveView => ActionVerb::StartLiveView,
         cc::ActionVerb::PollLiveView => ActionVerb::PollLiveView,
         cc::ActionVerb::StopLiveView => ActionVerb::StopLiveView,
+        cc::ActionVerb::StartRecording => ActionVerb::StartRecording,
+        cc::ActionVerb::StopRecording => ActionVerb::StopRecording,
         cc::ActionVerb::Keepalive => ActionVerb::Keepalive,
     }
 }

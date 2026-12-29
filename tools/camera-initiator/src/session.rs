@@ -500,7 +500,9 @@ pub fn prepare_session_plan(
                             action_plan.mode
                         )
                     })?;
-                    if active != action_plan.mode {
+                    if active != action_plan.mode
+                        && !active.starts_with(&format!("{}/", action_plan.mode))
+                    {
                         bail!(
                             "action step '{id}' requires mode '{}', retained mode is '{active}'",
                             action_plan.mode

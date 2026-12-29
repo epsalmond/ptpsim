@@ -294,6 +294,11 @@ pub struct Operation {
     /// `Shooting`-level entry covers `Shooting/Stills`. Empty = all modes.
     #[serde(default)]
     pub modes: Vec<String>,
+    /// Per-connection mode-list overrides, keyed by connection id. When an
+    /// entry exists for a connection, its mode list replaces `modes` on that
+    /// connection (still prefix-matched, empty = all modes).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modes_by_connection: BTreeMap<String, Vec<String>>,
     /// Connection ids this operation is valid over. Empty = all connections.
     #[serde(default)]
     pub connections: Vec<String>,
@@ -341,6 +346,18 @@ pub struct Operation {
     /// independent connection/mode sets cannot invent a Cartesian product.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observed_scopes: Vec<ObservedScope>,
+}
+
+impl Operation {
+    /// Mode list governing this operation on `connection`. When
+    /// `modes_by_connection` declares an entry for `connection`, it replaces
+    /// `modes` on that connection.
+    pub fn modes_for_connection(&self, connection: &str) -> &[String] {
+        self.modes_by_connection
+            .get(connection)
+            .map(Vec::as_slice)
+            .unwrap_or(&self.modes)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1344,6 +1361,11 @@ pub struct Mode {
     /// when both predicates hold (MANIFEST_SCHEMA §11.34).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detect_connections: Vec<String>,
+    /// Connection-specific detection predicates, keyed by connection id
+    /// (MANIFEST_SCHEMA §11.34). Each entry applies only on its named
+    /// connection and has the same scoped precedence as `detectConnections`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub detect_by_connection: BTreeMap<String, Predicate>,
     /// Simulator workflow phase this mode corresponds to (e.g. `imageImport`,
     /// `liveView`). When mode detection selects this mode, the engine enters
     /// the declared phase. Absent = detection changes the mode but not the
@@ -2058,6 +2080,10 @@ pub enum ActionVerb {
     /// Stop connection-specific live-view delivery. The manifest owns the
     /// operation parameters and any connection-scoped transaction semantics.
     StopLiveView,
+    /// Start movie recording on a connection that supports video capture.
+    StartRecording,
+    /// Stop movie recording on a connection that supports video capture.
+    StopRecording,
     /// One session-maintenance keepalive iteration. The caller owns cadence;
     /// the manifest only names the wire writes that keep the session current.
     Keepalive,
@@ -2080,6 +2106,8 @@ impl ActionVerb {
             Self::StartLiveView => "startLiveView",
             Self::PollLiveView => "pollLiveView",
             Self::StopLiveView => "stopLiveView",
+            Self::StartRecording => "startRecording",
+            Self::StopRecording => "stopRecording",
             Self::Keepalive => "keepalive",
         }
     }
@@ -2104,6 +2132,8 @@ impl std::str::FromStr for ActionVerb {
             "startLiveView" => Ok(Self::StartLiveView),
             "pollLiveView" => Ok(Self::PollLiveView),
             "stopLiveView" => Ok(Self::StopLiveView),
+            "startRecording" => Ok(Self::StartRecording),
+            "stopRecording" => Ok(Self::StopRecording),
             "keepalive" => Ok(Self::Keepalive),
             other => Err(format!("unknown action verb '{other}'")),
         }
@@ -3926,6 +3956,8 @@ values:
             ActionVerb::StartLiveView,
             ActionVerb::PollLiveView,
             ActionVerb::StopLiveView,
+            ActionVerb::StartRecording,
+            ActionVerb::StopRecording,
             ActionVerb::Keepalive,
         ] {
             assert_eq!(verb.as_str().parse::<ActionVerb>(), Ok(verb));

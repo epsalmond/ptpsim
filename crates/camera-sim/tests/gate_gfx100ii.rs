@@ -2024,6 +2024,130 @@ fn d246_left_from_a_prior_session_detects_video_on_the_next_live_view_entry() {
     assert_eq!(e.state().active_mode.as_deref(), Some("shooting/video"));
 }
 
+#[test]
+fn wireless_tether_movie_mode_records_without_breaking_app_video_100e_refusal() {
+    // #718: on wireless-tether, 0xD037 = 257 selects shooting/video, where
+    // startLiveView, pollLiveView (0x9018), startRecording (0xD208=0x0804 +
+    // 0x100E), focusPos (0xD171), stopRecording (0xD208=0x0080 + 0x100E), and
+    // stopLiveView all execute cleanly without enqueueing objects in 0x1007.
+    let m = consolidated();
+    let start_lv = m
+        .action("wireless-tether", ActionVerb::StartLiveView)
+        .expect("wireless-tether startLiveView")
+        .initiator()
+        .expect("startLiveView initiator");
+    let poll_lv = m
+        .action("wireless-tether", ActionVerb::PollLiveView)
+        .expect("wireless-tether pollLiveView")
+        .initiator()
+        .expect("pollLiveView initiator");
+    let start_rec = m
+        .action("wireless-tether", ActionVerb::StartRecording)
+        .expect("wireless-tether startRecording")
+        .initiator()
+        .expect("startRecording initiator");
+    let stop_rec = m
+        .action("wireless-tether", ActionVerb::StopRecording)
+        .expect("wireless-tether stopRecording")
+        .initiator()
+        .expect("stopRecording initiator");
+    let stop_lv = m
+        .action("wireless-tether", ActionVerb::StopLiveView)
+        .expect("wireless-tether stopLiveView")
+        .initiator()
+        .expect("stopLiveView initiator");
+
+    let mut e = engine();
+    e.bind_connection("wireless-tether");
+    e.configure_standard_object_queue("wireless-tether", 1)
+        .expect("shutter-driven queue");
+    assert_ok(&e.on_operation(&req(0x1002, 1, vec![1]), None));
+
+    // STILL/MOVIE lever in MOVIE (0xD037 = 257) detects shooting/video.
+    write_u16(&mut e, 2, 0xd037, 257);
+    assert_eq!(e.state().active_mode.as_deref(), Some("shooting/video"));
+
+    walk_ptpip_in(
+        &mut e,
+        &start_lv.steps,
+        &BTreeMap::new(),
+        Some("wireless-tether"),
+    )
+    .expect("startLiveView runs in wireless-tether shooting/video");
+    assert!(matches!(e.phase(), Phase::Streaming));
+
+    walk_ptpip_in(
+        &mut e,
+        &poll_lv.steps,
+        &BTreeMap::new(),
+        Some("wireless-tether"),
+    )
+    .expect("pollLiveView (0x9018) runs in wireless-tether shooting/video");
+
+    walk_ptpip_in(
+        &mut e,
+        &start_rec.steps,
+        &BTreeMap::new(),
+        Some("wireless-tether"),
+    )
+    .expect(
+        "startRecording (0xD230=1, 0xD208=0x0804, 0x100E) runs in wireless-tether shooting/video",
+    );
+    assert_eq!(read_u16(&mut e, 20, 0xd230), 1);
+    assert_eq!(read_u16(&mut e, 21, 0xd208), 0x0804);
+
+    // Live view polling and lens focus drive remain available during recording.
+    walk_ptpip_in(
+        &mut e,
+        &poll_lv.steps,
+        &BTreeMap::new(),
+        Some("wireless-tether"),
+    )
+    .expect("pollLiveView continues during active recording");
+    assert_ok(&e.on_operation(&req(0x1016, 22, vec![0xd171]), Some(&450i16.to_le_bytes())));
+    assert_eq!(
+        data_of(e.on_operation(&req(0x1015, 23, vec![0xd171]), None)),
+        450i16.to_le_bytes().to_vec()
+    );
+
+    walk_ptpip_in(
+        &mut e,
+        &stop_rec.steps,
+        &BTreeMap::new(),
+        Some("wireless-tether"),
+    )
+    .expect("stopRecording (0xD208=0x0080, 0x100E) runs in wireless-tether shooting/video");
+    assert_eq!(read_u16(&mut e, 24, 0xd208), 0x0080);
+
+    // 0x1007 stays available in movie mode and reports no queued stills.
+    assert_eq!(standard_object_handles(&mut e, 25), Vec::<u32>::new());
+
+    walk_ptpip_in(
+        &mut e,
+        &stop_lv.steps,
+        &BTreeMap::new(),
+        Some("wireless-tether"),
+    )
+    .expect("stopLiveView runs in wireless-tether shooting/video");
+
+    // Flipping back to stills (0xD037 = 1) switches detected mode to shooting/stills.
+    write_u16(&mut e, 26, 0xd037, 1);
+    assert_eq!(e.state().active_mode.as_deref(), Some("shooting/stills"));
+
+    // Regression guard: app shooting/video still refuses 0x100E with 0x2005.
+    let mut app_engine = app_live_view();
+    write_d246(&mut app_engine, 10, 1);
+    assert_eq!(
+        app_engine.state().active_mode.as_deref(),
+        Some("shooting/video")
+    );
+    assert_eq!(
+        response_code(&app_engine.on_operation(&req(0x100e, 11, vec![0, 0]), None)),
+        0x2005,
+        "app shooting/video still refuses 0x100e"
+    );
+}
+
 /// An engine whose card holds `count` small JPGs (each one 12 MiB chunk).
 fn engine_with_jpegs(count: usize) -> Engine {
     engine_with_jpegs_and_handles(count).0

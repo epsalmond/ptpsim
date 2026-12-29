@@ -2321,6 +2321,7 @@ fn apply_candidate(
                     object_size: None,
                     property_descriptor_list: None,
                     modes: observed_modes,
+                    modes_by_connection: BTreeMap::new(),
                     connections: observed_connections,
                     requires: None,
                     requires_gate: None,
@@ -2360,7 +2361,7 @@ fn apply_candidate(
                 .ok_or_else(|| conflict("requires an existing operation"))?;
             if operation.kind != OperationKind::Executable
                 || operation.connections.as_slice() != std::slice::from_ref(connection)
-                || !operation.modes.contains(mode)
+                || !operation.modes_for_connection(connection).contains(mode)
             {
                 return Err(conflict(
                     "requires an executable operation scoped to its connection and mode",

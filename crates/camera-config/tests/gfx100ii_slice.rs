@@ -791,7 +791,7 @@ fn wireless_tether_live_view_actions_keep_pcss_request_shapes_connection_scoped(
     let start = m
         .action("wireless-tether", ActionVerb::StartLiveView)
         .expect("wireless-tether startLiveView action");
-    assert_eq!(start.mode, "shooting/stills");
+    assert_eq!(start.mode, "shooting");
     assert!(start.initiator().unwrap().params.is_empty());
     assert_eq!(start.initiator().unwrap().steps.len(), 3);
     let terminate_step = &start.initiator().unwrap().steps[0];
@@ -833,7 +833,7 @@ fn wireless_tether_live_view_actions_keep_pcss_request_shapes_connection_scoped(
     let poll = m
         .action("wireless-tether", ActionVerb::PollLiveView)
         .expect("wireless-tether pollLiveView action");
-    assert_eq!(poll.mode, "shooting/stills");
+    assert_eq!(poll.mode, "shooting");
     assert!(poll.initiator().unwrap().params.is_empty());
     assert_eq!(poll.initiator().unwrap().steps.len(), 1);
     let retry = poll.initiator().unwrap().steps[0]
@@ -851,7 +851,7 @@ fn wireless_tether_live_view_actions_keep_pcss_request_shapes_connection_scoped(
     let stop = m
         .action("wireless-tether", ActionVerb::StopLiveView)
         .expect("wireless-tether stopLiveView action");
-    assert_eq!(stop.mode, "shooting/stills");
+    assert_eq!(stop.mode, "shooting");
     assert!(stop.initiator().unwrap().params.is_empty());
     assert_eq!(stop.initiator().unwrap().steps.len(), 1);
     assert_eq!(
@@ -1017,7 +1017,12 @@ fn wireless_tether_pcss_autofocus_actions_and_curation_are_exact() {
             .iter()
             .map(|row| (row.raw, row.label.as_str()))
             .collect::<Vec<_>>(),
-        [(0xa000, "instantAf"), (6, "aeOffS1Off")]
+        [
+            (0xa000, "instantAf"),
+            (6, "aeOffS1Off"),
+            (0x0804, "movieRecordStart"),
+            (0x0080, "movieRecordStop"),
+        ]
     );
     let d230 = &m.properties["0xd230"];
     assert_eq!(d230.name, "pcssForceMode");
@@ -3041,4 +3046,171 @@ media:
         .unwrap_err()
         .to_string();
     assert!(err.contains("contradicts isRaw"), "got: {err}");
+}
+
+#[test]
+fn wireless_tether_movie_mode_actions_detection_and_properties_are_exact() {
+    let m = gfx();
+    assert!(m.connections["wireless-tether"]
+        .modes
+        .iter()
+        .any(|mode| mode == "shooting/video"));
+
+    // Mode detection on wireless-tether uses 0xD037 (1=stills, 257=video)
+    // without disturbing app (0xDF01=0x16 + 0xD246=1) or usb detection.
+    assert_eq!(
+        m.detect_mode("wireless-tether", &PropView::new().with(0xd037, 257)),
+        Some("shooting/video")
+    );
+    assert_eq!(
+        m.detect_mode(
+            "wireless-tether",
+            &PropView::new().with(0xdf01, 0x16).with(0xd037, 257)
+        ),
+        Some("shooting/video")
+    );
+    assert_eq!(
+        m.detect_mode("wireless-tether", &PropView::new().with(0xd037, 1)),
+        Some("shooting/stills")
+    );
+    assert_eq!(
+        m.detect_mode("app", &PropView::new().with(0xd037, 257)),
+        None
+    );
+
+    // 0x100E is available in wireless-tether shooting/video via
+    // modesByConnection while remaining WrongMode in app shooting/video.
+    let empty = PropView::new();
+    assert_eq!(
+        m.operation_available("wireless-tether", "shooting/video", 0x100e, &empty),
+        camera_config::Availability::Available
+    );
+    assert_eq!(
+        m.operation_available("wireless-tether", "shooting/video", 0x9018, &empty),
+        camera_config::Availability::Available
+    );
+    assert_eq!(
+        m.operation_available("app", "shooting/video", 0x100e, &empty),
+        camera_config::Availability::WrongMode
+    );
+
+    // Movie record start/stop recipes on wireless-tether.
+    let start = m
+        .action("wireless-tether", ActionVerb::StartRecording)
+        .expect("wireless-tether startRecording action");
+    assert_eq!(start.mode, "shooting/video");
+    let start_steps = &start.initiator().expect("startRecording initiator").steps;
+    assert_eq!(start_steps.len(), 3);
+    assert_eq!(start_steps[0].set_prop.as_deref(), Some("0xd230"));
+    assert_eq!(start_steps[0].value, Some(1.into()));
+    assert_eq!(start_steps[1].set_prop.as_deref(), Some("0xd208"));
+    assert_eq!(start_steps[1].value, Some(0x0804.into()));
+    assert_eq!(start_steps[2].send_op.as_deref(), Some("0x100e"));
+    assert_eq!(
+        start_steps[2].params,
+        [StepParam::Literal(0), StepParam::Literal(0)]
+    );
+    assert!(start.evidence.iter().any(|id| id == "docPcssFw251"));
+
+    let stop = m
+        .action("wireless-tether", ActionVerb::StopRecording)
+        .expect("wireless-tether stopRecording action");
+    assert_eq!(stop.mode, "shooting/video");
+    let stop_steps = &stop.initiator().expect("stopRecording initiator").steps;
+    assert_eq!(stop_steps.len(), 2);
+    assert_eq!(stop_steps[0].set_prop.as_deref(), Some("0xd208"));
+    assert_eq!(stop_steps[0].value, Some(0x0080.into()));
+    assert_eq!(stop_steps[1].send_op.as_deref(), Some("0x100e"));
+    assert_eq!(
+        stop_steps[1].params,
+        [StepParam::Literal(0), StepParam::Literal(0)]
+    );
+    assert!(stop.evidence.iter().any(|id| id == "docPcssFw251"));
+
+    assert!(m.action("app", ActionVerb::StartRecording).is_none());
+    assert!(m.action("app", ActionVerb::StopRecording).is_none());
+
+    // Live view actions resolve cleanly in both shooting/stills and shooting/video.
+    let catalog = m.action_catalog();
+    for mode in ["shooting/stills", "shooting/video"] {
+        for action_id in ["startLiveView", "pollLiveView", "stopLiveView"] {
+            m.resolve_action_invocation(&camera_config::ActionInvocationRequest {
+                catalog_revision: catalog.revision.clone(),
+                action_id: action_id.into(),
+                connection: "wireless-tether".into(),
+                mode: mode.into(),
+                role: camera_config::ActionRole::Initiator,
+                parameters: Vec::new(),
+            })
+            .unwrap_or_else(|err| panic!("{action_id} in {mode}: {err}"));
+        }
+    }
+
+    // Movie telemetry, focus drive, and hardware ISP scope properties.
+    let scope_mode = &m.properties["0xd2a1"];
+    assert_eq!(scope_mode.name, "movieScopeMode");
+    assert_eq!(scope_mode.ptype.as_deref(), Some("u16"));
+    assert_eq!(scope_mode.access, Some(PropertyAccess::ReadWrite));
+    assert_eq!(
+        scope_mode
+            .value_rows
+            .iter()
+            .map(|row| (row.raw, row.label.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (1, "off"),
+            (2, "waveform"),
+            (3, "rgbParade"),
+            (4, "vectorscope"),
+        ]
+    );
+    for (code, expected_name, expected_type, expected_access) in [
+        (
+            "0xd24e",
+            "movieMediaRecord",
+            "u16",
+            PropertyAccess::ReadWrite,
+        ),
+        (
+            "0xd284",
+            "movieElapsedTime",
+            "str",
+            PropertyAccess::ReadOnly,
+        ),
+        (
+            "0xd285",
+            "movieRemainingTime",
+            "str",
+            PropertyAccess::ReadOnly,
+        ),
+        ("0xd292", "movieTimecode", "str", PropertyAccess::ReadOnly),
+        (
+            "0xd2a2",
+            "movieWaveformJpeg",
+            "undef",
+            PropertyAccess::ReadOnly,
+        ),
+        (
+            "0xd2a3",
+            "movieVectorscopeJpeg",
+            "undef",
+            PropertyAccess::ReadOnly,
+        ),
+        (
+            "0xd2a8",
+            "movieRgbParadeJpeg",
+            "undef",
+            PropertyAccess::ReadOnly,
+        ),
+        ("0xd171", "focusPos", "i16", PropertyAccess::ReadWrite),
+    ] {
+        let prop = &m.properties[code];
+        assert_eq!(prop.name, expected_name, "{code}");
+        assert_eq!(prop.ptype.as_deref(), Some(expected_type), "{code}");
+        assert_eq!(prop.access, Some(expected_access), "{code}");
+        assert!(
+            prop.evidence.iter().any(|id| id == "docPcssFw251"),
+            "{code} cites docPcssFw251"
+        );
+    }
 }
