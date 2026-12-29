@@ -294,3 +294,56 @@ fn undefined_evidence_id_is_a_lint_naming_the_action() {
         "{lints:?}"
     );
 }
+
+#[test]
+fn failure_conditions_for_steps_projects_only_matching_send_op_rules() {
+    let yaml = r#"
+schema: camera-config/v1
+camera: { manufacturer: TESTCO, model: TEST }
+evidence:
+  docCondition: { kind: doc, path: "evidence/CONDITION.md" }
+operations:
+  "0x1015": { name: GetDevicePropValue }
+  "0x9001": { name: VendorBegin }
+  "0x9002": { name: VendorNested }
+  "0x9003": { name: VendorTail }
+properties:
+  "0xd001": { name: selector, type: u16, access: readWrite }
+connections:
+  app:
+    kind: ptpip-app
+    commandFraming: compressed
+    bindings: { command: 55740 }
+    actions:
+      enumerateObjects:
+        mode: ""
+        initiator:
+          steps:
+            - { sendOp: "0x1015" }
+            - { sendOp: "0x9001" }
+            - if:
+                slot: flag
+                equals: 1
+                then:
+                  - { sendOp: "0x9002" }
+            - { getProp: "0xd001" }
+            - { sendOp: "0x9003" }
+          failureConditions:
+            - { operation: "0x1015", whenResponseCodes: ["0x2019"], condition: mediaSlotUnavailable, context: { slot: "4" }, evidence: [docCondition] }
+            - { operation: "0x9001", whenResponseCodes: ["0x2019"], condition: mediaSlotUnavailable, context: { slot: "1" }, evidence: [docCondition] }
+            - { operation: "0x9002", whenResponseCodes: ["0x2019"], condition: mediaSlotUnavailable, context: { slot: "2" }, evidence: [docCondition] }
+            - { operation: "0x9003", whenResponseCodes: ["0x2019"], condition: mediaSlotUnavailable, context: { slot: "3" }, evidence: [docCondition] }
+"#;
+    let manifest = load(yaml);
+    let init = initiator(&manifest);
+    // Slice contains sendOp 0x9001, nested sendOp 0x9002, and getProp 0xd001
+    // (which is not a sendOp for 0x1015).
+    let projected = init.failure_conditions_for_steps(&init.steps[1..4]);
+    let ops: Vec<&str> = projected
+        .iter()
+        .map(|rule| rule.operation.as_str())
+        .collect();
+    assert_eq!(ops, ["0x9001", "0x9002"]);
+    assert_eq!(projected[0].context["slot"], "1");
+    assert_eq!(projected[1].context["slot"], "2");
+}
