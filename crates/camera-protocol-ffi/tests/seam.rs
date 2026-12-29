@@ -1955,6 +1955,16 @@ fn property_payload_surfaces_d212_record_stream() {
     assert_eq!(
         p.members
             .iter()
+            .find(|member| member.code == 0x5010)
+            .map(|member| member.encoding),
+        Some(RecordValueEncodingInfo::SignedZeroExtended {
+            width: 4,
+            signed_width: 2,
+        })
+    );
+    assert_eq!(
+        p.members
+            .iter()
             .find(|member| member.code == 0xd22f)
             .map(|member| member.encoding),
         Some(RecordValueEncodingInfo::PtpString)
@@ -4179,18 +4189,20 @@ fn gfx100ii_d212_catalog_decodes_observed_exposure_bias_member() {
         assert!(decoded.diagnostics.is_empty());
         assert_eq!(
             record_stream_value(decoded, 0x5010),
-            Some(PtpValue::I32 { value: 0 })
+            Some(PtpValue::I16 { value: 0 })
         );
     }
 }
 
 #[test]
-fn gfx100ii_d212_catalog_decodes_negative_exposure_bias_as_signed() {
+fn gfx100ii_d212_catalog_decodes_negative_exposure_bias_as_zero_extended_i16() {
     for catalog in [store(), consolidated_store()] {
+        // Firmware 2.51 GFX100 II wire bytes for 0x5010 = -333 (-1/3 EV):
+        // zero-extended 16-bit two's complement 0x0000FEB3 (b3 fe 00 00).
         let decoded = parse_record_stream(
             vec![
                 0x01, 0x00, // count
-                0x10, 0x50, 0xb3, 0xfe, 0xff, 0xff, // exposure bias -333 milliEV
+                0x10, 0x50, 0xb3, 0xfe, 0x00, 0x00, // exposure bias -333 milliEV
             ],
             catalog
                 .property_payload(0xd212)
@@ -4198,11 +4210,44 @@ fn gfx100ii_d212_catalog_decodes_negative_exposure_bias_as_signed() {
         )
         .expect("negative exposure bias decodes");
 
+        assert!(decoded.diagnostics.is_empty());
         assert_eq!(
             record_stream_value(decoded, 0x5010),
-            Some(PtpValue::I32 { value: -333 })
+            Some(PtpValue::I16 { value: -333 })
         );
+
+        // Sign-extended upper bytes (0xFFFFFEB3) must fail loud instead of
+        // being accepted as zero-extended i16.
+        assert!(parse_record_stream(
+            vec![0x01, 0x00, 0x10, 0x50, 0xb3, 0xfe, 0xff, 0xff],
+            catalog
+                .property_payload(0xd212)
+                .expect("D212 payload descriptor"),
+        )
+        .is_err());
     }
+}
+
+#[test]
+fn parse_record_stream_decodes_sign_extended_signed_member() {
+    let info = PayloadInfo {
+        form: PayloadForm::RecordStream,
+        count_width: Some(2),
+        record: Some(RecordLayoutInfo {
+            code_width: 2,
+            value_width: 4,
+        }),
+        members: vec![RecordMemberInfo {
+            code: 0x5010,
+            encoding: RecordValueEncodingInfo::Signed { width: 4 },
+        }],
+    };
+    let decoded = parse_record_stream(vec![0x01, 0x00, 0x10, 0x50, 0xb3, 0xfe, 0xff, 0xff], info)
+        .expect("sign-extended i32 decodes");
+    assert_eq!(
+        record_stream_value(decoded, 0x5010),
+        Some(PtpValue::I32 { value: -333 })
+    );
 }
 
 #[test]

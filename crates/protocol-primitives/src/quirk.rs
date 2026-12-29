@@ -31,6 +31,16 @@ pub enum RecordStreamError {
         "record-stream member {code:#06x} signed value {value} does not fit a {width}-byte field"
     )]
     SignedOverflow { code: u16, value: i128, width: u8 },
+    #[error(
+        "record-stream member {code:#06x} value {raw:#x} has non-zero upper bytes \
+         for a {signed_width}-byte signed value in a {width}-byte zero-extended slot"
+    )]
+    InvalidZeroExtension {
+        code: u16,
+        raw: u64,
+        width: u8,
+        signed_width: u8,
+    },
     #[error("record-stream member {code:#06x} is not declared")]
     UndeclaredMember { code: u16 },
     #[error("record-stream member {code:#06x} is declared more than once")]
@@ -49,10 +59,14 @@ pub enum RecordStreamError {
 /// Payload-local wire encoding for a record member. `Fixed` is raw unsigned
 /// little-endian. `Signed` preserves the declared signed value at its payload
 /// width, including sign extension when the source type is narrower.
+/// `SignedZeroExtended` places a narrower two's-complement signed integer in
+/// the low `signed_width` bytes of a wider `width`-byte little-endian slot
+/// with zero upper padding bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordValueEncoding {
     Fixed { width: u8 },
     Signed { width: u8 },
+    SignedZeroExtended { width: u8, signed_width: u8 },
     PtpString,
 }
 
@@ -63,7 +77,9 @@ impl RecordValueEncoding {
     pub fn accepts_value(self, value: &PropValue) -> bool {
         match self {
             Self::Fixed { .. } => matches!(numeric_value(value), NumericValue::Unsigned(_)),
-            Self::Signed { .. } => !matches!(numeric_value(value), NumericValue::NotNumeric),
+            Self::Signed { .. } | Self::SignedZeroExtended { .. } => {
+                !matches!(numeric_value(value), NumericValue::NotNumeric)
+            }
             Self::PtpString => matches!(value, PropValue::Str(_)),
         }
     }
@@ -90,16 +106,36 @@ impl RecordStreamDescriptor {
                     width: layout.code_width,
                 });
             }
-            if let RecordValueEncoding::Fixed { width } | RecordValueEncoding::Signed { width } =
-                encoding
-            {
-                if !matches!(width, 1 | 2 | 4) {
-                    return Err(RecordStreamError::UnsupportedWidths {
-                        count: layout.count_width,
-                        code: layout.code_width,
-                        value: width,
-                    });
+            match encoding {
+                RecordValueEncoding::Fixed { width } | RecordValueEncoding::Signed { width } => {
+                    if !matches!(width, 1 | 2 | 4) {
+                        return Err(RecordStreamError::UnsupportedWidths {
+                            count: layout.count_width,
+                            code: layout.code_width,
+                            value: width,
+                        });
+                    }
                 }
+                RecordValueEncoding::SignedZeroExtended {
+                    width,
+                    signed_width,
+                } => {
+                    if !matches!(width, 2 | 4)
+                        || !matches!(signed_width, 1 | 2)
+                        || signed_width >= width
+                    {
+                        return Err(RecordStreamError::UnsupportedWidths {
+                            count: layout.count_width,
+                            code: layout.code_width,
+                            value: if !matches!(width, 2 | 4) {
+                                width
+                            } else {
+                                signed_width
+                            },
+                        });
+                    }
+                }
+                RecordValueEncoding::PtpString => {}
             }
             if resolved.insert(code, encoding).is_some() {
                 return Err(RecordStreamError::DuplicateMember { code });
@@ -290,6 +326,36 @@ pub fn typed_record_stream(
                 }
                 write_le(&mut out, value as i64 as u64, width);
             }
+            RecordValueEncoding::SignedZeroExtended {
+                width,
+                signed_width,
+            } => {
+                let value = match numeric_value(value) {
+                    NumericValue::Unsigned(value) => i128::from(value),
+                    NumericValue::Negative(value) => i128::from(value),
+                    NumericValue::NotNumeric => {
+                        return Err(RecordStreamError::ValueTypeMismatch {
+                            code: *code,
+                            encoding,
+                        });
+                    }
+                };
+                let bits = u32::from(signed_width) * 8;
+                let min = -(1_i128 << (bits - 1));
+                let max = (1_i128 << (bits - 1)) - 1;
+                if !(min..=max).contains(&value) {
+                    return Err(RecordStreamError::SignedOverflow {
+                        code: *code,
+                        value,
+                        width: signed_width,
+                    });
+                }
+                let masked = match signed_width {
+                    1 => u64::from(value as i8 as u8),
+                    _ => u64::from(value as i16 as u16),
+                };
+                write_le(&mut out, masked, width);
+            }
             RecordValueEncoding::PtpString => {
                 let PropValue::Str(value) = value else {
                     return Err(RecordStreamError::ValueTypeMismatch {
@@ -368,7 +434,7 @@ fn walk_declared_only(
             Err(error) => return Some(Err(error.into())),
         };
         let encoding = descriptor.members.get(&code).copied()?;
-        match read_record_value(&mut reader, encoding) {
+        match read_record_value(&mut reader, code, encoding) {
             Ok(value) => out.push((code, value)),
             Err(error) => return Some(Err(error)),
         }
@@ -441,7 +507,7 @@ impl ReframeSearch<'_> {
         match self.descriptor.members.get(&code).copied() {
             Some(encoding) => {
                 let mut value_reader = Reader::new(after_code);
-                if let Ok(value) = read_record_value(&mut value_reader, encoding) {
+                if let Ok(value) = read_record_value(&mut value_reader, code, encoding) {
                     walk.records.push((code, value));
                     self.walk(&after_code[value_reader.position()..], index + 1, walk);
                 }
@@ -509,20 +575,42 @@ fn reframe_undeclared(
 
 fn read_record_value(
     reader: &mut Reader<'_>,
+    code: u16,
     encoding: RecordValueEncoding,
 ) -> Result<PropValue, RecordStreamError> {
-    let value = match encoding {
-        RecordValueEncoding::Fixed { width } => {
-            read_le(reader, width).map(|value| PropValue::U32(value as u32))
-        }
+    match encoding {
+        RecordValueEncoding::Fixed { width } => read_le(reader, width)
+            .map(|value| PropValue::U32(value as u32))
+            .map_err(Into::into),
         RecordValueEncoding::Signed { width } => match width {
             1 => reader.i8().map(PropValue::I8),
             2 => reader.i16().map(PropValue::I16),
             _ => reader.i32().map(PropValue::I32),
-        },
-        RecordValueEncoding::PtpString => reader.ptp_string().map(PropValue::Str),
-    };
-    value.map_err(Into::into)
+        }
+        .map_err(Into::into),
+        RecordValueEncoding::SignedZeroExtended {
+            width,
+            signed_width,
+        } => {
+            let raw = read_le(reader, width)?;
+            let shift = u32::from(signed_width) * 8;
+            if (raw >> shift) != 0 {
+                return Err(RecordStreamError::InvalidZeroExtension {
+                    code,
+                    raw,
+                    width,
+                    signed_width,
+                });
+            }
+            Ok(match signed_width {
+                1 => PropValue::I8(raw as u8 as i8),
+                _ => PropValue::I16(raw as u16 as i16),
+            })
+        }
+        RecordValueEncoding::PtpString => {
+            reader.ptp_string().map(PropValue::Str).map_err(Into::into)
+        }
+    }
 }
 
 /// Assemble a live-status record stream (e.g. Fuji `0xD212`): an LE element
@@ -764,6 +852,198 @@ mod tests {
                 .records,
             vec![(0x5010, PropValue::I32(-333))]
         );
+    }
+
+    #[test]
+    fn signed_zero_extended_round_trips_i16_in_four_bytes() {
+        let descriptor = RecordStreamDescriptor::new(
+            RecordStreamLayout::D212,
+            [(
+                0x5010,
+                RecordValueEncoding::SignedZeroExtended {
+                    width: 4,
+                    signed_width: 2,
+                },
+            )],
+        )
+        .unwrap();
+
+        for (input, expected_bytes, expected_decoded) in [
+            (
+                PropValue::I16(-333),
+                [0x01, 0x00, 0x10, 0x50, 0xb3, 0xfe, 0x00, 0x00],
+                PropValue::I16(-333),
+            ),
+            (
+                PropValue::I16(333),
+                [0x01, 0x00, 0x10, 0x50, 0x4d, 0x01, 0x00, 0x00],
+                PropValue::I16(333),
+            ),
+            (
+                PropValue::I16(0),
+                [0x01, 0x00, 0x10, 0x50, 0x00, 0x00, 0x00, 0x00],
+                PropValue::I16(0),
+            ),
+            (
+                PropValue::I16(i16::MIN),
+                [0x01, 0x00, 0x10, 0x50, 0x00, 0x80, 0x00, 0x00],
+                PropValue::I16(i16::MIN),
+            ),
+            (
+                PropValue::I16(i16::MAX),
+                [0x01, 0x00, 0x10, 0x50, 0xff, 0x7f, 0x00, 0x00],
+                PropValue::I16(i16::MAX),
+            ),
+        ] {
+            let bytes = typed_record_stream(&[(0x5010, input)], &descriptor).unwrap();
+            assert_eq!(bytes, expected_bytes);
+            assert_eq!(
+                parse_typed_record_stream(&bytes, &descriptor)
+                    .unwrap()
+                    .records,
+                vec![(0x5010, expected_decoded)]
+            );
+        }
+    }
+
+    #[test]
+    fn signed_zero_extended_round_trips_i8_in_two_and_four_bytes() {
+        for width in [2u8, 4u8] {
+            let descriptor = RecordStreamDescriptor::new(
+                RecordStreamLayout::new(2, 2, width).unwrap(),
+                [(
+                    0x5010,
+                    RecordValueEncoding::SignedZeroExtended {
+                        width,
+                        signed_width: 1,
+                    },
+                )],
+            )
+            .unwrap();
+            for value in [i8::MIN, -1, 0, 1, i8::MAX] {
+                let bytes =
+                    typed_record_stream(&[(0x5010, PropValue::I8(value))], &descriptor).unwrap();
+                assert_eq!(bytes.len(), 4 + width as usize);
+                assert_eq!(bytes[4], value as u8);
+                assert!(bytes[5..].iter().all(|byte| *byte == 0));
+                assert_eq!(
+                    parse_typed_record_stream(&bytes, &descriptor)
+                        .unwrap()
+                        .records,
+                    vec![(0x5010, PropValue::I8(value))]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn signed_zero_extended_rejects_invalid_width_combinations() {
+        for (width, signed_width) in [(1, 1), (2, 2), (4, 4), (4, 3), (3, 2), (2, 4), (4, 0)] {
+            assert!(
+                matches!(
+                    RecordStreamDescriptor::new(
+                        RecordStreamLayout::D212,
+                        [(
+                            0x5010,
+                            RecordValueEncoding::SignedZeroExtended {
+                                width,
+                                signed_width,
+                            },
+                        )],
+                    ),
+                    Err(RecordStreamError::UnsupportedWidths { .. })
+                ),
+                "expected UnsupportedWidths for width={width} signed_width={signed_width}"
+            );
+        }
+    }
+
+    #[test]
+    fn signed_zero_extended_rejects_out_of_range_encode_values() {
+        let descriptor = RecordStreamDescriptor::new(
+            RecordStreamLayout::D212,
+            [(
+                0x5010,
+                RecordValueEncoding::SignedZeroExtended {
+                    width: 4,
+                    signed_width: 2,
+                },
+            )],
+        )
+        .unwrap();
+
+        for (value, expected) in [
+            (PropValue::I32(40_000), 40_000_i128),
+            (PropValue::I32(-40_000), -40_000_i128),
+            (PropValue::U32(32_768), 32_768_i128),
+        ] {
+            assert!(matches!(
+                typed_record_stream(&[(0x5010, value)], &descriptor),
+                Err(RecordStreamError::SignedOverflow {
+                    code: 0x5010,
+                    value: actual,
+                    width: 2,
+                }) if actual == expected
+            ));
+        }
+
+        assert!(matches!(
+            typed_record_stream(&[(0x5010, PropValue::Str(String::new()))], &descriptor),
+            Err(RecordStreamError::ValueTypeMismatch {
+                code: 0x5010,
+                encoding: RecordValueEncoding::SignedZeroExtended {
+                    width: 4,
+                    signed_width: 2,
+                },
+            })
+        ));
+    }
+
+    #[test]
+    fn signed_zero_extended_rejects_nonzero_upper_padding_bytes() {
+        let descriptor_i16 = RecordStreamDescriptor::new(
+            RecordStreamLayout::D212,
+            [(
+                0x5010,
+                RecordValueEncoding::SignedZeroExtended {
+                    width: 4,
+                    signed_width: 2,
+                },
+            )],
+        )
+        .unwrap();
+        let sign_extended = [0x01, 0x00, 0x10, 0x50, 0xb3, 0xfe, 0xff, 0xff];
+        assert!(matches!(
+            parse_typed_record_stream(&sign_extended, &descriptor_i16),
+            Err(RecordStreamError::InvalidZeroExtension {
+                code: 0x5010,
+                raw: 0xffff_feb3,
+                width: 4,
+                signed_width: 2,
+            })
+        ));
+
+        let descriptor_i8 = RecordStreamDescriptor::new(
+            RecordStreamLayout::new(2, 2, 2).unwrap(),
+            [(
+                0x5010,
+                RecordValueEncoding::SignedZeroExtended {
+                    width: 2,
+                    signed_width: 1,
+                },
+            )],
+        )
+        .unwrap();
+        let sign_extended_i8 = [0x01, 0x00, 0x10, 0x50, 0x80, 0xff];
+        assert!(matches!(
+            parse_typed_record_stream(&sign_extended_i8, &descriptor_i8),
+            Err(RecordStreamError::InvalidZeroExtension {
+                code: 0x5010,
+                raw: 0xff80,
+                width: 2,
+                signed_width: 1,
+            })
+        ));
     }
 
     #[test]

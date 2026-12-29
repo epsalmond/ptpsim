@@ -1319,14 +1319,16 @@ payload:
   members:
     - "0xdf41"
     - code: "0x5010"
-      encoding: { kind: signed, width: 4 }
+      encoding: { kind: signedZeroExtended, width: 4, signedWidth: 2 }
     - code: "0xd22f"
       encoding: { kind: ptpString }
       simulatorValue: ""
 ```
 
 Detailed encodings are the closed forms `{ kind: fixed, width: 1|2|4 }`,
-`{ kind: signed, width: 1|2|4 }`, and `{ kind: ptpString }`.
+`{ kind: signed, width: 1|2|4 }`,
+`{ kind: signedZeroExtended, width: 2|4, signedWidth: 1|2 }` (with
+`signedWidth < width`), and `{ kind: ptpString }`.
 `simulatorValue` is optional for numeric members and must fit the declared
 encoding when present. A nonnumeric member without matching mutable property
 state requires a simulator value so the generic responder does not invent one.
@@ -1338,10 +1340,17 @@ infers two's-complement, sign-extension, or zero-extension from the source
 value type. A producer that owns a signed-to-raw conversion supplies the
 canonical unsigned value. `signed` decodes to the matching signed PTP value and
 encodes negative values as two's-complement at its declared width. A narrower
-signed source value is sign-extended to that width.
+signed source value is sign-extended to that width. `signedZeroExtended`
+encodes a signed integer of `signedWidth` bytes as two's-complement in the low
+`signedWidth` bytes of a `width`-byte little-endian slot with zero upper
+padding bytes. Encoding rejects values outside the `signedWidth`-byte signed
+range, and decoding rejects non-zero upper padding bytes before interpreting
+the low `signedWidth` bytes as `I8` (`signedWidth: 1`) or `I16`
+(`signedWidth: 2`).
 
 The decoder reads records in order. Declared codes consume their payload-local
-encoding, including declared fixed, signed, and PTP-string members. An
+encoding, including declared fixed, signed, signedZeroExtended, and PTP-string
+members. An
 undeclared code triggers a bounded re-frame search over the candidate fixed
 widths (1, 2, and 4 bytes). A candidate walk is accepted only when it consumes
 exactly the declared record count and the complete payload, and the complete
@@ -1366,8 +1375,8 @@ declared width still fails loud rather than falling back or truncating.
 
 The public codec returns a `RecordStreamResult` containing ordered
 `RecordStreamRecord` values and collected decode diagnostics. Each record
-carries its code and lossless `PtpValue`; the current encodings produce `U32`
-or `Str`. A member lookup returns `Option<PtpValue>`, so malformed input is a
+carries its code and lossless `PtpValue`; the current encodings produce `U32`,
+`I8`, `I16`, `I32`, or `Str`. A member lookup returns `Option<PtpValue>`, so malformed input is a
 codec error, an absent member is `None`, numeric zero is `Some(U32(0))`, and an
 empty PTP string is `Some(Str(""))`. Callers inspect diagnostics to distinguish
 a normal absent member from an undeclared fixed-width member that was skipped.
@@ -2076,7 +2085,7 @@ numeric members from that reply:
 `recordMember` is valid only on a `getProp` step whose target property declares
 a `recordStream` payload. `bind` must be non-empty, `member` must be a valid
 16-bit hex code declared in that payload's `members`, and the member's encoding
-must be numeric (`fixed` or `signed`, never `ptpString`). `member` is forbidden
+must be numeric (`fixed`, `signed`, or `signedZeroExtended`, never `ptpString`). `member` is forbidden
 on all other capture sources, and non-`recordMember` captures are forbidden on
 `recordStream` `getProp` steps. At runtime, executors decode the record stream
 from that single reply, update observed member values, and look up `member`

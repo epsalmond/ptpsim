@@ -1302,7 +1302,7 @@ properties:
   # (0x500E=1, no lens, no card, 18 members) and present in Shutter Priority
   # (0x500E=4, lens attached, SD card inserted, 21 members; #670), with
   # negative 0x5010 values zero-extended from 16-bit two's complement (e.g.
-  # -333 as 0x0000FEB3; tracked in #722). Lens/card differences confound the
+  # -333 as 0x0000FEB3, modeled via signedZeroExtended below). Lens/card differences confound the
   # M vs S split, A/P and M-with-lens/Auto-ISO were not tested, and
   # recordStream.members does not yet support conditional member predicates (so
   # 0x5010 stays unconditional below). Entering shooting/video (0xD246=1)
@@ -1326,7 +1326,7 @@ properties:
       members: [{ code: "0x5005", encoding: { kind: fixed, width: 4 } }, "0x5007",
                 { code: "0x500a", encoding: { kind: fixed, width: 4 } },
                 { code: "0x500c", encoding: { kind: fixed, width: 4 } }, "0x500e",
-                { code: "0x5010", encoding: { kind: signed, width: 4 } },
+                { code: "0x5010", encoding: { kind: signedZeroExtended, width: 4, signedWidth: 2 } },
                 { code: "0x5012", encoding: { kind: fixed, width: 4 } },
                 { code: "0xd001", encoding: { kind: fixed, width: 4 } },
                 { code: "0xd018", encoding: { kind: fixed, width: 4 } },
@@ -1449,9 +1449,10 @@ properties:
   # were not tested, and recordStream.members does not yet support conditional
   # member predicates (so 0x5010 remains unconditional in 0xD212.payload).
   # Stepping to -333 produces 0x0000FEB3 (zero-extended 16-bit two's
-  # complement) in the 4-byte 0xD212 slot while direct 0x1015 returns 2-byte
-  # i16 b3fe (tracked in #722). Direct SetDevicePropValue(0x5010) on `app`
-  # returns 0x2001 as a silent refusal. On `wireless-tether` (docPcssFw251),
+  # complement) in the 4-byte 0xD212 slot (modeled via signedZeroExtended in
+  # 0xD212.payload) while direct 0x1015 returns 2-byte i16 b3fe. Direct
+  # SetDevicePropValue(0x5010) on `app` returns 0x2001 as a silent refusal. On
+  # `wireless-tether` (docPcssFw251),
   # direct writes and exact readback (0 -> -1000 -> 0) succeeded in Shutter
   # Priority (0x500E = 4).
   "0x5010":

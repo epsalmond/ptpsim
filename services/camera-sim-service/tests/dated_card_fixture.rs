@@ -289,6 +289,13 @@ fn read_d212_reserved_count(
                 camera_config::RecordValueEncoding::Signed { width } => {
                     protocol_primitives::quirk::RecordValueEncoding::Signed { width }
                 }
+                camera_config::RecordValueEncoding::SignedZeroExtended {
+                    width,
+                    signed_width,
+                } => protocol_primitives::quirk::RecordValueEncoding::SignedZeroExtended {
+                    width,
+                    signed_width,
+                },
                 camera_config::RecordValueEncoding::PtpString => {
                     protocol_primitives::quirk::RecordValueEncoding::PtpString
                 }

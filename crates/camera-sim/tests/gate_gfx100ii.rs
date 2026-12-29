@@ -328,6 +328,13 @@ fn decode_typed_record_stream(b: &[u8]) -> Vec<(u16, PropValue)> {
                 RecordValueEncoding::Signed { width } => {
                     protocol_primitives::quirk::RecordValueEncoding::Signed { width }
                 }
+                RecordValueEncoding::SignedZeroExtended {
+                    width,
+                    signed_width,
+                } => protocol_primitives::quirk::RecordValueEncoding::SignedZeroExtended {
+                    width,
+                    signed_width,
+                },
                 RecordValueEncoding::PtpString => {
                     protocol_primitives::quirk::RecordValueEncoding::PtpString
                 }
@@ -346,6 +353,14 @@ fn decode_record_stream(b: &[u8]) -> Vec<(u16, u32)> {
         .into_iter()
         .filter_map(|(code, value)| match value {
             PropValue::U32(value) => Some((code, value)),
+            PropValue::I8(value) => Some((
+                code,
+                u32::try_from(value).expect("D212 helper requires a nonnegative signed value"),
+            )),
+            PropValue::I16(value) => Some((
+                code,
+                u32::try_from(value).expect("D212 helper requires a nonnegative signed value"),
+            )),
             PropValue::I32(value) => Some((
                 code,
                 u32::try_from(value).expect("D212 helper requires a nonnegative signed value"),
@@ -2217,5 +2232,56 @@ fn gfx100ii_df41_write_returns_not_supported_and_preserves_reserved_queue() {
         response_code(&stills_engine.on_operation(&req(0x1016, 3, vec![0xdf41]), Some(&zero_u32))),
         ptp_core::codes::resp::DEVICE_PROP_NOT_SUPPORTED,
         "SetDevicePropValue(0xDF41) in shooting/stills must return 0x200A",
+    );
+}
+
+#[test]
+fn gfx100ii_d212_encodes_negative_exposure_bias_as_zero_extended_i16() {
+    let mut e = app_live_view();
+
+    // Baseline 0x5010 is 0. Stepping down via 0x902E(0) moves it to -333 (-1/3 EV).
+    assert_eq!(read_u16(&mut e, 20, 0x5010), 0);
+    assert_ok(&e.on_operation(&req(0x902e, 21, vec![0]), None));
+
+    // Direct GetDevicePropValue(0x5010) returns 2-byte i16 -333 (0xFEB3 -> b3 fe).
+    let scalar = data_of(e.on_operation(&req(0x1015, 22, vec![0x5010]), None));
+    assert_eq!(scalar, [0xb3, 0xfe]);
+
+    // 0xD212 carries 0x5010 as a zero-extended i16 inside a 4-byte LE slot:
+    // code 0x5010 (10 50) followed by 0x0000FEB3 (b3 fe 00 00).
+    let d212 = data_of(e.on_operation(&req(0x1015, 23, vec![0xd212]), None));
+    let expected_record = [0x10, 0x50, 0xb3, 0xfe, 0x00, 0x00];
+    assert!(
+        d212.windows(expected_record.len())
+            .any(|window| window == expected_record),
+        "0xD212 must carry exact zero-extended record {expected_record:02x?}"
+    );
+    let decoded = decode_typed_record_stream(&d212);
+    assert_eq!(
+        decoded
+            .iter()
+            .find(|(code, _)| *code == 0x5010)
+            .map(|(_, value)| value),
+        Some(&PropValue::I16(-333))
+    );
+
+    // Stepping up twice via 0x902E(1) returns through 0 to +333 (4d 01 00 00).
+    assert_ok(&e.on_operation(&req(0x902e, 24, vec![1]), None));
+    assert_ok(&e.on_operation(&req(0x902e, 25, vec![1]), None));
+    let d212_pos = data_of(e.on_operation(&req(0x1015, 26, vec![0xd212]), None));
+    let expected_pos = [0x10, 0x50, 0x4d, 0x01, 0x00, 0x00];
+    assert!(
+        d212_pos
+            .windows(expected_pos.len())
+            .any(|window| window == expected_pos),
+        "0xD212 must carry exact positive record {expected_pos:02x?}"
+    );
+    let decoded_pos = decode_typed_record_stream(&d212_pos);
+    assert_eq!(
+        decoded_pos
+            .iter()
+            .find(|(code, _)| *code == 0x5010)
+            .map(|(_, value)| value),
+        Some(&PropValue::I16(333))
     );
 }

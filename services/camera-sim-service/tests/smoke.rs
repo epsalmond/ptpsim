@@ -768,6 +768,13 @@ fn read_reserved_count(s: &mut TcpStream, tid: u32) -> u32 {
                 camera_config::RecordValueEncoding::Signed { width } => {
                     protocol_primitives::quirk::RecordValueEncoding::Signed { width }
                 }
+                camera_config::RecordValueEncoding::SignedZeroExtended {
+                    width,
+                    signed_width,
+                } => protocol_primitives::quirk::RecordValueEncoding::SignedZeroExtended {
+                    width,
+                    signed_width,
+                },
                 camera_config::RecordValueEncoding::PtpString => {
                     protocol_primitives::quirk::RecordValueEncoding::PtpString
                 }
