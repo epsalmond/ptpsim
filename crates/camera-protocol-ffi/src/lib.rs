@@ -4201,9 +4201,9 @@ impl ConfigStore {
             .collect()
     }
 
-    /// Classify an object-format code from the manifest media table (#36) — name,
-    /// vendor, and RAW/movie flags — so the app holds no per-vendor format
-    /// literals. `None` if the format is not in the table.
+    /// Classify an object-format code from the manifest media table (#36, #661):
+    /// name, vendor, category, and RAW/movie flags, so the app holds no
+    /// per-vendor format literals. `None` if the format is not in the table.
     pub fn media_format(&self, code: u16) -> Option<MediaFormatInfo> {
         let media = self.inner.manifest.media.as_ref()?;
         let f = media

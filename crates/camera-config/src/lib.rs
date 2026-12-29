@@ -849,9 +849,8 @@ fn is_scalar_numeric_property(property: &model::Property) -> bool {
         )
 }
 
-/// A mode's `detectConnections` list must sit beside a `detect` predicate and
-/// name declared connections that can be in the mode (MANIFEST_SCHEMA §11.34).
-/// A connection with an empty `modes` list does not restrict its modes.
+/// Each `media.formats` entry must use a hex object-format code and keep
+/// `isRaw` / `isMovie` consistent with `category` (MANIFEST_SCHEMA §11.35).
 fn require_valid_media(manifest: &CameraManifest) -> Result<(), ManifestError> {
     let Some(media) = manifest.media.as_ref() else {
         return Ok(());
@@ -882,6 +881,9 @@ fn require_valid_media(manifest: &CameraManifest) -> Result<(), ManifestError> {
     Ok(())
 }
 
+/// A mode's `detectConnections` list must sit beside a `detect` predicate and
+/// name declared connections that can be in the mode (MANIFEST_SCHEMA §11.34).
+/// A connection with an empty `modes` list does not restrict its modes.
 fn require_valid_mode_detection(manifest: &CameraManifest) -> Result<(), ManifestError> {
     for (path, mode) in &manifest.modes {
         if mode.detect_connections.is_empty() {

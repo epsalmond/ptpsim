@@ -3399,7 +3399,7 @@ fn media_format_table_classifies_objects_through_ffi() {
     // A non-RAW format carries no embedded-JPEG locator.
     assert!(jpeg.embedded_jpeg.is_none());
 
-    // #136: photos-compatibility is data — JPEG/HEIF/RAF/MOV are all full assets the
+    // #136: photos-compatibility is data: JPEG/HEIF/RAF/MOV are all full assets the
     // app may hand to the OS photo library, without its own still/movie tables.
     assert!(jpeg.is_photos_compatible);
     assert!(heif.is_photos_compatible);
