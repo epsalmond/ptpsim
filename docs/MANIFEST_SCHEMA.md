@@ -2877,9 +2877,12 @@ because activity context carries only manifest-selected values. Retry
 transitions before the final failure keep kind `Other`. Step reports are
 unchanged.
 
-**Scope.** Only action initiators declare failure conditions. Mode entries,
-re-establishment exits, and the selected-object preparation projection report
-failures without classification.
+**Scope.** Only action initiators declare failure conditions. Mode entries and
+re-establishment exits report failures without classification. The
+selected-object preparation projection carries any `importObjects` failure
+condition whose `operation` is sent by a `sendOp` step in the projected
+preparation steps; conditions targeting operations outside the preparation
+prefix stay outside the preparation result.
 
 **FFI.** The rules do not cross the FFI as a type. The `Action` and
 `ActionInitiator` records do not carry them. The executor reads them from the

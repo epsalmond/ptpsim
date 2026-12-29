@@ -1226,3 +1226,189 @@ fn transaction_seam_classifies_a_declared_failure_condition() {
     assert_eq!(kind, ExecutorStepFailureKind::Other);
     assert_eq!(context.len(), 3);
 }
+
+#[test]
+fn selected_object_preparation_txn_classifies_only_projected_conditions() {
+    let store = ConfigStore::from_bundle(
+        r#"schema: camera-config/v1
+camera: { manufacturer: Test, model: Txn, firmware: "1" }
+evidence:
+  docTest: { kind: doc, path: "evidence/TEST.md" }
+media:
+  formats:
+    "0x3801": { name: exifJpeg, vendor: standard, category: jpeg, isPhotosCompatible: true }
+properties:
+  "0xd209": { name: autofocusResult, type: u16, access: readWrite }
+  "0xd235": { name: chunkSize, type: u32, access: readOnly }
+  "0xd621": { name: objectHandles, access: readOnly }
+connections:
+  usbTether:
+    kind: usb-passthrough
+    session: { ownership: daemonAttached }
+    events: { delivery: bestEffort }
+    modes: [image-transfer]
+    objectTransfer:
+      strategy: chunked
+      resumePolicy: byteOffset
+      readAction: getObject
+      formats: { "0x3801": confirmed }
+    actions:
+      importObjects:
+        mode: image-transfer
+        initiator:
+          steps:
+            - { sendOp: "0x1015", params: [0xd209], tolerant: true }
+            - getProp: "0xd621"
+              captures: [{ bind: objectHandles, as: ptpU32Array }]
+            - loop:
+                forEach:
+                  in: objectHandles
+                  bind: handle
+                  body:
+                    - { getProp: "0xd209", tolerant: true }
+                    - sendOp: "0x1008"
+                      params: [{ runtime: handle }]
+                      captures:
+                        - { bind: objectReportedSize, as: objectInfoCompressedSize }
+                        - { bind: objectTransferSize, as: objectInfoCompressedSize }
+                    - if:
+                        slot: objectReportedSize
+                        equals: 0xffffffff
+                        then:
+                          - sendOp: "0x9803"
+                            params: [{ runtime: handle }, 0xdc04]
+                            captures: [{ bind: objectTransferSize, as: u64Le }]
+                    - getProp: "0xd235"
+                      captures:
+                        - bind: chunkSize
+                          as: propValue
+                    - loop:
+                        chunk:
+                          total: objectTransferSize
+                          size: { runtime: chunkSize }
+                          offsetBind: offset
+                          lengthBind: length
+                          body:
+                            - sendOp: "0x101b"
+                              params:
+                                - { runtime: handle }
+                                - { runtime: offset, mask: 0xffffffff }
+                                - { runtime: length }
+                                - { runtime: offset, shift: 32 }
+          failureConditions:
+            - operation: "0x1015"
+              whenResponseCodes: ["0x2019"]
+              condition: mediaSlotUnavailable
+              context: { slot: "4" }
+              evidence: [docTest]
+            - operation: "0x1008"
+              whenResponseCodes: ["0x2019"]
+              condition: mediaSlotUnavailable
+              context: { slot: "1" }
+              evidence: [docTest]
+            - operation: "0x101b"
+              whenResponseCodes: ["0x2019"]
+              condition: mediaSlotUnavailable
+              context: { slot: "3" }
+              evidence: [docTest]
+      getObject:
+        mode: image-transfer
+        initiator:
+          params: [handle, offset, length]
+          steps:
+            - sendOp: "0x101b"
+              params:
+                - { runtime: handle }
+                - { runtime: offset, mask: 0xffffffff }
+                - { runtime: length }
+                - { runtime: offset, shift: 32 }
+"#
+        .into(),
+        None,
+    )
+    .expect("selected-object condition store loads");
+
+    let handle = 0x41;
+    let run_with = |responder: UsbResponder| {
+        let transport = Arc::new(ResponderTxnTransport::new(responder, &[60_000]));
+        block_on(run_selected_object_preparation_txn(
+            store.clone(),
+            "usbTether".into(),
+            transport,
+            Arc::new(NullObserver),
+            Arc::new(NullActivities),
+            vec![PtpRuntimeValue {
+                key: "handle".into(),
+                value: handle as u64,
+            }],
+        ))
+        .expect_err("preparation fails")
+    };
+
+    // Projected step condition matches.
+    let PtpExecutorError::StepFailed {
+        step,
+        kind,
+        context,
+        ..
+    } = run_with(
+        UsbResponder::new()
+            .reply_transaction(0x1015, &[0xd209], UsbTxnReply::ok(Some(vec![0, 0])))
+            .reply_transaction(
+                0x1008,
+                &[handle],
+                UsbTxnReply::response(0x2019, vec![], None),
+            ),
+    )
+    else {
+        panic!("expected StepFailed");
+    };
+    assert_eq!(step, "steps[1].sendOp");
+    assert_eq!(kind, ExecutorStepFailureKind::ConditionRejected);
+    let pairs: Vec<(&str, &str)> = context
+        .iter()
+        .map(|entry| (entry.key.as_str(), entry.value.as_str()))
+        .collect();
+    assert_eq!(pairs.len(), 5, "{pairs:?}");
+    assert_eq!(pairs[0], ("operation", "0x1008"));
+    assert_eq!(pairs[1], ("response", "0x2019"));
+    assert_eq!(pairs[2].0, "transactionId");
+    assert_eq!(pairs[3], ("condition", "mediaSlotUnavailable"));
+    assert_eq!(pairs[4], ("slot", "1"));
+
+    // Control: unclassified response on projected step.
+    let PtpExecutorError::StepFailed { kind, context, .. } = run_with(
+        UsbResponder::new()
+            .reply_transaction(0x1015, &[0xd209], UsbTxnReply::ok(Some(vec![0, 0])))
+            .reply_transaction(
+                0x1008,
+                &[handle],
+                UsbTxnReply::response(0x2005, vec![], None),
+            ),
+    ) else {
+        panic!("expected StepFailed");
+    };
+    assert_eq!(kind, ExecutorStepFailureKind::Other);
+    assert_eq!(context.len(), 3);
+
+    // Control: condition bound only to an unprojected preamble `sendOp: "0x1015"`
+    // does not classify the projected `getProp: "0xd235"` step's 0x1015 response.
+    let PtpExecutorError::StepFailed { kind, context, .. } = run_with(
+        UsbResponder::new()
+            .reply_transaction(0x1015, &[0xd209], UsbTxnReply::ok(Some(vec![0, 0])))
+            .reply_transaction(
+                0x1008,
+                &[handle],
+                UsbTxnReply::ok(Some(object_info_payload(0x1234))),
+            )
+            .reply_transaction(
+                0x1015,
+                &[0xd235],
+                UsbTxnReply::response(0x2019, vec![], None),
+            ),
+    ) else {
+        panic!("expected StepFailed");
+    };
+    assert_eq!(kind, ExecutorStepFailureKind::Other);
+    assert_eq!(context.len(), 3);
+}
