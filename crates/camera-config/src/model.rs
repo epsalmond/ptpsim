@@ -997,13 +997,25 @@ pub struct RecordMemberDetail {
 
 /// Wire encoding of one record-stream value. `Fixed` is a raw unsigned
 /// little-endian field. `Signed` is a signed little-endian field whose declared
-/// width controls sign extension. `PtpString` is the standard length-prefixed
-/// UTF-16LE PTP string grammar.
+/// width controls sign extension. `SignedZeroExtended` places a narrower
+/// two's-complement signed value in the low `signed_width` bytes of a `width`-byte
+/// little-endian slot with zero upper padding bytes. `PtpString` is the standard
+/// length-prefixed UTF-16LE PTP string grammar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum RecordValueEncoding {
-    Fixed { width: u8 },
-    Signed { width: u8 },
+    Fixed {
+        width: u8,
+    },
+    Signed {
+        width: u8,
+    },
+    #[serde(rename = "signedZeroExtended")]
+    SignedZeroExtended {
+        width: u8,
+        #[serde(rename = "signedWidth")]
+        signed_width: u8,
+    },
     PtpString,
 }
 

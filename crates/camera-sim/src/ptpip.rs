@@ -819,6 +819,13 @@ impl Ctx<'_> {
                                 camera_config::RecordValueEncoding::Signed { width } => {
                                     RecordValueEncoding::Signed { width }
                                 }
+                                camera_config::RecordValueEncoding::SignedZeroExtended {
+                                    width,
+                                    signed_width,
+                                } => RecordValueEncoding::SignedZeroExtended {
+                                    width,
+                                    signed_width,
+                                },
                                 camera_config::RecordValueEncoding::PtpString => {
                                     RecordValueEncoding::PtpString
                                 }

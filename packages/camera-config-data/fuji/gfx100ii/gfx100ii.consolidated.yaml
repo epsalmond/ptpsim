@@ -10008,8 +10008,9 @@ properties:
       - '0x500e'
       - code: '0x5010'
         encoding:
-          kind: signed
+          kind: signedZeroExtended
           width: 4
+          signedWidth: 2
       - code: '0x5012'
         encoding:
           kind: fixed

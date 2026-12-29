@@ -89,7 +89,10 @@ fn d212_declares_heterogeneous_member_encoding() {
         .expect("exposure-bias payload member");
     assert_eq!(
         exposure_bias.encoding(4),
-        RecordValueEncoding::Signed { width: 4 }
+        RecordValueEncoding::SignedZeroExtended {
+            width: 4,
+            signed_width: 2,
+        }
     );
     assert_eq!(manifest.properties["0xdf00"].ptype.as_deref(), Some("u16"));
     let function_mode_major = payload
@@ -111,6 +114,31 @@ fn record_stream_member_contract_rejects_shape_drift() {
             "encoding: { kind: ptpString }, simulatorValue: \"\"",
             "encoding: { kind: fixed, width: 3 }, simulatorValue: 0",
             "unsupported fixed width 3",
+        ),
+        (
+            "encoding: { kind: signedZeroExtended, width: 4, signedWidth: 2 }",
+            "encoding: { kind: signedZeroExtended, width: 2, signedWidth: 2 }",
+            "unsupported signedZeroExtended widths width=2 signedWidth=2",
+        ),
+        (
+            "encoding: { kind: signedZeroExtended, width: 4, signedWidth: 2 }",
+            "encoding: { kind: signedZeroExtended, width: 4, signedWidth: 3 }",
+            "unsupported signedZeroExtended widths width=4 signedWidth=3",
+        ),
+        (
+            "encoding: { kind: signedZeroExtended, width: 4, signedWidth: 2 }",
+            "encoding: { kind: signedZeroExtended, width: 4, signedWidth: 2 }, simulatorValue: 40000",
+            "simulatorValue 40000 does not fit signedWidth 2",
+        ),
+        (
+            "encoding: { kind: signedZeroExtended, width: 4, signedWidth: 2 }",
+            "encoding: { kind: signedZeroExtended, width: 4, signedWidth: 2 }, simulatorValue: -40000",
+            "simulatorValue -40000 does not fit signedWidth 2",
+        ),
+        (
+            "encoding: { kind: signedZeroExtended, width: 4, signedWidth: 2 }",
+            "encoding: { kind: signedZeroExtended, width: 4, signedWidth: 2 }, simulatorValue: \"bad\"",
+            "simulatorValue must be numeric for a signedZeroExtended encoding",
         ),
         (
             "encoding: { kind: ptpString }, simulatorValue: \"\"",

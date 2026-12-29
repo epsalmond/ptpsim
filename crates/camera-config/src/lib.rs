@@ -1307,6 +1307,38 @@ fn require_valid_payload(
                     }
                 }
             }
+            RecordValueEncoding::SignedZeroExtended {
+                width,
+                signed_width,
+            } => {
+                if !matches!(width, 2 | 4)
+                    || !matches!(signed_width, 1 | 2)
+                    || signed_width >= width
+                {
+                    return Err(ManifestError::Contract(format!(
+                        "{member_path} uses unsupported signedZeroExtended widths width={width} signedWidth={signed_width}"
+                    )));
+                }
+                if let Some(value) = simulator_value {
+                    let value = match value {
+                        RecordValueLiteral::Unsigned(value) => i64::from(*value),
+                        RecordValueLiteral::Signed(value) => i64::from(*value),
+                        RecordValueLiteral::String(_) => {
+                            return Err(ManifestError::Contract(format!(
+                                "{member_path}.simulatorValue must be numeric for a signedZeroExtended encoding"
+                            )));
+                        }
+                    };
+                    let bits = u32::from(signed_width) * 8;
+                    let min = -(1_i64 << (bits - 1));
+                    let max = (1_i64 << (bits - 1)) - 1;
+                    if !(min..=max).contains(&value) {
+                        return Err(ManifestError::Contract(format!(
+                            "{member_path}.simulatorValue {value} does not fit signedWidth {signed_width}"
+                        )));
+                    }
+                }
+            }
             RecordValueEncoding::PtpString => {
                 if simulator_value
                     .is_some_and(|value| !matches!(value, RecordValueLiteral::String(_)))

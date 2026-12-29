@@ -1737,6 +1737,7 @@ enum RecordStreamDiagnostic
 enum RecordValueEncodingInfo
   case Fixed(width: u8)
   case Signed(width: u8)
+  case SignedZeroExtended(width: u8, signed_width: u8)
   case PtpString
 
 enum ResolvedValue

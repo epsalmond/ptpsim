@@ -811,6 +811,13 @@ fn record_stream_descriptor(
             let encoding = match member.encoding {
                 RecordValueEncodingInfo::Fixed { width } => RecordValueEncoding::Fixed { width },
                 RecordValueEncodingInfo::Signed { width } => RecordValueEncoding::Signed { width },
+                RecordValueEncodingInfo::SignedZeroExtended {
+                    width,
+                    signed_width,
+                } => RecordValueEncoding::SignedZeroExtended {
+                    width,
+                    signed_width,
+                },
                 RecordValueEncodingInfo::PtpString => RecordValueEncoding::PtpString,
             };
             (member.code, encoding)
@@ -1312,6 +1319,7 @@ pub struct RecordMemberInfo {
 pub enum RecordValueEncodingInfo {
     Fixed { width: u8 },
     Signed { width: u8 },
+    SignedZeroExtended { width: u8, signed_width: u8 },
     PtpString,
 }
 
@@ -1636,6 +1644,13 @@ impl From<&cc::Payload> for PayloadInfo {
                             cc::RecordValueEncoding::Signed { width } => {
                                 RecordValueEncodingInfo::Signed { width }
                             }
+                            cc::RecordValueEncoding::SignedZeroExtended {
+                                width,
+                                signed_width,
+                            } => RecordValueEncodingInfo::SignedZeroExtended {
+                                width,
+                                signed_width,
+                            },
                             cc::RecordValueEncoding::PtpString => {
                                 RecordValueEncodingInfo::PtpString
                             }

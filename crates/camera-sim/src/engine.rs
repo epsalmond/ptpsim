@@ -2956,6 +2956,13 @@ impl Engine {
                     camera_config::RecordValueEncoding::Signed { width } => {
                         RecordValueEncoding::Signed { width }
                     }
+                    camera_config::RecordValueEncoding::SignedZeroExtended {
+                        width,
+                        signed_width,
+                    } => RecordValueEncoding::SignedZeroExtended {
+                        width,
+                        signed_width,
+                    },
                     camera_config::RecordValueEncoding::PtpString => RecordValueEncoding::PtpString,
                 };
                 Some((code, encoding))
@@ -2977,6 +2984,13 @@ impl Engine {
                     camera_config::RecordValueEncoding::Signed { width } => {
                         RecordValueEncoding::Signed { width }
                     }
+                    camera_config::RecordValueEncoding::SignedZeroExtended {
+                        width,
+                        signed_width,
+                    } => RecordValueEncoding::SignedZeroExtended {
+                        width,
+                        signed_width,
+                    },
                     camera_config::RecordValueEncoding::PtpString => RecordValueEncoding::PtpString,
                 };
                 let value = self
@@ -3439,8 +3453,15 @@ fn value_to_i64(v: &PropValue) -> Option<i64> {
 fn record_value_zero(encoding: protocol_primitives::quirk::RecordValueEncoding) -> PropValue {
     match encoding {
         protocol_primitives::quirk::RecordValueEncoding::Fixed { .. } => PropValue::U32(0),
-        protocol_primitives::quirk::RecordValueEncoding::Signed { width: 1 } => PropValue::I8(0),
-        protocol_primitives::quirk::RecordValueEncoding::Signed { width: 2 } => PropValue::I16(0),
+        protocol_primitives::quirk::RecordValueEncoding::Signed { width: 1 }
+        | protocol_primitives::quirk::RecordValueEncoding::SignedZeroExtended {
+            signed_width: 1,
+            ..
+        } => PropValue::I8(0),
+        protocol_primitives::quirk::RecordValueEncoding::Signed { width: 2 }
+        | protocol_primitives::quirk::RecordValueEncoding::SignedZeroExtended { .. } => {
+            PropValue::I16(0)
+        }
         protocol_primitives::quirk::RecordValueEncoding::Signed { .. } => PropValue::I32(0),
         protocol_primitives::quirk::RecordValueEncoding::PtpString => PropValue::Str(String::new()),
     }
