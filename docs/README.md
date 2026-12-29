@@ -17,6 +17,7 @@ index is a navigational summary of it.
 | [`CAPABILITY_VERIFICATION.md`](CAPABILITY_VERIFICATION.md) | Candidate property probes and scoped unverified results | Preparing static candidates for simulator or camera qualification |
 | [`USB_INVENTORY.md`](USB_INVENTORY.md) | Native raw USB DeviceInfo inventory through camera-initiator | Selecting an explicit USB device or validating inventory behavior |
 | [`REAL_CAMERA_PTPIP.md`](REAL_CAMERA_PTPIP.md) | Operating `camera-initiator`, the headless real-camera PTP/IP probe lane | Driving a real camera, capturing traces, or debugging manifests against hardware |
+| [`PCSS_PROBE_WORKFLOW.md`](PCSS_PROBE_WORKFLOW.md) | Hybrid script and agent workflow for PCSS camera characterization with `scripts/pcss-probe-kit.py` | Running PCSS census diffs, write sweeps, capture matrices, visual sheets, or promoting public-safe evidence |
 | [`NIKON_LSS.md`](NIKON_LSS.md) | Spec of the sans-I/O Nikon LSS authentication primitive in `protocol-primitives`, with clean-room provenance | Nikon BLE authentication / LSS crypto work; verifying the clean-room boundary |
 | [`ANDROID_INTEGRATION.md`](ANDROID_INTEGRATION.md) | Consuming the published `CameraProtocolFFI` `.aar` from a Kotlin app: release contents, ABIs, Gradle wiring | Integrating or updating the Android bindings; Android packaging/ABI issues |
 | [`SPM_INTEGRATION.md`](SPM_INTEGRATION.md) | Consuming a pinned, promoted `CameraProtocolFFI.xcframework` via SPM or direct vendoring | Adding or updating an iOS/macOS consumer's dependency |
