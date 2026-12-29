@@ -1159,28 +1159,103 @@ pub struct Media {
     pub extra: BTreeMap<String, serde_yaml::Value>,
 }
 
+/// High-level media format category for a `media.formats` catalog entry (#661).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaFormatCategory {
+    Raw,
+    Heif,
+    Jpeg,
+    Movie,
+    Other,
+}
+
+impl MediaFormatCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Heif => "heif",
+            Self::Jpeg => "jpeg",
+            Self::Movie => "movie",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMediaFormat {
+    name: String,
+    #[serde(default)]
+    vendor: Option<String>,
+    category: MediaFormatCategory,
+    #[serde(default)]
+    is_raw: Option<bool>,
+    #[serde(default)]
+    is_movie: Option<bool>,
+    #[serde(default)]
+    is_photos_compatible: bool,
+    #[serde(default)]
+    embedded_jpeg: Option<EmbeddedJpeg>,
+}
+
 /// One object-format catalog row (#36): a PTP/vendor format code's name and
 /// classification, plus an optional embedded-JPEG locator (#101) for RAW formats.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", try_from = "RawMediaFormat")]
 pub struct MediaFormat {
     pub name: String,
-    #[serde(default)]
     pub vendor: Option<String>,
-    #[serde(default)]
+    pub category: MediaFormatCategory,
     pub is_raw: bool,
-    #[serde(default)]
     pub is_movie: bool,
     /// Whether this object format can be handed to the OS photo library (#136):
     /// full stills (JPEG/HEIF/RAW) and movies, but not non-image PTP objects
     /// (associations, scripts). The app checks this instead of its own
     /// still/movie format tables.
-    #[serde(default)]
     pub is_photos_compatible: bool,
     /// Where this RAW format's embedded full-size JPEG lives (#101). Absent for
     /// non-RAW formats and RAWs that don't embed a JPEG.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub embedded_jpeg: Option<EmbeddedJpeg>,
+}
+
+impl TryFrom<RawMediaFormat> for MediaFormat {
+    type Error = String;
+
+    fn try_from(raw: RawMediaFormat) -> Result<Self, Self::Error> {
+        let expected_raw = raw.category == MediaFormatCategory::Raw;
+        if let Some(is_raw) = raw.is_raw {
+            if is_raw != expected_raw {
+                return Err(format!(
+                    "media format '{}' has category '{}' which contradicts isRaw: {}",
+                    raw.name,
+                    raw.category.as_str(),
+                    is_raw
+                ));
+            }
+        }
+        let expected_movie = raw.category == MediaFormatCategory::Movie;
+        if let Some(is_movie) = raw.is_movie {
+            if is_movie != expected_movie {
+                return Err(format!(
+                    "media format '{}' has category '{}' which contradicts isMovie: {}",
+                    raw.name,
+                    raw.category.as_str(),
+                    is_movie
+                ));
+            }
+        }
+        Ok(Self {
+            name: raw.name,
+            vendor: raw.vendor,
+            category: raw.category,
+            is_raw: expected_raw,
+            is_movie: expected_movie,
+            is_photos_compatible: raw.is_photos_compatible,
+            embedded_jpeg: raw.embedded_jpeg,
+        })
+    }
 }
 
 /// Byte order for reading a container's multi-byte header fields. RAW containers
@@ -3286,6 +3361,81 @@ mod tests {
             retired.extra.get("wirelessTransferCeiling"),
             Some(&serde_yaml::Value::from(0xffff_ffff_u64))
         );
+    }
+
+    #[test]
+    fn media_format_category_parses_derives_flags_and_rejects_contradictions() {
+        let raw_only: MediaFormat =
+            serde_yaml::from_str("name: raf\ncategory: raw\nisPhotosCompatible: true\n").unwrap();
+        assert_eq!(raw_only.category, MediaFormatCategory::Raw);
+        assert!(raw_only.is_raw);
+        assert!(!raw_only.is_movie);
+
+        let movie_only: MediaFormat = serde_yaml::from_str("name: mov\ncategory: movie\n").unwrap();
+        assert_eq!(movie_only.category, MediaFormatCategory::Movie);
+        assert!(!movie_only.is_raw);
+        assert!(movie_only.is_movie);
+
+        let heif: MediaFormat =
+            serde_yaml::from_str("name: heif\nvendor: fuji\ncategory: heif\n").unwrap();
+        assert_eq!(heif.category, MediaFormatCategory::Heif);
+        assert!(!heif.is_raw);
+        assert!(!heif.is_movie);
+
+        let jpeg: MediaFormat = serde_yaml::from_str(
+            "name: exifJpeg\nvendor: standard\ncategory: jpeg\nisPhotosCompatible: true\n",
+        )
+        .unwrap();
+        assert_eq!(jpeg.category, MediaFormatCategory::Jpeg);
+        assert!(!jpeg.is_raw);
+        assert!(!jpeg.is_movie);
+
+        let other: MediaFormat = serde_yaml::from_str("name: script\ncategory: other\n").unwrap();
+        assert_eq!(other.category, MediaFormatCategory::Other);
+        assert!(!other.is_raw);
+        assert!(!other.is_movie);
+
+        // Round-trip serialization preserves category and derived flags.
+        let yaml = serde_yaml::to_string(&raw_only).unwrap();
+        assert!(yaml.contains("category: raw"), "got: {yaml}");
+        let round_trip: MediaFormat = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(round_trip, raw_only);
+
+        // Missing category is rejected.
+        let missing_err = serde_yaml::from_str::<MediaFormat>("name: exifJpeg\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing_err.contains("missing field `category`"),
+            "got: {missing_err}"
+        );
+
+        // Unknown category is rejected.
+        let unknown_err = serde_yaml::from_str::<MediaFormat>("name: png\ncategory: png\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unknown_err.contains("unknown variant `png`"),
+            "got: {unknown_err}"
+        );
+
+        // Contradictions between category and isRaw / isMovie are rejected.
+        for bad in [
+            "name: raf\ncategory: raw\nisRaw: false\n",
+            "name: raf\ncategory: raw\nisMovie: true\n",
+            "name: mov\ncategory: movie\nisMovie: false\n",
+            "name: mov\ncategory: movie\nisRaw: true\n",
+            "name: jpeg\ncategory: jpeg\nisRaw: true\n",
+            "name: heif\ncategory: heif\nisMovie: true\n",
+        ] {
+            let err = serde_yaml::from_str::<MediaFormat>(bad)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("contradicts"),
+                "expected contradiction error for {bad:?}, got: {err}"
+            );
+        }
     }
 
     // A body manifest exercising the 2b vocabulary against the one body we own.

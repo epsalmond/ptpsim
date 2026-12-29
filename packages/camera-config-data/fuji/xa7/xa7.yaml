@@ -292,7 +292,7 @@ operations:
 
 media:
   formats:
-    "0x3801": { name: exifJpeg, vendor: standard, isPhotosCompatible: true }
+    "0x3801": { name: exifJpeg, vendor: standard, category: jpeg, isPhotosCompatible: true }
 
 properties:
   "0xd212":

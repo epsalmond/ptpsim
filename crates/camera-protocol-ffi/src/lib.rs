@@ -1547,9 +1547,31 @@ pub enum StructuredTextScalar {
     SignedInteger,
 }
 
+/// High-level format category for a manifest `media.formats` entry (#661).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MediaFormatCategory {
+    Raw,
+    Heif,
+    Jpeg,
+    Movie,
+    Other,
+}
+
+impl From<cc::MediaFormatCategory> for MediaFormatCategory {
+    fn from(category: cc::MediaFormatCategory) -> Self {
+        match category {
+            cc::MediaFormatCategory::Raw => Self::Raw,
+            cc::MediaFormatCategory::Heif => Self::Heif,
+            cc::MediaFormatCategory::Jpeg => Self::Jpeg,
+            cc::MediaFormatCategory::Movie => Self::Movie,
+            cc::MediaFormatCategory::Other => Self::Other,
+        }
+    }
+}
+
 /// An object-format classification from the manifest media table (#36): the
-/// PTP/vendor format code's name, vendor, and RAW/movie flags — so the app
-/// holds no per-vendor format literals.
+/// PTP/vendor format code's name, vendor, category, and RAW/movie flags, so
+/// the app holds no per-vendor format literals.
 #[derive(uniffi::Record)]
 pub struct MediaFormatInfo {
     pub code: u16,
@@ -1562,6 +1584,8 @@ pub struct MediaFormatInfo {
     /// Where this RAW format's embedded full-size JPEG lives (#101), so the app
     /// can pull it with GetPartialObject. `None` for non-RAW / no embedded JPEG.
     pub embedded_jpeg: Option<EmbeddedJpegInfo>,
+    /// High-level format category for this object format (#661).
+    pub category: MediaFormatCategory,
 }
 
 /// Embedded-JPEG locator surfaced to the app (#101): verify `magic` at offset 0,
@@ -4200,6 +4224,7 @@ impl ConfigStore {
                 length_at: e.length_at,
                 big_endian: matches!(e.endian, cc::model::Endian::Big),
             }),
+            category: f.category.into(),
         })
     }
 

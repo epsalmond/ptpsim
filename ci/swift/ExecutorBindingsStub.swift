@@ -149,3 +149,16 @@ func descriptorUnsupportedBindingShape(_ store: ConfigStore, mode: String?) -> B
         observed: [PropObservation(code: 0x500e, value: 1)]
     )
 }
+
+func mediaFormatCategoryBindingShape(_ store: ConfigStore, code: UInt16) -> String? {
+    guard let info: MediaFormatInfo = store.mediaFormat(code: code) else {
+        return nil
+    }
+    switch info.category {
+    case .raw: return "raw"
+    case .heif: return "heif"
+    case .jpeg: return "jpeg"
+    case .movie: return "movie"
+    case .other: return "other"
+    }
+}

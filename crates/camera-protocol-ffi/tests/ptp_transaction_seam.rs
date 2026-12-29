@@ -67,7 +67,7 @@ fn selected_object_store(preparation_prefix: &str) -> Arc<ConfigStore> {
 camera: {{ manufacturer: Test, model: Txn, firmware: "1" }}
 media:
   formats:
-    "0x3801": {{ name: exifJpeg, vendor: standard, isPhotosCompatible: true }}
+    "0x3801": {{ name: exifJpeg, vendor: standard, category: jpeg, isPhotosCompatible: true }}
 properties:
   "0xd209": {{ name: autofocusResult, type: u16, access: readWrite }}
   "0xd226": {{ name: imageImportFilter, type: u16, access: readWrite }}

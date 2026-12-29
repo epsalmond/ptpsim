@@ -344,6 +344,7 @@ record MediaFormatInfo
   field is_movie: bool
   field is_photos_compatible: bool
   field embedded_jpeg: Option<EmbeddedJpegInfo>
+  field category: MediaFormatCategory
 
 record ModeEntryPlan
   field to: String
@@ -1380,6 +1381,13 @@ enum LifecyclePtpSessionState
 enum LiveViewDeliveryKind
   case Stream
   case Poll
+
+enum MediaFormatCategory
+  case Raw
+  case Heif
+  case Jpeg
+  case Movie
+  case Other
 
 enum ModeEntryExecution
   case Ptp(steps: Vec<EntryStep>)

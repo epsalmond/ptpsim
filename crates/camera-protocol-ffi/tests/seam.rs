@@ -3369,6 +3369,7 @@ fn media_format_table_classifies_objects_through_ffi() {
     let raf = s.media_format(0xb103).expect("RAF in the format table");
     assert_eq!(raf.name, "raf");
     assert_eq!(raf.vendor.as_deref(), Some("fuji"));
+    assert_eq!(raf.category, MediaFormatCategory::Raw);
     assert!(raf.is_raw && !raf.is_movie);
     // #101: the embedded-JPEG locator reaches the app through the FFI, so it can
     // GetPartialObject the embedded JPG (magic + big-endian offset/length @ 0x54/0x58).
@@ -3381,24 +3382,91 @@ fn media_format_table_classifies_objects_through_ffi() {
     assert_eq!(ej.length_at, 0x58);
     assert!(ej.big_endian, "RAF header fields are big-endian");
 
+    let heif = s.media_format(0xb105).expect("HEIF in the format table");
+    assert_eq!(heif.name, "heif");
+    assert_eq!(heif.vendor.as_deref(), Some("fuji"));
+    assert_eq!(heif.category, MediaFormatCategory::Heif);
+    assert!(!heif.is_raw && !heif.is_movie);
+    assert!(heif.embedded_jpeg.is_none());
+
     let mov = s.media_format(0x300d).expect("MOV in the table");
+    assert_eq!(mov.category, MediaFormatCategory::Movie);
     assert!(mov.is_movie && !mov.is_raw);
 
     let jpeg = s.media_format(0x3801).expect("JPEG in the table");
+    assert_eq!(jpeg.category, MediaFormatCategory::Jpeg);
     assert!(!jpeg.is_raw && !jpeg.is_movie);
     // A non-RAW format carries no embedded-JPEG locator.
     assert!(jpeg.embedded_jpeg.is_none());
 
-    // #136: photos-compatibility is data — JPEG/RAF/MOV are all full assets the
+    // #136: photos-compatibility is data — JPEG/HEIF/RAF/MOV are all full assets the
     // app may hand to the OS photo library, without its own still/movie tables.
     assert!(jpeg.is_photos_compatible);
+    assert!(heif.is_photos_compatible);
     assert!(raf.is_photos_compatible);
     assert!(mov.is_photos_compatible);
     // The reported-size sentinel is data, not a hardcoded 0xFFFFFFFF in Swift.
     assert_eq!(s.object_info_size_sentinel(), Some(0xffff_ffff));
 
-    // An unknown / unlisted format code → None.
+    // An unknown / unlisted format code -> None.
     assert!(s.media_format(0x9999).is_none());
+}
+
+#[test]
+fn media_format_categories_cover_other_bundled_manifests_and_other_variant() {
+    let xa7 = ConfigStore::from_bundle(data("fuji/xa7/xa7.yaml"), Some(data("fuji/fuji.yaml")))
+        .expect("xa7 bundle loads");
+    let jpeg = xa7.media_format(0x3801).expect("X-A7 JPEG in table");
+    assert_eq!(jpeg.category, MediaFormatCategory::Jpeg);
+    assert!(!jpeg.is_raw && !jpeg.is_movie);
+
+    let consolidated = ConfigStore::from_bundle(
+        data("fuji/gfx100ii/gfx100ii.consolidated.yaml"),
+        Some(data("fuji/fuji.yaml")),
+    )
+    .expect("consolidated bundle loads");
+    assert_eq!(
+        consolidated.media_format(0x3801).unwrap().category,
+        MediaFormatCategory::Jpeg
+    );
+    assert_eq!(
+        consolidated.media_format(0xb103).unwrap().category,
+        MediaFormatCategory::Raw
+    );
+    assert_eq!(
+        consolidated.media_format(0xb105).unwrap().category,
+        MediaFormatCategory::Heif
+    );
+    assert_eq!(
+        consolidated.media_format(0x300d).unwrap().category,
+        MediaFormatCategory::Movie
+    );
+
+    let synthetic = ConfigStore::from_bundle(
+        r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: Test, firmware: "1" }
+media:
+  formats:
+    "0x3001": { name: association, vendor: standard, category: other }
+    "0xb103": { name: rawOnly, vendor: test, category: raw }
+    "0x300d": { name: movieOnly, vendor: standard, category: movie }
+"#
+        .to_string(),
+        None,
+    )
+    .expect("synthetic bundle loads");
+    let other = synthetic.media_format(0x3001).expect("other format");
+    assert_eq!(other.category, MediaFormatCategory::Other);
+    assert!(!other.is_raw && !other.is_movie);
+
+    let raw_only = synthetic.media_format(0xb103).expect("raw format");
+    assert_eq!(raw_only.category, MediaFormatCategory::Raw);
+    assert!(raw_only.is_raw && !raw_only.is_movie);
+
+    let movie_only = synthetic.media_format(0x300d).expect("movie format");
+    assert_eq!(movie_only.category, MediaFormatCategory::Movie);
+    assert!(movie_only.is_movie && !movie_only.is_raw);
 }
 
 #[test]
