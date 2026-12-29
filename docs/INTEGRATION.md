@@ -478,6 +478,60 @@ response, because both run the same page-selection step that the camera refuses.
 manifest descriptor enumeration and wraps the final value to the first. Existing
 property reads return the new value on the active session.
 
+### Opt-in dated card fixture
+
+Ordinary runs serve the static files scanned from `--media-root` and keep PCSS
+queue policies unchanged. To exercise live-view still capture and later
+image-transfer reconciliation without replacing catalog or `ObjectInfo` replies
+through `/faults`, opt into the deterministic dated card fixture with
+`--dated-card-fixture`, `--dated-card-config <file>` (schema
+`ptpsim-dated-card-fixture/v1`, example at
+`packages/fixtures/dated-card/burst-and-delayed.yaml`), or
+`PUT /control/dated-card`.
+
+When enabled, the card starts with a deterministic pre-shoot catalog of numbered
+JPEG and RAW pairs (`DSCF0001.JPG`, `DSCF0001.RAF`, `DSCF0002.JPG`,
+`DSCF0002.RAF` by default) under a stable `storage_id` (`0x00010001`) and
+`cardId`. Each file supplies a decodable PTP `capture_date`
+(`YYYYMMDDTHHMMSS`), exact file size, embedded preview thumbnail via `GetThumb`,
+and stable deterministic source bytes via `GetObject` and `GetPartialObject`.
+Each completed still release appends the next numbered JPEG and RAW sibling and
+keeps the card, its identity, and existing handles intact across mode changes
+and reconnections. Failed releases (for example a faulted or out-of-mode
+`InitiateCapture` or failed postview read) and cancelled releases (for example
+`TerminateOpenCapture`, `CloseSession`, or disconnect before postview read) do
+not create photos or advance the shutter plan.
+
+Each entry in `shutters` configures one subsequent successful still release:
+
+- `timestampDeltaSecs`: seconds added to the previous capture timestamp. Omit to
+  use `captureIntervalSecs`, or set `0` to place two adjacent captures in the
+  same second.
+- `files`: `"pair"` (default, numbered JPEG and RAW sibling), `"jpegOnly"`
+  (numbered JPEG without its RAW sibling), or `"missing"` (shutter succeeds on
+  the wire without adding card files).
+- `delayEnumerations`: number of catalog handle enumerations (`GetObjectHandles`
+  or computed `objectHandles` reads such as `0xd621`) that keep the capture
+  hidden before exposing it. `POST /control/dated-card/reveal` exposes pending
+  delayed files immediately.
+
+Reset or disable the scenario through the control endpoint or `camera-simctl`:
+
+- `POST /control/dated-card/reset` (or `camera-simctl dated-card reset`)
+  restores the configured pre-shoot catalog, handles, and shutter plan cursor
+  without restarting the service.
+- `PUT /control/dated-card` (or `camera-simctl dated-card set --config ...`)
+  loads a fresh configuration and resets the card to its baseline.
+- `DELETE /control/dated-card` (or `camera-simctl dated-card clear`) disables
+  the fixture and restores the ordinary file-backed scan of `--media-root`.
+- `GET /control/dated-card` (or `camera-simctl dated-card get`) reports the
+  current `cardId`, `storageId`, visible and pending counts, completed capture
+  count, and active configuration.
+
+The dated card fixture is incompatible with PCSS transfer queues
+(`--pcss-shutter-enqueue-count > 0`, `--pcss-reusable-queue`, or a `pcssKnock`
+connection).
+
 `PUT /control/event-delivery` selects simulator event fidelity. The default
 `{"mode":"complete"}` forwards every event. `{"mode":"batched","size":5}`
 holds five events and forwards them together. `{"mode":"dropFraction",

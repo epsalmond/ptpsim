@@ -1,0 +1,12 @@
+schema: ptpsim-dated-card-fixture/v1
+cardId: dated-card-burst-delayed
+storageId: "0x00010001"
+baselinePairs: 2
+firstNumber: 1
+startCaptureDate: "20260518T114900"
+captureIntervalSecs: 5
+shutters:
+  - {}
+  - timestampDeltaSecs: 0
+  - files: missing
+  - delayEnumerations: 1
