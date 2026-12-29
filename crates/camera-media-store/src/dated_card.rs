@@ -253,8 +253,6 @@ impl DatedCardState {
             .get(self.shutter_cursor)
             .cloned()
             .unwrap_or_default();
-        self.shutter_cursor = self.shutter_cursor.saturating_add(1);
-        self.captures_completed = self.captures_completed.saturating_add(1);
 
         let ts = match self.last_timestamp {
             Some(prev) => {
@@ -273,26 +271,88 @@ impl DatedCardState {
         };
         let capture_date = format_ptp_datetime(ts)?;
         let exif_datetime = format_exif_datetime(ts)?;
-        self.last_timestamp = Some(ts);
 
-        let created_handles = match plan.files {
+        // Prepare all entries and validate numbering before mutating any state.
+        let mut next_number = self.next_number;
+        let mut next_handle = self.next_handle;
+        let new_entries = match plan.files {
             DatedCardShutterFiles::Missing => Vec::new(),
             DatedCardShutterFiles::JpegOnly => {
-                let handle = self.insert_jpeg_only(
-                    by_handle,
+                let shot_number = check_file_number(next_number)?;
+                next_number += 1;
+                let entry = self.build_object_entry(
+                    next_handle,
+                    shot_number,
+                    "JPG",
+                    format::EXIF_JPEG,
                     &capture_date,
-                    &exif_datetime,
                     plan.delay_enumerations,
-                )?;
-                vec![handle]
+                    build_dated_jpeg(
+                        &self.config.card_id,
+                        &format!("DSCF{shot_number:04}.JPG"),
+                        &capture_date,
+                        &exif_datetime,
+                        shot_number,
+                    ),
+                );
+                next_handle = next_handle
+                    .checked_add(1)
+                    .ok_or_else(|| "dated card object handle overflow".to_string())?;
+                vec![entry]
             }
-            DatedCardShutterFiles::Pair => self.insert_pair(
-                by_handle,
-                &capture_date,
-                &exif_datetime,
-                plan.delay_enumerations,
-            )?,
+            DatedCardShutterFiles::Pair => {
+                let shot_number = check_file_number(next_number)?;
+                next_number += 1;
+                let jpg_handle = next_handle;
+                let raf_handle = jpg_handle
+                    .checked_add(1)
+                    .ok_or_else(|| "dated card object handle overflow".to_string())?;
+                next_handle = raf_handle
+                    .checked_add(1)
+                    .ok_or_else(|| "dated card object handle overflow".to_string())?;
+                let jpg_entry = self.build_object_entry(
+                    jpg_handle,
+                    shot_number,
+                    "JPG",
+                    format::EXIF_JPEG,
+                    &capture_date,
+                    plan.delay_enumerations,
+                    build_dated_jpeg(
+                        &self.config.card_id,
+                        &format!("DSCF{shot_number:04}.JPG"),
+                        &capture_date,
+                        &exif_datetime,
+                        shot_number,
+                    ),
+                );
+                let raf_entry = self.build_object_entry(
+                    raf_handle,
+                    shot_number,
+                    "RAF",
+                    fmt::RAF,
+                    &capture_date,
+                    plan.delay_enumerations,
+                    build_dated_raf(
+                        &self.config.card_id,
+                        &format!("DSCF{shot_number:04}.RAF"),
+                        &capture_date,
+                        &exif_datetime,
+                        shot_number,
+                    ),
+                );
+                vec![jpg_entry, raf_entry]
+            }
         };
+
+        let created_handles: Vec<ObjectHandle> = new_entries.iter().map(|e| e.handle).collect();
+        self.shutter_cursor = self.shutter_cursor.saturating_add(1);
+        self.captures_completed = self.captures_completed.saturating_add(1);
+        self.last_timestamp = Some(ts);
+        self.next_number = next_number;
+        self.next_handle = next_handle;
+        for entry in new_entries {
+            by_handle.insert(entry.handle, entry);
+        }
 
         Ok(DatedCaptureOutcome {
             delayed: !created_handles.is_empty() && plan.delay_enumerations > 0,
@@ -331,9 +391,16 @@ impl DatedCardState {
         exif_datetime: &str,
         hidden_enumerations: u32,
     ) -> Result<Vec<ObjectHandle>, String> {
-        let shot_number = self.allocate_file_number()?;
-        let jpg_handle = self.insert_object(
-            by_handle,
+        let shot_number = check_file_number(self.next_number)?;
+        let jpg_handle = self.next_handle;
+        let raf_handle = jpg_handle
+            .checked_add(1)
+            .ok_or_else(|| "dated card object handle overflow".to_string())?;
+        let next_handle = raf_handle
+            .checked_add(1)
+            .ok_or_else(|| "dated card object handle overflow".to_string())?;
+        let jpg = self.build_object_entry(
+            jpg_handle,
             shot_number,
             "JPG",
             format::EXIF_JPEG,
@@ -347,8 +414,8 @@ impl DatedCardState {
                 shot_number,
             ),
         );
-        let raf_handle = self.insert_object(
-            by_handle,
+        let raf = self.build_object_entry(
+            raf_handle,
             shot_number,
             "RAF",
             fmt::RAF,
@@ -362,78 +429,49 @@ impl DatedCardState {
                 shot_number,
             ),
         );
+        self.next_number += 1;
+        self.next_handle = next_handle;
+        by_handle.insert(jpg.handle, jpg);
+        by_handle.insert(raf.handle, raf);
         Ok(vec![jpg_handle, raf_handle])
     }
 
-    fn insert_jpeg_only(
-        &mut self,
-        by_handle: &mut BTreeMap<ObjectHandle, Entry>,
-        capture_date: &str,
-        exif_datetime: &str,
-        hidden_enumerations: u32,
-    ) -> Result<ObjectHandle, String> {
-        let shot_number = self.allocate_file_number()?;
-        Ok(self.insert_object(
-            by_handle,
-            shot_number,
-            "JPG",
-            format::EXIF_JPEG,
-            capture_date,
-            hidden_enumerations,
-            build_dated_jpeg(
-                &self.config.card_id,
-                &format!("DSCF{shot_number:04}.JPG"),
-                capture_date,
-                exif_datetime,
-                shot_number,
-            ),
-        ))
-    }
-
-    fn allocate_file_number(&mut self) -> Result<u32, String> {
-        if self.next_number == 0 || self.next_number > MAX_FILE_NUMBER {
-            return Err(format!(
-                "dated card file numbering exceeded DCF limit {MAX_FILE_NUMBER}"
-            ));
-        }
-        let number = self.next_number;
-        self.next_number += 1;
-        Ok(number)
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn insert_object(
-        &mut self,
-        by_handle: &mut BTreeMap<ObjectHandle, Entry>,
+    fn build_object_entry(
+        &self,
+        handle: ObjectHandle,
         shot_number: u32,
         extension: &str,
         object_format: u16,
         capture_date: &str,
         hidden_enumerations: u32,
         bytes: Vec<u8>,
-    ) -> ObjectHandle {
-        let handle = self.next_handle;
-        self.next_handle += 1;
+    ) -> Entry {
         let filename = format!("DSCF{shot_number:04}.{extension}");
         let size = bytes.len() as u64;
-        by_handle.insert(
+        Entry {
             handle,
-            Entry {
-                handle,
-                path: PathBuf::from(format!("DCIM/100_FUJI/{filename}")),
-                parent: self.folder_handle,
-                is_dir: false,
-                size,
-                format: object_format,
-                storage_id: self.config.storage_id,
-                capture_date: capture_date.to_string(),
-                hidden_enumerations,
-                backing: EntryBacking::Memory(Arc::new(bytes)),
-                preview: OnceLock::new(),
-            },
-        );
-        handle
+            path: PathBuf::from(format!("DCIM/100_FUJI/{filename}")),
+            parent: self.folder_handle,
+            is_dir: false,
+            size,
+            format: object_format,
+            storage_id: self.config.storage_id,
+            capture_date: capture_date.to_string(),
+            hidden_enumerations,
+            backing: EntryBacking::Memory(Arc::new(bytes)),
+            preview: OnceLock::new(),
+        }
     }
+}
+
+fn check_file_number(number: u32) -> Result<u32, String> {
+    if number == 0 || number > MAX_FILE_NUMBER {
+        return Err(format!(
+            "dated card file numbering exceeded DCF limit {MAX_FILE_NUMBER}"
+        ));
+    }
+    Ok(number)
 }
 
 /// Parse a PTP basic ISO 8601 datetime (`YYYYMMDDTHHMMSS`) into Unix seconds.

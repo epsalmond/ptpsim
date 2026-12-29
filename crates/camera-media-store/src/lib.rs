@@ -318,9 +318,8 @@ impl MediaStore {
     }
 
     /// Disable the dated card fixture and restore the ordinary filesystem scan
-    /// of `root`.
+    /// of `root`. Leaves dated-card state intact if rescanning `root` fails.
     pub fn disable_dated_card(&mut self) -> Result<(), MediaError> {
-        self.dated_card = None;
         self.scan()?;
         Ok(())
     }
@@ -1376,5 +1375,148 @@ mod tests {
         assert_eq!(store.storage_id(), DEFAULT_STORAGE_ID);
         assert_eq!(store.object_info(3).unwrap().filename, "STATIC.JPG");
         assert_eq!(store.object_info(3).unwrap().capture_date, "");
+    }
+
+    fn extract_exif_datetimes(jpeg: &[u8]) -> (String, String) {
+        assert!(jpeg.starts_with(&[0xff, 0xd8]));
+        let mut pos = 2usize;
+        while pos + 4 <= jpeg.len() {
+            assert_eq!(jpeg[pos], 0xff);
+            let marker = jpeg[pos + 1];
+            let seg_len = u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]) as usize;
+            let data_start = pos + 4;
+            let data_end = pos + 2 + seg_len;
+            if marker == 0xe1 && jpeg[data_start..data_end].starts_with(b"Exif\0\0") {
+                let tiff = &jpeg[data_start + 6..data_end];
+                let endian = TiffEndian::from_header(tiff).expect("TIFF endian");
+                let ifd0 = tiff_u32(tiff, 4, endian).unwrap() as usize;
+                let count0 = tiff_u16(tiff, ifd0, endian).unwrap() as usize;
+                let mut date_time = None;
+                let mut exif_ifd = None;
+                for i in 0..count0 {
+                    let entry = ifd0 + 2 + i * 12;
+                    let tag = tiff_u16(tiff, entry, endian).unwrap();
+                    let count = tiff_u32(tiff, entry + 4, endian).unwrap() as usize;
+                    let value_or_offset = tiff_u32(tiff, entry + 8, endian).unwrap() as usize;
+                    match tag {
+                        0x0132 => {
+                            let raw = &tiff[value_or_offset..value_or_offset + count];
+                            date_time = Some(std::str::from_utf8(raw).unwrap().to_string());
+                        }
+                        0x8769 => exif_ifd = Some(value_or_offset),
+                        _ => {}
+                    }
+                }
+                let exif_offset = exif_ifd.expect("ExifIFDPointer tag 0x8769");
+                let count_exif = tiff_u16(tiff, exif_offset, endian).unwrap() as usize;
+                let mut date_time_original = None;
+                for i in 0..count_exif {
+                    let entry = exif_offset + 2 + i * 12;
+                    let tag = tiff_u16(tiff, entry, endian).unwrap();
+                    let count = tiff_u32(tiff, entry + 4, endian).unwrap() as usize;
+                    let offset = tiff_u32(tiff, entry + 8, endian).unwrap() as usize;
+                    if tag == 0x9003 {
+                        let raw = &tiff[offset..offset + count];
+                        date_time_original = Some(std::str::from_utf8(raw).unwrap().to_string());
+                    }
+                }
+                return (
+                    date_time.expect("DateTime tag 0x0132"),
+                    date_time_original.expect("DateTimeOriginal tag 0x9003"),
+                );
+            }
+            pos = data_end;
+        }
+        panic!("no EXIF APP1 segment found");
+    }
+
+    #[test]
+    fn dated_card_embeds_matching_exif_datetimes_supports_jpeg_only_and_stays_atomic_on_error() {
+        let dir = tmpdir();
+        let mut store = MediaStore::open(dir.path()).unwrap();
+
+        // JpegOnly shutter + EXIF DateTime (0x0132) / DateTimeOriginal (0x9003) check.
+        store
+            .enable_dated_card(DatedCardConfig {
+                baseline_pairs: 1,
+                first_number: 1,
+                start_capture_date: "20260518T114900".into(),
+                capture_interval_secs: 5,
+                shutters: vec![DatedCardShutterPlan {
+                    files: DatedCardShutterFiles::JpegOnly,
+                    ..Default::default()
+                }],
+                ..DatedCardConfig::default()
+            })
+            .unwrap();
+        let jpeg_only = store.record_still_capture().unwrap().unwrap();
+        assert_eq!(jpeg_only.created_handles, vec![5]);
+        assert_eq!(store.object_info(5).unwrap().filename, "DSCF0002.JPG");
+        assert!(matches!(
+            store.object_info(6),
+            Err(MediaError::UnknownHandle(6))
+        ));
+        let jpg_bytes = store
+            .read_range(5, 0, store.object_size(5).unwrap() as u32)
+            .unwrap()
+            .read()
+            .unwrap();
+        assert_eq!(
+            extract_exif_datetimes(&jpg_bytes),
+            (
+                "2026:05:18 11:49:05\0".to_string(),
+                "2026:05:18 11:49:05\0".to_string(),
+            )
+        );
+        // Embedded RAF preview also carries matching EXIF DateTime / DateTimeOriginal.
+        let raf_bytes = store
+            .read_range(4, 0, store.object_size(4).unwrap() as u32)
+            .unwrap()
+            .read()
+            .unwrap();
+        let raf_preview_offset =
+            u32::from_be_bytes(raf_bytes[0x54..0x58].try_into().unwrap()) as usize;
+        let raf_preview_len =
+            u32::from_be_bytes(raf_bytes[0x58..0x5c].try_into().unwrap()) as usize;
+        assert_eq!(
+            extract_exif_datetimes(
+                &raf_bytes[raf_preview_offset..raf_preview_offset + raf_preview_len]
+            ),
+            (
+                "2026:05:18 11:49:00\0".to_string(),
+                "2026:05:18 11:49:00\0".to_string(),
+            )
+        );
+
+        // Atomic failure: exceeding DCF limit 9999 must not mutate counters or last_capture_date.
+        store
+            .enable_dated_card(DatedCardConfig {
+                baseline_pairs: 1,
+                first_number: 9999,
+                start_capture_date: "20260518T114900".into(),
+                ..DatedCardConfig::default()
+            })
+            .unwrap();
+        let before = store.dated_card_snapshot().unwrap();
+        assert!(store.record_still_capture().is_err());
+        let after = store.dated_card_snapshot().unwrap();
+        assert_eq!(after.captures_completed, before.captures_completed);
+        assert_eq!(after.last_capture_date, before.last_capture_date);
+        assert_eq!(after.next_number, before.next_number);
+        assert_eq!(after.visible_objects, before.visible_objects);
+    }
+
+    #[test]
+    fn disable_dated_card_keeps_dated_card_intact_if_root_rescan_fails() {
+        let dir = tmpdir();
+        let mut store = MediaStore::open(dir.path()).unwrap();
+        store.enable_dated_card(DatedCardConfig::default()).unwrap();
+        // Remove the backing root directory so rescan fails with an IO error.
+        let root = store.root().to_path_buf();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(store.disable_dated_card().is_err());
+        assert!(store.is_dated_card_enabled());
+        assert_eq!(store.object_info(3).unwrap().filename, "DSCF0001.JPG");
     }
 }
