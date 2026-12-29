@@ -2462,6 +2462,35 @@ pub struct SelectedObjectTransferInfo {
     pub read: Action,
 }
 
+#[derive(Debug)]
+pub(crate) struct SelectedObjectTransferPlan {
+    pub(crate) info: SelectedObjectTransferInfo,
+    pub(crate) preparation_failure_conditions: Vec<cc::FailureConditionRule>,
+}
+
+impl ConfigStore {
+    pub(crate) fn selected_object_transfer_plan(
+        &self,
+        connection: &str,
+    ) -> Result<Option<SelectedObjectTransferPlan>, ConfigError> {
+        let Some(import) = self
+            .inner
+            .manifest
+            .action(connection, cc::ActionVerb::ImportObjects)
+        else {
+            return Ok(None);
+        };
+        let Some(read) = self
+            .inner
+            .manifest
+            .action(connection, cc::ActionVerb::GetObject)
+        else {
+            return Ok(None);
+        };
+        project_selected_object_transfer(import, read).map(Some)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct KeyValue {
     pub key: String,
@@ -3592,21 +3621,9 @@ impl ConfigStore {
         &self,
         connection: String,
     ) -> Result<Option<SelectedObjectTransferInfo>, ConfigError> {
-        let Some(import) = self
-            .inner
-            .manifest
-            .action(&connection, cc::ActionVerb::ImportObjects)
-        else {
-            return Ok(None);
-        };
-        let Some(read) = self
-            .inner
-            .manifest
-            .action(&connection, cc::ActionVerb::GetObject)
-        else {
-            return Ok(None);
-        };
-        project_selected_object_transfer(import, read).map(Some)
+        Ok(self
+            .selected_object_transfer_plan(&connection)?
+            .map(|plan| plan.info))
     }
 
     /// Is `op` usable over `connection` in `mode` given `observed`? Intersects the
@@ -5184,7 +5201,7 @@ impl From<cc::ObjectTransferCompletionTiming> for ObjectTransferCompletionTiming
 fn project_selected_object_transfer(
     import: &cc::Action,
     read: &cc::Action,
-) -> Result<SelectedObjectTransferInfo, ConfigError> {
+) -> Result<SelectedObjectTransferPlan, ConfigError> {
     let import = import
         .initiator()
         .ok_or_else(|| ConfigError::Contract("importObjects has no initiator binding".into()))?;
@@ -5268,15 +5285,19 @@ fn project_selected_object_transfer(
         ));
     }
     let preparation_steps = try_map_steps(preparation, "importObjects preparation")?;
+    let preparation_failure_conditions = import.failure_conditions_for_steps(preparation);
     let read = try_map_action(read, "getObject")?;
 
-    Ok(SelectedObjectTransferInfo {
-        params: vec![handle_slot.clone()],
-        preparation_steps,
-        object_info_step_index: object_info_step_index as u32,
-        transfer_size_slot,
-        chunk_size_slot,
-        read,
+    Ok(SelectedObjectTransferPlan {
+        info: SelectedObjectTransferInfo {
+            params: vec![handle_slot.clone()],
+            preparation_steps,
+            object_info_step_index: object_info_step_index as u32,
+            transfer_size_slot,
+            chunk_size_slot,
+            read,
+        },
+        preparation_failure_conditions,
     })
 }
 
@@ -5797,6 +5818,73 @@ mod tests {
             ConfigError::Contract(ref message)
                 if message.contains("getObject") && message.contains("unmappable step")
         ));
+    }
+
+    #[test]
+    fn selected_transfer_projection_carries_only_preparation_failure_conditions() {
+        let (mut import, read) = selected_transfer_actions();
+        let initiator = import.initiator.as_mut().expect("fixture initiator");
+        initiator.steps.insert(
+            0,
+            cc::Step {
+                send_op: Some("0x9050".into()),
+                ..Default::default()
+            },
+        );
+        initiator.steps.insert(
+            1,
+            cc::Step {
+                send_op: Some("0x1015".into()),
+                ..Default::default()
+            },
+        );
+        let Some(cc::Loop::ForEach { body, .. }) = initiator.steps[3].r#loop.as_mut() else {
+            panic!("fixture forEach");
+        };
+        body.insert(
+            0,
+            cc::Step {
+                get_prop: Some("0xd212".into()),
+                tolerant: true,
+                ..Default::default()
+            },
+        );
+        let Some(cc::Loop::Chunk {
+            body: chunk_body, ..
+        }) = body[4].r#loop.as_mut()
+        else {
+            panic!("fixture chunk");
+        };
+        chunk_body.push(cc::Step {
+            send_op: Some("0x101b".into()),
+            ..Default::default()
+        });
+        let make_rule = |operation: &str, slot: &str| cc::FailureConditionRule {
+            operation: operation.into(),
+            when_response_codes: vec!["0x2019".into()],
+            condition: cc::FailureCondition::MediaSlotUnavailable,
+            context: BTreeMap::from([("slot".into(), slot.into())]),
+            evidence: vec!["docTest".into()],
+        };
+        initiator.failure_conditions = vec![
+            make_rule("0x9050", "1"),
+            make_rule("0x1015", "4"),
+            make_rule("0x1008", "1"),
+            make_rule("0x9803", "2"),
+            make_rule("0x101b", "3"),
+        ];
+
+        let plan =
+            project_selected_object_transfer(&import, &read).expect("valid selected-object plan");
+        assert_eq!(plan.info.object_info_step_index, 1);
+        let projected_ops: Vec<&str> = plan
+            .preparation_failure_conditions
+            .iter()
+            .map(|rule| rule.operation.as_str())
+            .collect();
+        assert_eq!(projected_ops, ["0x1008", "0x9803"]);
+        assert_eq!(plan.preparation_failure_conditions[0].context["slot"], "1");
+        assert_eq!(plan.preparation_failure_conditions[1].context["slot"], "2");
     }
 
     /// The hand-mirror seam: an `awaitUntil` step (with a nested `onEach` and a
