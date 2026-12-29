@@ -1503,14 +1503,14 @@ knock:
   discoveryTargets:
     default: subnetBroadcast
     supported: [subnetBroadcast, explicitUnicast]
-    retryDiscoveredUnicast: true
+    recoverEndpointByUnicast: true
 ```
 
 `supported` is non-empty and duplicate-free, and `default` must be one of its
-members. `retryDiscoveredUnicast: true` currently requires both
-`subnetBroadcast` and `explicitUnicast` in `supported`, even when it authorizes
-known-address recovery (#666 tracks supporting unicast-only bodies and clarifying
-the flag name). `subnetBroadcast` means IPv4 subnet-directed
+members. `recoverEndpointByUnicast: true` requires `explicitUnicast` in
+`supported` and does not require `subnetBroadcast`, so an `explicitUnicast`-only
+body can authorize bounded unicast endpoint recovery on known-address
+establishment. `subnetBroadcast` means IPv4 subnet-directed
 broadcast, not multicast or the limited broadcast address: the consumer selects
 an interface, derives that interface's directed broadcast from its address and
 netmask, enables UDP broadcast, binds the callback listener, and sends to the
@@ -1524,7 +1524,7 @@ selects the command port.
 `explicitUnicast` sends the byte-identical discovery datagram directly to a
 caller-supplied camera IPv4 address on `knockPort`. In this mode the callback's
 `DSC` and TCP peer must both match that address. When
-`retryDiscoveredUnicast` is true and a callback's command endpoint or first
+`recoverEndpointByUnicast` is true and a callback's command endpoint or first
 Init transport attempt is unavailable, the consumer performs one new rendezvous
 round: it sends the byte-identical discovery datagram by unicast to the
 callback's validated `DSC`, waits for a fresh validated callback, and uses that
@@ -1883,7 +1883,7 @@ listener, sends `DISCOVERY` by unicast to the supplied camera address, validates
 and acknowledges `NOTIFY`, and connects to the returned `DSC:DSCPORT`.
 Auto-discovery performs one family-level subnet-broadcast search, recognizes the
 callback, and uses its advertised endpoint directly. When the selected body
-permits `retryDiscoveredUnicast`, an unavailable command endpoint or first Init
+permits `recoverEndpointByUnicast`, an unavailable command endpoint or first Init
 transport attempt authorizes one fresh unicast rendezvous to the validated
 `DSC` (both after auto-discovery and after known-address establishment);
 protocol rejection and malformed input do not. A saved or manually supplied

@@ -450,7 +450,7 @@ fn wireless_tether_is_wire_confirmed_and_uses_absolute_big3() {
             PcssDiscoveryTarget::ExplicitUnicast,
         ]
     );
-    assert!(discovery_targets.retry_discovered_unicast);
+    assert!(discovery_targets.recover_endpoint_by_unicast);
     assert_eq!(m.evidence["wireTether"].kind, "wire-capture");
     // Big-3 control mechanism is per-connection: absolute over the tether.
     let ap = m.control_for(0x5007, "wireless-tether").unwrap();

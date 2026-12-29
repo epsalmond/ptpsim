@@ -3526,7 +3526,7 @@ connections:
       discoveryTargets:
         default: subnetBroadcast
         supported: [subnetBroadcast, explicitUnicast]
-        retryDiscoveredUnicast: true
+        recoverEndpointByUnicast: true
 operations:
   "0x1002": {{ name: OpenSession, connections: [wireless-tether] }}
 properties: {{}}
@@ -3656,7 +3656,7 @@ connections:
       discoveryTargets:
         default: subnetBroadcast
         supported: [subnetBroadcast, explicitUnicast]
-        retryDiscoveredUnicast: true
+        recoverEndpointByUnicast: true
 operations:
   "0x1002": {{ name: OpenSession, connections: [wireless-tether] }}
 properties: {{}}

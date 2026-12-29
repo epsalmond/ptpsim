@@ -1810,16 +1810,13 @@ fn require_valid_pcss_rendezvous(
             "{path}.discoveryTargets.supported must not contain duplicates"
         )));
     }
-    if targets.retry_discovered_unicast
-        && (!targets
+    if targets.recover_endpoint_by_unicast
+        && !targets
             .supported
-            .contains(&PcssDiscoveryTarget::SubnetBroadcast)
-            || !targets
-                .supported
-                .contains(&PcssDiscoveryTarget::ExplicitUnicast))
+            .contains(&PcssDiscoveryTarget::ExplicitUnicast)
     {
         return Err(ManifestError::Contract(format!(
-            "{path}.discoveryTargets.retryDiscoveredUnicast requires subnetBroadcast and explicitUnicast support"
+            "{path}.discoveryTargets.recoverEndpointByUnicast requires explicitUnicast support"
         )));
     }
     Ok(())
@@ -3642,7 +3639,7 @@ connections:
       discoveryTargets:
         default: subnetBroadcast
         supported: [subnetBroadcast, explicitUnicast]
-        retryDiscoveredUnicast: true
+        recoverEndpointByUnicast: true
 "#
         );
         CameraManifest::from_yaml(&valid).expect("valid PCSS target modes load");
@@ -3672,16 +3669,64 @@ connections:
         assert!(CameraManifest::from_yaml(&recovery_without_unicast)
             .unwrap_err()
             .to_string()
-            .contains("retryDiscoveredUnicast requires subnetBroadcast and explicitUnicast"));
+            .contains("recoverEndpointByUnicast requires explicitUnicast"));
 
-        let recovery_without_broadcast = valid.replace(
+        let broadcast_only_without_recovery = recovery_without_unicast.replace(
+            "recoverEndpointByUnicast: true",
+            "recoverEndpointByUnicast: false",
+        );
+        let broadcast_only = CameraManifest::from_yaml(&broadcast_only_without_recovery)
+            .expect("broadcast-only body without unicast recovery loads");
+        let broadcast_targets = &broadcast_only.connections["wireless-tether"]
+            .knock
+            .as_ref()
+            .unwrap()
+            .discovery_targets;
+        assert_eq!(
+            broadcast_targets.default,
+            PcssDiscoveryTarget::SubnetBroadcast
+        );
+        assert_eq!(
+            broadcast_targets.supported,
+            [PcssDiscoveryTarget::SubnetBroadcast]
+        );
+        assert!(!broadcast_targets.recover_endpoint_by_unicast);
+
+        let unicast_only_with_recovery = valid.replace(
             "default: subnetBroadcast\n        supported: [subnetBroadcast, explicitUnicast]",
             "default: explicitUnicast\n        supported: [explicitUnicast]",
         );
-        assert!(CameraManifest::from_yaml(&recovery_without_broadcast)
-            .unwrap_err()
-            .to_string()
-            .contains("retryDiscoveredUnicast requires subnetBroadcast and explicitUnicast"));
+        let unicast_only = CameraManifest::from_yaml(&unicast_only_with_recovery)
+            .expect("explicitUnicast-only body with endpoint recovery loads");
+        let unicast_targets = &unicast_only.connections["wireless-tether"]
+            .knock
+            .as_ref()
+            .unwrap()
+            .discovery_targets;
+        assert_eq!(
+            unicast_targets.default,
+            PcssDiscoveryTarget::ExplicitUnicast
+        );
+        assert_eq!(
+            unicast_targets.supported,
+            [PcssDiscoveryTarget::ExplicitUnicast]
+        );
+        assert!(unicast_targets.recover_endpoint_by_unicast);
+
+        let unicast_only_without_recovery = unicast_only_with_recovery.replace(
+            "recoverEndpointByUnicast: true",
+            "recoverEndpointByUnicast: false",
+        );
+        let unicast_no_recovery = CameraManifest::from_yaml(&unicast_only_without_recovery)
+            .expect("explicitUnicast-only body without recovery loads");
+        assert!(
+            !unicast_no_recovery.connections["wireless-tether"]
+                .knock
+                .as_ref()
+                .unwrap()
+                .discovery_targets
+                .recover_endpoint_by_unicast
+        );
     }
 
     #[test]

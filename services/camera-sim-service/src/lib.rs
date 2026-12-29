@@ -4922,7 +4922,7 @@ properties:
         let knock_address = knock.local_addr().unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let config: PcssKnock = serde_yaml::from_str(&format!(
-            "callbackPort: {}\nknockPort: {}\nprotocol: PCSS/1.0\ndiscoveryTargets: {{ default: explicitUnicast, supported: [explicitUnicast], retryDiscoveredUnicast: false }}\n",
+            "callbackPort: {}\nknockPort: {}\nprotocol: PCSS/1.0\ndiscoveryTargets: {{ default: explicitUnicast, supported: [explicitUnicast], recoverEndpointByUnicast: false }}\n",
             callbacks.local_addr().unwrap().port(), knock_address.port()
         )).unwrap();
         let (shutdown, _) = broadcast::channel(1);

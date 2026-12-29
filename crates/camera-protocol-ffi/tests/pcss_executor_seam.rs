@@ -456,8 +456,8 @@ fn failed_command_teardown_prevents_learned_unicast_recovery() {
 #[test]
 fn auto_discovery_does_not_recover_when_the_manifest_disables_it() {
     let body = BODY.replace(
-        "retryDiscoveredUnicast: true",
-        "retryDiscoveredUnicast: false",
+        "recoverEndpointByUnicast: true",
+        "recoverEndpointByUnicast: false",
     );
     let transport = Arc::new(FakeTransport::default());
     {
@@ -825,8 +825,8 @@ fn known_address_rejects_a_callback_from_a_different_endpoint() {
 #[test]
 fn known_address_does_not_recover_when_the_manifest_disables_it() {
     let body = BODY.replace(
-        "retryDiscoveredUnicast: true",
-        "retryDiscoveredUnicast: false",
+        "recoverEndpointByUnicast: true",
+        "recoverEndpointByUnicast: false",
     );
     let transport = Arc::new(FakeTransport::default());
     {
@@ -897,6 +897,93 @@ fn known_address_recovers_once_after_command_connect_failure() {
         state.command_connects,
         [("192.0.2.44".into(), 17555), ("192.0.2.44".into(), 17556)]
     );
+    assert_eq!(state.command_closes, 1);
+}
+
+#[test]
+fn known_address_unicast_only_body_recovers_once_after_command_connect_failure() {
+    let body = BODY.replace(
+        "        default: subnetBroadcast\n        supported: [subnetBroadcast, explicitUnicast]",
+        "        default: explicitUnicast\n        supported: [explicitUnicast]",
+    );
+    let transport = Arc::new(FakeTransport::default());
+    {
+        let mut state = transport.0.lock().unwrap();
+        state.callbacks.push_back(notify("192.0.2.44", 17555));
+        state.callbacks.push_back(notify("192.0.2.44", 17556));
+        state
+            .connect_errors
+            .push_back(TransportError::ConnectFailed {
+                detail: "endpoint unavailable".into(),
+            });
+        state.command_replies.push_back(Ok(init_ack()));
+    }
+
+    let outcome = block_on(run_pcss_known_address_establishment(
+        store_with_body(&body),
+        "gfx100ii".into(),
+        "wireless-tether".into(),
+        "192.0.2.44".into(),
+        "192.0.2.10".into(),
+        vec![0x11; 16],
+        "host".into(),
+        transport.clone(),
+        None,
+    ))
+    .expect("unicast-only body recovers once after command connect failure");
+
+    assert_eq!(outcome.command_port, 17556);
+    let state = transport.0.lock().unwrap();
+    assert_eq!(state.discoveries.len(), 2);
+    assert!(state
+        .discoveries
+        .iter()
+        .all(|(address, _, _)| address == "192.0.2.44"));
+    assert_eq!(
+        state.command_connects,
+        [("192.0.2.44".into(), 17555), ("192.0.2.44".into(), 17556)]
+    );
+    assert_eq!(state.command_closes, 1);
+}
+
+#[test]
+fn known_address_unicast_only_body_recovers_once_after_first_init_failure() {
+    let body = BODY.replace(
+        "        default: subnetBroadcast\n        supported: [subnetBroadcast, explicitUnicast]",
+        "        default: explicitUnicast\n        supported: [explicitUnicast]",
+    );
+    let transport = Arc::new(FakeTransport::default());
+    {
+        let mut state = transport.0.lock().unwrap();
+        state.callbacks.push_back(notify("192.0.2.44", 17555));
+        state.callbacks.push_back(notify("192.0.2.44", 17556));
+        state
+            .command_replies
+            .push_back(Err(TransportError::NotConnected));
+        state.command_replies.push_back(Ok(init_ack()));
+    }
+
+    let outcome = block_on(run_pcss_known_address_establishment(
+        store_with_body(&body),
+        "gfx100ii".into(),
+        "wireless-tether".into(),
+        "192.0.2.44".into(),
+        "192.0.2.10".into(),
+        vec![0x11; 16],
+        "host".into(),
+        transport.clone(),
+        None,
+    ))
+    .expect("unicast-only body recovers once after first Init transport failure");
+
+    assert_eq!(outcome.command_port, 17556);
+    let state = transport.0.lock().unwrap();
+    assert_eq!(state.discoveries.len(), 2);
+    assert!(state
+        .discoveries
+        .iter()
+        .all(|(address, _, _)| address == "192.0.2.44"));
+    assert_eq!(state.command_frames.len(), 2);
     assert_eq!(state.command_closes, 1);
 }
 
