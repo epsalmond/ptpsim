@@ -41,6 +41,10 @@ evidence:
     kind: doc
     path: evidence/PTP_PROPERTIES_REFERENCE.md
     date: ''
+  docPcssFw251:
+    kind: doc
+    path: evidence/PCSS_FW251_20261229.md
+    date: 2026-12-29
   docXlv:
     kind: doc
     path: docs/TRANSPORTS.md#xlv
@@ -9997,6 +10001,7 @@ properties:
     - docImageTransfer
     - docD212TightFormat
     - wireD212Heterogeneous20260719
+    - docPcssFw251
     observedScopes:
     - connection: usb
       mode: raw-conv-backup-restore
@@ -16386,6 +16391,7 @@ properties:
     evidence:
     - wirePcssParity20260714
     - wirePcssAutofocus20260718
+    - docPcssFw251
     observedScopes:
     - connection: usb
       mode: shooting/stills
@@ -16611,6 +16617,11 @@ quirks:
   - wireless-tether
   behavior: PCSS supports multiple knock/notify sessions in one camera boot. A new rendezvous may be ignored during a short post-session recovery window; retry the manifest-authored discovery sequence instead of assuming once-per-boot availability.
   evidence: wireTether
+- id: pcss-bare-tcp-probe-teardown
+  appliesTo:
+  - wireless-tether
+  behavior: A bare TCP connect-and-close to the advertised PCSS command port without Init tears down the camera's listener; subsequent connects fail with ECONNREFUSED until a fresh PCSS UDP knock re-arms the port. Do not use a standalone pre-session TCP probe; retain the real PCSS knock plus Init/OpenSession as the sole reachability proof.
+  evidence: docPcssFw251
 modes:
   card-reader:
     capabilities: []
@@ -19095,6 +19106,7 @@ connections:
     enables: []
     evidence:
     - wireTether
+    - docPcssFw251
   xlv:
     ref: null
     availableWhen: null

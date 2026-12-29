@@ -42,6 +42,7 @@ evidence:
   wireD212Heterogeneous20260719: { kind: wire-capture, path: "evidence/D212_HETEROGENEOUS_RECORDS_20260719.md", date: "2026-07-19" }
   fieldImageImportSlot1Empty20260718: { kind: doc, path: "evidence/IMAGE_IMPORT_EMPTY_SLOT_20260718.md" }
   fieldAppShutterDescriptorEmpty20261216: { kind: doc, path: "evidence/APP_SHUTTER_DESCRIPTOR_EMPTY_20261216.md", date: "2026-12-16" }
+  docPcssFw251: { kind: doc, path: "evidence/PCSS_FW251_20261229.md", date: "2026-12-29" }
   docXlv: { kind: doc, path: "docs/TRANSPORTS.md#xlv" }
   captureXlv: { kind: wire-capture, path: "docs/TRANSPORTS.md#xlv" }
 
@@ -687,11 +688,21 @@ connections:
     # The command/data channel is Fuji-compressed (data-phase types 9/10/12), same as the
     # app path; only the InitCommandRequest is standard-framed (#133, PR feedback 2026-07-01).
     commandFraming: compressed
-    # Wire-confirmed PCSS handshake: host LISTENs TCP 51560 → UDP discovery on :51562
-    # → camera NOTIFYs back to :51560 with DSC + DSCPORT → host ACKs → PTP-IP
+    # Wire-confirmed PCSS handshake: host LISTENs TCP 51560 -> UDP discovery on :51562
+    # -> camera NOTIFYs back to :51560 with DSC + DSCPORT -> host ACKs -> PTP-IP
     # on the advertised endpoint. Normal discovery uses the selected interface's
     # IPv4 subnet-directed broadcast; explicit unicast sends the byte-identical
     # payload to a known camera address. Init = GUID + hostIP + name + zeros-tail.
+    # Pre-session reachability probe falsified (#396, docPcssFw251): a bare TCP
+    # connect-and-close to the advertised PCSS command port (15740) without Init
+    # succeeds once and immediately tears down the listener (subsequent connects
+    # fail with ECONNREFUSED until a fresh UDP knock re-arms it). Retain real
+    # PCSS knock plus Init/OpenSession as the sole reachability proof.
+    # `commandListenerVolatile` remains false here because docPcssFw251 tested a
+    # pre-Init bare TCP connect-and-close rather than an in-session transport
+    # close / reopenSession (crates/camera-protocol-ffi/tests/seam.rs asserts
+    # !wt.command_listener_volatile and crates/camera-sim/src/ptpip.rs uses the
+    # flag to gate reopenSession).
     knock:
       callbackPort: 51560
       knockPort: 51562
@@ -718,7 +729,25 @@ connections:
       resumePolicy: restartFromZero
       readAction: getObject
       completion: { action: deleteObject, after: localCommit }
+      # Firmware 2.51 PCSS captures (#373, #717, docPcssFw251) transferred .jpg
+      # (0x3801), .raf (0xb103), and .HEIC (standard PTP format 0x3812, rather
+      # than Fuji vendor 0xb105). Promoting 0x3812 into media.formats and
+      # updating PCSS format support tiers remains tracked with #373 and #717.
       formats: { "0x3801": experimental, "0xb103": experimental, "0xb105": confirmed, "0x300d": experimental }
+    # Exposure readback (#672, docPcssFw251): GetDevicePropDesc(0xD212) returns
+    # UNDEF (0x0000, RO, empty) and GetDevicePropValue(0xD212) returns 0x0000
+    # (0 records) at baseline, immediately after a confirmed
+    # SetDevicePropValue(0x5007, 400) write, and after restore. No batched
+    # exposure read is currently known on PCSS (other exposure properties were
+    # not perturbed against 0xD212 and no other batched opcode was observed), so
+    # clients continue per-property GetDevicePropValue polling (0x5007, 0x500D,
+    # 0x500F, 0x5010).
+    #
+    # Focus area 0xD395 (#675, docPcssFw251): origin (0, 0) is frame centre,
+    # +X is right, +Y is up, and (x, y) is the AF box centre. GetDevicePropDesc
+    # reports dynamic Range bounds keyed by 0x501C (AF area) and 0xD025 (AF grid):
+    # Single Point 117-pt (-6,-4,1..6,4,6), Single Point 425-pt (-12,-8,1..12,8,6),
+    # Zone (-5,-3,17..5,3,32), Wide/Tracking (0,0,0..0,0,0).
     controlSurfaces:
       shooting/stills:
         iso:          { property: "0x500f", readSource: directProperty, evidenceBasis: writeProbe,     observedEffect: confirmed, effectiveOwner: client }
@@ -875,6 +904,14 @@ connections:
                   any:
                     - { prop: "0xd209", eq: 2 }
                     - { prop: "0xd209", eq: 3 }
+                # Measured wall timing (#674, docPcssFw251): at intervalMs 25,
+                # 0xD209 reached 2 (locked) in 79-527 ms (2-12 polls) and 3
+                # (failed) in 1676-1754 ms (30-39 polls), confirming 3000 ms
+                # covers full hunt-to-failure with ~1.25 s margin (earlier
+                # 177-210 poll counts reflect ~9 ms back-to-back polling).
+                # Those timings were collected using 0xD208 = 0x0200 (S1ON) in
+                # AF-S because 0xD208 = 0xA000 returned 0x2002 on fw 2.51
+                # (tracked in #715); docPcssFw251 does not validate 0xA000.
                 intervalMs: 25
                 timeoutMs: 3000
               captures:
@@ -949,7 +986,7 @@ connections:
           steps:
             - { sendOp: "0x100b", params: [{ runtime: handle }] }
         evidence: [wirePCSSShootDownload20260523]
-    evidence: [wireTether]
+    evidence: [wireTether, docPcssFw251]
 
   xlv:
     kind: http-xlv                   # camera HTTP web service — a SECOND protocol family (routes, not opcodes)
@@ -1180,7 +1217,12 @@ properties:
   # Live-status snapshot (app connection). A self-describing record stream with
   # a u16 count and u16 member codes. Numeric members default to u32; D22F is a
   # payload-local PTP string and does not define that code's global datatype.
-  # (wireless-tether uses D21C/D207 keepalives, not this format.)
+  # On wireless-tether (#672, docPcssFw251), GetDevicePropDesc(0xD212) returns
+  # UNDEF (0x0000, RO, empty) and GetDevicePropValue(0xD212) returns 0x0000
+  # (0 records) at baseline, immediately after a confirmed
+  # SetDevicePropValue(0x5007, 400) write, and after restore; no batched
+  # exposure read is currently known on PCSS, so clients continue per-property
+  # GetDevicePropValue polling.
   "0xd212":
     name: liveStatus
     type: u8a
@@ -1215,7 +1257,7 @@ properties:
                 { code: "0xdf00", encoding: { kind: fixed, width: 4 } },
                 { code: "0xd22f", encoding: { kind: ptpString }, simulatorValue: "" },
                 "0xdf41"]
-    evidence: [docImageTransfer, docD212TightFormat, wireD212Heterogeneous20260719]
+    evidence: [docImageTransfer, docD212TightFormat, wireD212Heterogeneous20260719, docPcssFw251]
   # AF area state, carried as a sub-property in the 0xd212 poll bundle. Per
   # PTP_PROPERTIES_REFERENCE.md §5.1/§3.4 the u32 also encodes aspect ratio: high
   # bytes (3,2) = (aspect_w, aspect_h), low bytes (1,0) = (col, row) of the last AF
@@ -1488,6 +1530,15 @@ properties:
   # Live View "Move Focus Area" sends the click coordinates as a PTP string
   # value on this property. It is placement, not the autofocus trigger; captured
   # omission reused prior state, while clean-session omission remains unknown.
+  # Verified coordinate convention (#675, docPcssFw251): origin (0, 0) is frame
+  # centre, +X is right, +Y is up, and (x, y) is the AF box centre.
+  # GetDevicePropDesc(0xD395) reports STR, RW, default "/a,b,c/x,y,z/1,1,1",
+  # Range form with dynamic bounds keyed by 0x501C (AF area) and 0xD025 (grid):
+  # Single Point (0x501C=0x8001) + 117-pt (0xD025=3): -6,-4,1..6,4,6 step 1,1,1;
+  # Single Point (0x501C=0x8001) + 425-pt (0xD025=4): -12,-8,1..12,8,6 step 1,1,1
+  # (camera auto-rescales "3,2,4" to "6,4,4");
+  # Zone (0x501C=0x8002): -5,-3,17..5,3,32 step 1,1,1;
+  # Wide/Tracking (0x501C=0x8003): 0,0,0..0,0,0.
   "0xd395": { name: liveViewFocusArea, type: str, access: readWrite,
               structuredText: { delimiter: ",", fields: [
                 { name: x, scalar: signedInteger },
@@ -1495,7 +1546,7 @@ properties:
                 { name: size, scalar: signedInteger }
               ] },
               controls: { wireless-tether: { setMethod: absolute, operation: "0x1016" } },
-              evidence: [wirePcssParity20260714, wirePcssAutofocus20260718] }
+              evidence: [wirePcssParity20260714, wirePcssAutofocus20260718, docPcssFw251] }
 
   # ------------------------------------------------------------------------------
   # PROTOCOL SCAFFOLDING — these props look like settings (RW, accept arbitrary
@@ -1570,7 +1621,8 @@ properties:
 # PTP-IP event codes arriving on the camera's separate `event` socket (port 55741
 # on the `app` connection). On the `wireless-tether` PCSS path the event socket is
 # absent (0 events delivered over 184s of active shooting per
-# wirePCSSShootDownload20260523) — clients there must poll 0xD212/keepalives instead.
+# wirePCSSShootDownload20260523): clients there must poll direct properties and
+# keepalives (0xD212 returns 0 records on PCSS; see docPcssFw251).
 # Names mirror the wire docs; codes are the ones observed in the v6/v8 captures
 # (FUJI_PTP_PROP_REFERENCE §PTP event codes + MODE_CHANGES §3 trace).
 events:
@@ -1596,6 +1648,10 @@ quirks:
     appliesTo: [wireless-tether]
     behavior: "PCSS supports multiple knock/notify sessions in one camera boot. A new rendezvous may be ignored during a short post-session recovery window; retry the manifest-authored discovery sequence instead of assuming once-per-boot availability."
     evidence: wireTether
+  - id: pcss-bare-tcp-probe-teardown
+    appliesTo: [wireless-tether]
+    behavior: "A bare TCP connect-and-close to the advertised PCSS command port without Init tears down the camera's listener; subsequent connects fail with ECONNREFUSED until a fresh PCSS UDP knock re-arms the port. Do not use a standalone pre-session TCP probe; retain the real PCSS knock plus Init/OpenSession as the sole reachability proof."
+    evidence: docPcssFw251
 
 # Object-format table (#36): the app classifies enumerated objects from data,
 # not per-vendor literals. Codes wire-confirmed in IMAGE_TRANSFER_FW230.md.
