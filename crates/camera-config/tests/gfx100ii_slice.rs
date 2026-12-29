@@ -1022,9 +1022,12 @@ fn wireless_tether_pcss_autofocus_actions_and_curation_are_exact() {
 
     let d209 = &m.properties["0xd209"];
     assert_eq!(d209.name, "s1LockColor");
-    assert_eq!(d209.value_profiles.len(), 1);
+    assert_eq!(d209.value_profiles.len(), 2);
+    let pcss_d209 = d209
+        .value_profile_for("wireless-tether", "shooting/stills")
+        .expect("wireless-tether 0xd209 value profile");
     assert_eq!(
-        d209.value_profiles[0]
+        pcss_d209
             .rows
             .iter()
             .map(|row| (row.raw, row.label.as_str()))
@@ -1036,6 +1039,33 @@ fn wireless_tether_pcss_autofocus_actions_and_curation_are_exact() {
             (4, "noOperation")
         ]
     );
+    for mode in ["shooting/stills", "shooting/video"] {
+        let app_d209 = d209
+            .value_profile_for("app", mode)
+            .expect("app 0xd209 value profile");
+        assert_eq!(
+            app_d209
+                .rows
+                .iter()
+                .map(|row| (row.raw, row.label.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, "idle"), (1, "success"), (2, "failure")],
+            "app 0xd209 profile in {mode}"
+        );
+    }
+    let empty_view = PropView::new();
+    for mode in [None, Some("shooting/stills"), Some("shooting/video")] {
+        assert!(
+            d209.is_descriptor_empty_payload("app", mode, &empty_view),
+            "0xd209 GetDevicePropDesc is empty payload on app in {mode:?}"
+        );
+    }
+    for conn in ["wireless-tether", "usb"] {
+        assert!(
+            !d209.is_descriptor_empty_payload(conn, Some("shooting/stills"), &empty_view),
+            "0xd209 GetDevicePropDesc is not empty payload on {conn}"
+        );
+    }
     assert!(m.properties["0xd395"]
         .evidence
         .contains(&"wirePcssAutofocus20260718".to_string()));
@@ -1571,12 +1601,19 @@ fn af_tap_ops_and_props_are_ingested_from_the_wire_doc() {
     assert_eq!(unlock.effects[0].set_prop, "0xd209");
     assert_eq!(unlock.effects[0].value, 0);
     assert_eq!(unlock.effects[0].settle_after_polls, 0);
-    // Both gate to the app connection in shooting/stills, and only there.
+    // Both gate to the app connection across shooting/stills and shooting/video.
     for op in [0x9026u16, 0x9027] {
+        for mode in ["shooting/stills", "shooting/video"] {
+            assert_eq!(
+                m.operation_available("app", mode, op, &any),
+                camera_config::Availability::Available,
+                "op 0x{op:04x} available on app/{mode}"
+            );
+        }
         assert_eq!(
-            m.operation_available("app", "shooting/stills", op, &any),
-            camera_config::Availability::Available,
-            "op 0x{op:04x} available on app/shooting-stills"
+            m.operation_available("app", "image-transfer", op, &any),
+            camera_config::Availability::WrongMode,
+            "op 0x{op:04x} is not available in image-transfer"
         );
         assert_eq!(
             m.operation_available("wireless-tether", "shooting/stills", op, &any),
@@ -2776,11 +2813,32 @@ fn app_video_selector_bundle_backs_app_video_detection() {
             .iter()
             .any(|scope| scope.connection == "app" && scope.mode == "shooting/video"));
     }
-    // Carried rows list the mode without an observed scope for it.
-    for code in ["0x9022", "0x902c", "0x902d", "0x902e"] {
+    // Live firmware 2.51 observations (docAppFw251, #605) confirm these ops in
+    // app video (and stills for the AF and step ops).
+    for code in ["0x9022", "0x9026", "0x9027", "0x902c", "0x902d", "0x902e"] {
         let operation = &m.operations[code];
         assert!(operation.modes.iter().any(|mode| mode == "shooting/video"));
-        assert!(operation.observed_scopes.is_empty(), "{code}");
+        assert!(
+            operation.evidence.iter().any(|id| id == "docAppFw251"),
+            "{code} cites docAppFw251"
+        );
+        assert!(
+            operation
+                .observed_scopes
+                .iter()
+                .any(|scope| scope.connection == "app" && scope.mode == "shooting/video"),
+            "{code} observed in app shooting/video"
+        );
+    }
+    for code in ["0x9026", "0x9027", "0x902c", "0x902d", "0x902e"] {
+        let operation = &m.operations[code];
+        assert!(
+            operation
+                .observed_scopes
+                .iter()
+                .any(|scope| scope.connection == "app" && scope.mode == "shooting/stills"),
+            "{code} observed in app shooting/stills"
+        );
     }
 
     // Detection: video on app only, and only with the selector observed at 1.

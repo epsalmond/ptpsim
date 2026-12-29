@@ -17,6 +17,10 @@ evidence:
     kind: wire-capture
     path: docs/TRANSPORTS.md#xlv
     date: ''
+  docAppFw251:
+    kind: doc
+    path: evidence/APP_FW251_20261229.md
+    date: 2026-12-29
   docD212TightFormat:
     kind: doc
     path: evidence/PTP_PROPERTIES_REFERENCE.md
@@ -2489,6 +2493,7 @@ operations:
     - wireAppPostview
     - docLiveControls
     - wireTetherCaps20260527
+    - docAppFw251
     observedScopes:
     - connection: usb
       mode: shooting/stills
@@ -3007,6 +3012,7 @@ operations:
     evidence:
     - docFujiPtpPropReference
     - wireAppVideoSelectorOps20260518
+    - docAppFw251
     observedScopes:
     - connection: app
       mode: shooting/video
@@ -3030,6 +3036,7 @@ operations:
     evidence:
     - docFujiPtpPropReference
     - wireAppVideoSelectorOps20260518
+    - docAppFw251
     observedScopes:
     - connection: app
       mode: shooting/video
@@ -3053,6 +3060,11 @@ operations:
     evidence:
     - wireAppPostview
     - docLiveControls
+    - docAppFw251
+    observedScopes:
+    - connection: app
+      mode: shooting/video
+      state: open-capture
   '0x9026':
     name: LockS1Lock
     owner: fuji-vendor
@@ -3063,6 +3075,7 @@ operations:
     property: null
     modes:
     - shooting/stills
+    - shooting/video
     connections:
     - app
     requires: null
@@ -3080,6 +3093,14 @@ operations:
     - '0xc005'
     evidence:
     - docLiveControls
+    - docAppFw251
+    observedScopes:
+    - connection: app
+      mode: shooting/stills
+      state: open-capture
+    - connection: app
+      mode: shooting/video
+      state: open-capture
   '0x9027':
     name: UnlockS1Lock
     owner: fuji-vendor
@@ -3090,6 +3111,7 @@ operations:
     property: null
     modes:
     - shooting/stills
+    - shooting/video
     connections:
     - app
     requires: null
@@ -3100,6 +3122,14 @@ operations:
     emits: []
     evidence:
     - docLiveControls
+    - docAppFw251
+    observedScopes:
+    - connection: app
+      mode: shooting/stills
+      state: open-capture
+    - connection: app
+      mode: shooting/video
+      state: open-capture
   '0x902b':
     name: FujiVendor902B
     owner: fuji-vendor
@@ -3170,6 +3200,14 @@ operations:
     emits: []
     evidence:
     - docLiveControls
+    - docAppFw251
+    observedScopes:
+    - connection: app
+      mode: shooting/stills
+      state: open-capture
+    - connection: app
+      mode: shooting/video
+      state: open-capture
   '0x902d':
     name: StepFnumber
     owner: fuji-vendor
@@ -3188,6 +3226,14 @@ operations:
     emits: []
     evidence:
     - docLiveControls
+    - docAppFw251
+    observedScopes:
+    - connection: app
+      mode: shooting/stills
+      state: open-capture
+    - connection: app
+      mode: shooting/video
+      state: open-capture
   '0x902e':
     name: StepExposureBias
     owner: fuji-vendor
@@ -3206,6 +3252,14 @@ operations:
     emits: []
     evidence:
     - docLiveControls
+    - docAppFw251
+    observedScopes:
+    - connection: app
+      mode: shooting/stills
+      state: open-capture
+    - connection: app
+      mode: shooting/video
+      state: open-capture
   '0x9040':
     name: FujiSendObjectInfoDatHypothesis
     owner: fuji-vendor
@@ -3633,6 +3687,7 @@ properties:
     evidence:
     - docLiveControls
     - wireTether
+    - docAppFw251
     observedScopes:
     - connection: app
       mode: shooting/stills
@@ -3913,6 +3968,7 @@ properties:
       - wireTether
     evidence:
     - wireTether
+    - docAppFw251
     observedScopes:
     - connection: usb
       mode: shooting/stills
@@ -4111,6 +4167,7 @@ properties:
     - wireTether
     - wireD212Heterogeneous20260719
     - docPcssFw251
+    - docAppFw251
     observedScopes:
     - connection: app
       mode: shooting/stills
@@ -5417,6 +5474,7 @@ properties:
         min: 40
         max: 102400
     evidence:
+    - docAppFw251
     - docIsoModel20260707
     - docLiveControls
     - valueCapability
@@ -9644,6 +9702,20 @@ properties:
     controls: {}
     labels: {}
     valueProfiles:
+    - connection: app
+      mode: shooting
+      rows:
+      - label: idle
+        raw: 0
+        legal: true
+      - label: success
+        raw: 1
+        legal: true
+      - label: failure
+        raw: 2
+        legal: true
+      evidence:
+      - docAppFw251
     - connection: wireless-tether
       mode: shooting/stills
       rows:
@@ -9664,6 +9736,13 @@ properties:
       - sdkPcssAutofocus20260718
     evidence:
     - docLiveControls
+    - docAppFw251
+    dispositions:
+    - evidence:
+      - docAppFw251
+      connections:
+      - app
+      disposition: descriptorEmptyPayload
     observedScopes:
     - connection: usb
       mode: shooting/stills
@@ -10006,6 +10085,7 @@ properties:
     - docD212TightFormat
     - wireD212Heterogeneous20260719
     - docPcssFw251
+    - docAppFw251
     observedScopes:
     - connection: usb
       mode: raw-conv-backup-restore
@@ -11253,9 +11333,11 @@ properties:
         scale: 1000
     evidence:
     - docLiveControls
+    - docAppFw251
     dispositions:
     - evidence:
       - fieldAppShutterDescriptorEmpty20261216
+      - docAppFw251
       connections:
       - app
       disposition: descriptorEmptyPayload
@@ -11510,6 +11592,7 @@ properties:
     evidence:
     - docFujiPtpPropReference
     - wireAppVideoSelectorOps20260518
+    - docAppFw251
   # unverified: static client identity; validate camera support, type and effects.
   '0xd247':
     name: movieFrameRate
@@ -16543,6 +16626,7 @@ properties:
     labels: {}
     evidence:
     - wireAutoImageTransfer
+    - docAppFw251
 workflows: {}
 media:
   formats:
@@ -17517,6 +17601,7 @@ connections:
         triggers: []
         evidence:
         - docLiveControls
+        - docAppFw251
       autofocusRelease:
         mode: shooting/stills
         initiator:
@@ -17537,6 +17622,7 @@ connections:
         triggers: []
         evidence:
         - docLiveControls
+        - docAppFw251
       importObjects:
         mode: image-transfer
         initiator:
