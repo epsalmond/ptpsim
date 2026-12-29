@@ -22,10 +22,11 @@ use camera_initiator::capability::{
     run_capability_verification, CandidateLedger, CapabilityOptions, CapabilityPlan,
 };
 use camera_initiator::{
-    prepare_action_request, prepare_session_plan, resolve_reestablishment_checkpoint,
-    run_probe_plan, run_session_plan, validate_ptp_entry, validate_session_artifact_paths,
-    NativePtpTransport, NativeSessionLifecycle, PreparedSessionPlan, ProbePlan, SessionPlan,
-    SessionRunOptions, StreamingFileSink, TraceFormat, TraceWriter, TransportConfig,
+    format_ptp_error, into_ptp_anyhow, normalize_cli_error, prepare_action_request,
+    prepare_session_plan, resolve_reestablishment_checkpoint, run_probe_plan, run_session_plan,
+    validate_ptp_entry, validate_session_artifact_paths, NativePtpTransport,
+    NativeSessionLifecycle, PreparedSessionPlan, ProbePlan, SessionPlan, SessionRunOptions,
+    StepFailure, StepFailureError, StreamingFileSink, TraceFormat, TraceWriter, TransportConfig,
 };
 use camera_protocol_ffi::{
     parse_action_verb, run_initiator_action, run_initiator_action_to_sink, run_mode_entry,
@@ -381,16 +382,35 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Err(error) => {
-            let detail = json!({
-                "error": error.to_string(),
-                "cleanupWarning": cleanup_warning,
-            });
+            let error = normalize_cli_error(error);
+            let failure = StepFailure::from_anyhow(&error);
+            let detail = failed_outcome_detail(&error, failure.as_ref(), cleanup_warning);
             if let Err(trace_error) = trace.outcome("failed", detail) {
                 eprintln!("trace warning: {trace_error}");
             }
             Err(error)
         }
     }
+}
+
+fn failed_outcome_detail(
+    error: &anyhow::Error,
+    failure: Option<&StepFailure>,
+    cleanup_warning: Option<String>,
+) -> Value {
+    let mut detail = serde_json::Map::new();
+    detail.insert("error".into(), Value::String(error.to_string()));
+    if let Some(failure) = failure {
+        detail.insert(
+            "failure".into(),
+            serde_json::to_value(failure).expect("step failure serializes"),
+        );
+    }
+    detail.insert(
+        "cleanupWarning".into(),
+        cleanup_warning.map(Value::String).unwrap_or(Value::Null),
+    );
+    Value::Object(detail)
 }
 
 async fn run_cli_usb_inventory(cli: &Cli) -> Result<()> {
@@ -470,7 +490,16 @@ async fn run_cli_usb_inventory(cli: &Cli) -> Result<()> {
             Ok(())
         }
         Err(error) => {
-            let _ = trace.outcome("failed", json!({"error": format!("{error:#}")}));
+            let error = normalize_cli_error(error);
+            let mut detail = serde_json::Map::new();
+            detail.insert("error".into(), Value::String(format!("{error:#}")));
+            if let Some(failure) = StepFailure::from_anyhow(&error) {
+                detail.insert(
+                    "failure".into(),
+                    serde_json::to_value(failure).expect("step failure serializes"),
+                );
+            }
+            let _ = trace.outcome("failed", Value::Object(detail));
             Err(error)
         }
     }
@@ -649,7 +678,8 @@ async fn run_entry(
         activity_observer,
         params.numeric_values(),
     )
-    .await?;
+    .await
+    .map_err(into_ptp_anyhow)?;
     Ok(execution_outcome_detail(&outcome))
 }
 
@@ -682,7 +712,8 @@ async fn run_switch(
         Arc::clone(&activity_observer),
         params.numeric_values(),
     )
-    .await?;
+    .await
+    .map_err(into_ptp_anyhow)?;
     let frame_bytes = transport.confirm_live_view_frame().await?;
     eprintln!("live view ready ({frame_bytes} byte frame)");
 
@@ -710,7 +741,8 @@ async fn run_switch(
         activity_observer,
         source_scope,
     )
-    .await?;
+    .await
+    .map_err(into_ptp_anyhow)?;
 
     trace.checkpoint("externalEstablishment", json!(checkpoint))?;
     eprintln!(
@@ -744,7 +776,8 @@ async fn run_switch(
         }),
         params.numeric_values(),
     )
-    .await?;
+    .await
+    .map_err(into_ptp_anyhow)?;
     Ok(execution_outcome_detail(&outcome))
 }
 
@@ -843,9 +876,13 @@ async fn run_named_action(
                 .await
                 .context("prepare payload destination")?,
         );
-        run_initiator_action_to_sink(store, request, raw, observer, activity_observer, sink).await?
+        run_initiator_action_to_sink(store, request, raw, observer, activity_observer, sink)
+            .await
+            .map_err(into_ptp_anyhow)?
     } else {
-        run_initiator_action(store, request, raw, observer, activity_observer).await?
+        run_initiator_action(store, request, raw, observer, activity_observer)
+            .await
+            .map_err(into_ptp_anyhow)?
     };
     Ok(execution_outcome_detail(&outcome))
 }
@@ -976,13 +1013,21 @@ async fn run_action_sequence(
                     {
                         Ok(_) => eprintln!("stopLiveView cleanup succeeded"),
                         Err(cleanup) => {
-                            return Err(anyhow::anyhow!(
-                                "action '{name}' failed: {primary}; best-effort stopLiveView cleanup failed: {cleanup}"
-                            ))
+                            let message = format!(
+                                "action '{name}' failed: {}; best-effort stopLiveView cleanup failed: {}",
+                                format_ptp_error(&primary),
+                                format_ptp_error(&cleanup),
+                            );
+                            return match StepFailure::from_ptp_error(&primary) {
+                                Some(failure) => Err(anyhow::Error::new(
+                                    StepFailureError::with_message(message, failure),
+                                )),
+                                None => Err(anyhow::anyhow!(message)),
+                            };
                         }
                     }
                 }
-                return Err(primary.into());
+                return Err(into_ptp_anyhow(primary));
             }
         };
         match action {
@@ -1580,5 +1625,45 @@ mod tests {
             ActionVerb::PollLiveView,
             &[ActionVerb::EnumerateObjects],
         ));
+    }
+
+    #[test]
+    fn failed_outcome_detail_carries_optional_step_failure() {
+        let plain = anyhow::anyhow!("plain failure");
+        let without_failure = failed_outcome_detail(&plain, None, None);
+        assert_eq!(without_failure["error"], "plain failure");
+        assert!(without_failure.get("failure").is_none());
+        assert!(without_failure["cleanupWarning"].is_null());
+
+        let step_error = camera_protocol_ffi::PtpExecutorError::StepFailed {
+            step: "steps[0].sendOp".into(),
+            kind: camera_protocol_ffi::ExecutorStepFailureKind::ConditionRejected,
+            detail: "operation 0x9050 returned 0x2019".into(),
+            context: vec![
+                camera_protocol_ffi::KeyValue {
+                    key: "condition".into(),
+                    value: "mediaSlotUnavailable".into(),
+                },
+                camera_protocol_ffi::KeyValue {
+                    key: "slot".into(),
+                    value: "1".into(),
+                },
+            ],
+        };
+        let wrapped = into_ptp_anyhow(step_error);
+        let failure = StepFailure::from_anyhow(&wrapped).expect("extract step failure");
+        let with_failure =
+            failed_outcome_detail(&wrapped, Some(&failure), Some("close warning".into()));
+        assert!(with_failure["error"]
+            .as_str()
+            .unwrap()
+            .contains("ConditionRejected"));
+        assert_eq!(with_failure["failure"]["kind"], "ConditionRejected");
+        assert_eq!(
+            with_failure["failure"]["context"]["condition"],
+            "mediaSlotUnavailable"
+        );
+        assert_eq!(with_failure["failure"]["context"]["slot"], "1");
+        assert_eq!(with_failure["cleanupWarning"], "close warning");
     }
 }

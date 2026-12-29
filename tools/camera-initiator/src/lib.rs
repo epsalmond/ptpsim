@@ -1,5 +1,6 @@
 pub mod capability;
 pub mod experiment;
+pub mod failure;
 pub mod idle;
 pub mod probe;
 pub mod push_frames;
@@ -8,6 +9,10 @@ pub mod trace;
 pub mod transport;
 pub mod usb;
 
+pub use failure::{
+    format_ptp_error, into_ptp_anyhow, into_usb_anyhow, normalize_cli_error, StepFailure,
+    StepFailureError, StepFailureKind,
+};
 pub use probe::{run_probe_plan, ProbePlan, ProbeReport, StreamingFileSink, PROBE_PLAN_SCHEMA};
 pub use session::{
     prepare_action_request, prepare_session_plan, resolve_reestablishment_checkpoint,
