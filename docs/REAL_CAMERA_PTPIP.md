@@ -308,6 +308,17 @@ The optional `hold` field is present only for a hold. `frames` is non-null only
 for a `samplePushFrames` step. `switch` is non-null only for a switch step. Its `checkpoint` is null when execution stops
 before the external handoff.
 
+Executor step failures add optional `failure` fields on the failed step and on
+a failed `cleanupAttempt`, plus optional `terminalFailure` at the top level.
+These fields are additive within `camera-initiator-session-report/v1` and are
+omitted when absent, so older v1 readers that ignore unknown fields keep
+working. Each step failure object has `step` (manifest step path), `kind`
+(`DeadlineExceeded`, `ConditionRejected`, or `Other`), `detail` (failure
+detail string), and `context` (a sorted string key-value map, for example
+`condition`, `operation`, `response`, `slot`, and `transactionId`). The
+human-readable `error` and `terminalError` strings also include the failure
+kind and context pairs for executor step failures.
+
 ```json
 {
   "schema": "camera-initiator-session-report/v1",
@@ -625,7 +636,11 @@ The last PTP transaction and terminal lifecycle record answer the first
 debugging questions: which operation was sent, whether a data/reply frame
 arrived, which transaction owned it, and whether the stop was a response
 failure, EOF, or a deadline. Orderly process-exit frames use the `cleanup`
-channel, and the final record is the terminal `outcome` after cleanup.
+channel, and the final record is the terminal `outcome` after cleanup. When an
+executor step fails, standard error prints the failure kind and context pairs
+with the step and detail, and the failed trace `outcome` includes an additive
+`failure` object (`step`, `kind`, `detail`, `context`) in `detail` alongside
+`error`.
 
 ## Manifest iteration
 

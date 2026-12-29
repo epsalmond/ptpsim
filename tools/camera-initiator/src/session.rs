@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 
+use crate::failure::{format_ptp_error, into_ptp_anyhow, StepFailure, StepFailureError};
 use crate::idle::{HoldReport, IdleEnd, IdleObservation, MAX_HOLD_DURATION_MS};
 use crate::push_frames::{
     PushFrameLimits, PushFrameProgress, PushFrameReport, PushFrameTermination,
@@ -674,6 +675,8 @@ pub struct SessionReport {
     pub status: RunStatus,
     pub steps: Vec<SessionStepReport>,
     pub terminal_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_failure: Option<StepFailure>,
     pub cleanup_warning: Option<String>,
     pub artifacts: SessionArtifacts,
 }
@@ -702,6 +705,8 @@ pub struct SessionStepReport {
     pub frames: Option<PushFrameReport>,
     pub expectation_mismatch: Option<ExpectationMismatch>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<StepFailure>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -713,6 +718,8 @@ pub struct CleanupAttemptReport {
     pub outcome: Option<NormalizedOutcome>,
     pub payloads: Vec<PayloadReport>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<StepFailure>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -1104,6 +1111,7 @@ where
         status: RunStatus::Succeeded,
         steps: Vec::new(),
         terminal_error: None,
+        terminal_failure: None,
         cleanup_warning: None,
         artifacts,
     };
@@ -1147,6 +1155,7 @@ where
                         transaction_ids: Vec::new(), outcome: None, payloads: Vec::new(),
                         cleanup_attempt: None, switch: None, hold: Some(hold), frames: None, expectation_mismatch: None,
                         error: Some(trace_error.map(|error| error.to_string()).unwrap_or_else(|| "retained session interrupted".into())),
+                        failure: None,
                     })
                 } else if let PreparedStep::SamplePushFrames { id, .. } = step {
                     let frames = frame_progress.cancelled_report();
@@ -1156,6 +1165,7 @@ where
                         transaction_ids: Vec::new(), outcome: None, payloads: Vec::new(),
                         cleanup_attempt: None, switch: None, hold: None, frames: Some(frames), expectation_mismatch: None,
                         error: Some(reason.unwrap_or_else(|| "retained session interrupted".into())),
+                        failure: None,
                     })
                 } else {
                     Err(anyhow::anyhow!(reason.unwrap_or_else(|| "retained session interrupted".into())))
@@ -1199,6 +1209,7 @@ where
                         frames: None,
                         expectation_mismatch: None,
                         error,
+                        failure: None,
                     })
                 }.await
             }
@@ -1233,6 +1244,7 @@ where
                     hold: None,
                     expectation_mismatch: None,
                     error,
+                    failure: None,
                 })
             }
             PreparedStep::Entry(entry) => {
@@ -1254,7 +1266,7 @@ where
                         entry_runtime_values(&options.runtime_params, &retained_scope)?,
                     )
                     .await
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))
+                    .map_err(into_ptp_anyhow)
                     .map(|outcome| {
                         merge_retained_scope(&mut retained_scope, &outcome);
                         let normalized = normalize_outcome(outcome, &[]);
@@ -1280,6 +1292,7 @@ where
                             hold: None,
                             expectation_mismatch: mismatch,
                             error: None,
+                            failure: None,
                         }
                     });
                     outcome
@@ -1368,6 +1381,7 @@ where
                             hold: None,
                             expectation_mismatch: mismatch,
                             error: None,
+                            failure: None,
                         }
                     });
                     if result.is_err()
@@ -1397,12 +1411,19 @@ where
                             let cleanup_transaction_ids = observer.transaction_ids();
                             let cleanup_payloads = cleanup_sink.payloads();
                             let cleanup_succeeded = cleanup_result.is_ok();
-                            let (cleanup_outcome, cleanup_error) = match cleanup_result {
-                                Ok(outcome) => {
-                                    (Some(normalize_outcome(outcome, &cleanup_payloads)), None)
-                                }
-                                Err(error) => (None, Some(error.to_string())),
-                            };
+                            let (cleanup_outcome, cleanup_error, cleanup_failure) =
+                                match cleanup_result {
+                                    Ok(outcome) => (
+                                        Some(normalize_outcome(outcome, &cleanup_payloads)),
+                                        None,
+                                        None,
+                                    ),
+                                    Err(error) => (
+                                        None,
+                                        Some(format_ptp_error(&error)),
+                                        StepFailure::from_ptp_error(&error),
+                                    ),
+                                };
                             cleanup_attempt = Some(CleanupAttemptReport {
                                 action: cleanup.name.clone(),
                                 status: if cleanup_succeeded {
@@ -1414,6 +1435,7 @@ where
                                 outcome: cleanup_outcome,
                                 payloads: cleanup_payloads,
                                 error: cleanup_error,
+                                failure: cleanup_failure,
                             });
                             let cleanup_parameters = cleanup
                                 .parameters
@@ -1468,6 +1490,7 @@ where
                     report.terminal_error = Some(step_report.error.clone().unwrap_or_else(|| {
                         format!("session step '{}' expectation failed", step_report.id)
                     }));
+                    report.terminal_failure = step_report.failure.clone();
                 }
                 report.steps.push(step_report);
                 if failed {
@@ -1475,8 +1498,10 @@ where
                 }
             }
             Err(error) => {
+                let failure = StepFailure::from_anyhow(&error);
                 report.status = RunStatus::Failed;
                 report.terminal_error = Some(error.to_string());
+                report.terminal_failure = failure.clone();
                 report.steps.push(failed_step_report(
                     step,
                     session_index,
@@ -1484,6 +1509,7 @@ where
                     failed_payloads,
                     cleanup_attempt,
                     &error,
+                    failure,
                 ));
                 break;
             }
@@ -1497,13 +1523,16 @@ where
         .map(|error| error.to_string());
     publish_report(&options.output_dir.join("session-report.json"), &report).await?;
     if report.status == RunStatus::Failed {
-        bail!(
-            "{}",
-            report
-                .terminal_error
-                .clone()
-                .unwrap_or_else(|| "session failed".into())
-        )
+        let message = report
+            .terminal_error
+            .clone()
+            .unwrap_or_else(|| "session failed".into());
+        return match report.terminal_failure {
+            Some(failure) => Err(anyhow::Error::new(StepFailureError::with_message(
+                message, failure,
+            ))),
+            None => bail!("{message}"),
+        };
     }
     Ok(report)
 }
@@ -1515,6 +1544,7 @@ fn failed_step_report(
     payloads: Vec<PayloadReport>,
     cleanup_attempt: Option<CleanupAttemptReport>,
     error: &anyhow::Error,
+    failure: Option<StepFailure>,
 ) -> SessionStepReport {
     let (id, kind) = match step {
         PreparedStep::Entry(step) => (step.id.clone(), SessionStepKind::Entry),
@@ -1539,6 +1569,7 @@ fn failed_step_report(
         hold: None,
         expectation_mismatch: None,
         error: Some(error.to_string()),
+        failure,
     }
 }
 
@@ -1666,7 +1697,7 @@ async fn execute_action(
         sink.clone(),
     )
     .await
-    .map_err(|error| anyhow::anyhow!(error.to_string()));
+    .map_err(into_ptp_anyhow);
     let payloads = sink.payloads();
     ActionExecution {
         outcome: outcome.map(|outcome| normalize_outcome(outcome, &payloads)),
@@ -1710,6 +1741,7 @@ async fn run_switch_step(
                     None,
                     transaction_ids,
                     error.to_string(),
+                    None,
                 ));
             }
         };
@@ -1736,7 +1768,8 @@ async fn run_switch_step(
                     None,
                     None,
                     transaction_ids,
-                    error.to_string(),
+                    format_ptp_error(&error),
+                    StepFailure::from_ptp_error(&error),
                 ));
             }
         };
@@ -1757,6 +1790,7 @@ async fn run_switch_step(
             None,
             transaction_ids,
             error.to_string(),
+            None,
         ));
     }
     trace.set_mode(switch.from.clone());
@@ -1773,6 +1807,7 @@ async fn run_switch_step(
                 None,
                 transaction_ids,
                 error.to_string(),
+                None,
             ));
         }
     };
@@ -1799,7 +1834,8 @@ async fn run_switch_step(
                 None,
                 None,
                 transaction_ids,
-                error.to_string(),
+                format_ptp_error(&error),
+                StepFailure::from_ptp_error(&error),
             ));
         }
     };
@@ -1814,6 +1850,7 @@ async fn run_switch_step(
             None,
             transaction_ids,
             error.to_string(),
+            None,
         ));
     }
 
@@ -1832,6 +1869,7 @@ async fn run_switch_step(
             None,
             transaction_ids,
             "handoff timed out before the old command endpoint became unavailable".into(),
+            None,
         ));
     }
     trace.set_mode(switch.to.clone());
@@ -1845,6 +1883,7 @@ async fn run_switch_step(
             None,
             transaction_ids,
             error.to_string(),
+            None,
         ));
     }
     *live_view_started = false;
@@ -1874,7 +1913,8 @@ async fn run_switch_step(
                 Some(switch.checkpoint.clone()),
                 Some(*session_index),
                 transaction_ids,
-                error.to_string(),
+                format_ptp_error(&error),
+                StepFailure::from_ptp_error(&error),
             ));
         }
     };
@@ -1931,6 +1971,7 @@ async fn run_switch_step(
         }),
         expectation_mismatch: mismatch,
         error: None,
+        failure: None,
     })
 }
 
@@ -1944,6 +1985,7 @@ fn failed_switch_report(
     after_session_index: Option<u32>,
     transaction_ids: Vec<u32>,
     error: String,
+    failure: Option<StepFailure>,
 ) -> SessionStepReport {
     SessionStepReport {
         id: switch.id.clone(),
@@ -1966,6 +2008,7 @@ fn failed_switch_report(
         }),
         expectation_mismatch: None,
         error: Some(error),
+        failure,
     }
 }
 
@@ -3196,13 +3239,28 @@ steps:
             &[(0x9101, b"action-payload"), (0x9103, b"cleanup-payload")],
         )
         .await;
-        result.expect_err("action failure must fail the session");
+        let error = result.expect_err("action failure must fail the session");
+        let extracted = StepFailure::from_anyhow(&error).expect("session error carries failure");
+        assert_eq!(extracted.kind, crate::StepFailureKind::Other);
+        assert_eq!(
+            extracted.context.get("operation").map(String::as_str),
+            Some("0x9102")
+        );
+        assert_eq!(
+            extracted.context.get("response").map(String::as_str),
+            Some("0x2002")
+        );
 
         let report: Value =
             serde_json::from_slice(&std::fs::read(root.join("session-report.json")).unwrap())
                 .unwrap();
+        assert!(report["steps"][0].get("failure").is_none());
         let failed = &report["steps"][1];
         let cleanup = &failed["cleanupAttempt"];
+        assert_eq!(failed["failure"]["kind"], "Other");
+        assert_eq!(failed["failure"]["context"]["operation"], "0x9102");
+        assert_eq!(failed["failure"]["context"]["response"], "0x2002");
+        assert_eq!(report["terminalFailure"], failed["failure"]);
         let payloads: Vec<_> = failed["payloads"]
             .as_array()
             .unwrap()
@@ -3226,6 +3284,10 @@ steps:
         assert_eq!(cleanup["action"], "stopLiveView");
         assert_eq!(cleanup["status"], "failed");
         assert!(cleanup["error"].as_str().unwrap().contains("0x2002"));
+        assert!(cleanup["error"].as_str().unwrap().contains("Other"));
+        assert_eq!(cleanup["failure"]["kind"], "Other");
+        assert_eq!(cleanup["failure"]["context"]["operation"], "0x9103");
+        assert_eq!(cleanup["failure"]["context"]["response"], "0x2002");
         let cleanup_ids = cleanup["transactionIds"].as_array().unwrap();
         assert_eq!(action_ids.len(), 2);
         assert_eq!(cleanup_ids.len(), 1);
@@ -3233,6 +3295,93 @@ steps:
             .iter()
             .all(|transaction_id| !cleanup_ids.contains(transaction_id)));
         assert_eq!(cleanup["payloads"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn classified_action_failure_records_kind_and_context_in_session_report() {
+        let manifest = r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: Session, firmware: "1" }
+connections:
+  app:
+    commandFraming: compressed
+    bindings: { command: 50000 }
+    modes: [image-transfer]
+    entries:
+      - to: image-transfer
+        steps: [{ sendOp: "0x9001" }]
+    actions:
+      enumerateObjects:
+        mode: image-transfer
+        initiator:
+          steps:
+            - sendOp: "0x9050"
+          failureConditions:
+            - operation: "0x9050"
+              whenResponseCodes: ["0x2019"]
+              condition: mediaSlotUnavailable
+              context:
+                slot: "1"
+              evidence: [docTest]
+"#;
+        let store = ConfigStore::from_bundle(manifest.into(), None).unwrap();
+        let (result, root, _observation, _calls, _temp) = run_fake_session_with_store(
+            store,
+            r#"
+schema: camera-initiator-session/v1
+steps:
+  - { id: enter, kind: entry, to: image-transfer }
+  - { id: enumerate, kind: action, action: enumerateObjects }
+"#,
+            &[(0x9050, 0x2019)],
+            &[],
+        )
+        .await;
+        let error = result.expect_err("classified failure must fail the session");
+        let rendered = error.to_string();
+        assert!(rendered.contains("ConditionRejected"), "{rendered}");
+        assert!(
+            rendered.contains("condition=mediaSlotUnavailable"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("slot=1"), "{rendered}");
+
+        let report: Value =
+            serde_json::from_slice(&std::fs::read(root.join("session-report.json")).unwrap())
+                .unwrap();
+        assert_eq!(report["schema"], SESSION_REPORT_SCHEMA);
+        assert_eq!(report["status"], "failed");
+        assert!(report["steps"][0].get("failure").is_none());
+
+        let failed = &report["steps"][1];
+        assert_eq!(failed["id"], "enumerate");
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["failure"]["step"], "steps[0].sendOp");
+        assert_eq!(failed["failure"]["kind"], "ConditionRejected");
+        assert_eq!(
+            failed["failure"]["detail"],
+            "operation 0x9050 returned 0x2019"
+        );
+        assert_eq!(
+            failed["failure"]["context"]["condition"],
+            "mediaSlotUnavailable"
+        );
+        assert_eq!(failed["failure"]["context"]["slot"], "1");
+        assert_eq!(failed["failure"]["context"]["operation"], "0x9050");
+        assert_eq!(failed["failure"]["context"]["response"], "0x2019");
+        assert!(failed["failure"]["context"]["transactionId"]
+            .as_str()
+            .and_then(|id| id.parse::<u32>().ok())
+            .is_some());
+        assert_eq!(report["terminalFailure"], failed["failure"]);
+        assert!(report["terminalError"]
+            .as_str()
+            .unwrap()
+            .contains("ConditionRejected"));
+        assert!(report["terminalError"]
+            .as_str()
+            .unwrap()
+            .contains("condition=mediaSlotUnavailable"));
     }
 
     #[tokio::test]
@@ -3332,6 +3481,7 @@ steps:
             status: RunStatus::Succeeded,
             steps: Vec::new(),
             terminal_error: None,
+            terminal_failure: None,
             cleanup_warning: None,
             artifacts: SessionArtifacts {
                 report: "session-report.json".into(),
