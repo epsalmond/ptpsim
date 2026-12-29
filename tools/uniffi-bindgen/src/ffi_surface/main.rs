@@ -24,8 +24,8 @@ const PREAMBLE: &str = "\
 ";
 
 const USAGE: &str = "\
-usage: ffi-surface snapshot --library <lib> --config <uniffi.toml> --lockfile <Cargo.lock> --output <file>
-       ffi-surface check    --library <lib> --config <uniffi.toml> --lockfile <Cargo.lock> --baseline <file>
+usage: ffi-surface snapshot --library <lib> --config <uniffi.toml> --lockfile <Cargo.lock> --crate <crate> --output <file>
+       ffi-surface check    --library <lib> --config <uniffi.toml> --lockfile <Cargo.lock> --crate <crate> --baseline <file>
        ffi-surface cfg-scan --crate-dir <dir>";
 
 struct Args {
@@ -33,25 +33,35 @@ struct Args {
     library: PathBuf,
     config: PathBuf,
     lockfile: PathBuf,
+    crate_name: String,
     file: PathBuf,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args = std::env::args().skip(1);
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I>(args: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut args = args.into_iter();
     let command = args.next().ok_or(USAGE)?;
     let file_flag = match command.as_str() {
         "snapshot" => "--output",
         "check" => "--baseline",
         _ => return Err(USAGE.into()),
     };
-    let (mut library, mut config, mut lockfile, mut file) = (None, None, None, None);
+    let (mut library, mut config, mut lockfile, mut crate_name, mut file) =
+        (None, None, None, None, None);
     while let Some(flag) = args.next() {
-        let value = args.next().map(PathBuf::from).ok_or(USAGE)?;
+        let value = args.next().ok_or(USAGE)?;
         match flag.as_str() {
-            "--library" => library = Some(value),
-            "--config" => config = Some(value),
-            "--lockfile" => lockfile = Some(value),
-            f if f == file_flag => file = Some(value),
+            "--library" => library = Some(PathBuf::from(value)),
+            "--config" => config = Some(PathBuf::from(value)),
+            "--lockfile" => lockfile = Some(PathBuf::from(value)),
+            "--crate" => crate_name = Some(value.replace('-', "_")),
+            f if f == file_flag => file = Some(PathBuf::from(value)),
             _ => return Err(USAGE.into()),
         }
     }
@@ -60,6 +70,7 @@ fn parse_args() -> Result<Args, String> {
         library: library.ok_or(USAGE)?,
         config: config.ok_or(USAGE)?,
         lockfile: lockfile.ok_or(USAGE)?,
+        crate_name: crate_name.filter(|s| !s.is_empty()).ok_or(USAGE)?,
         file: file.ok_or(USAGE)?,
     })
 }
@@ -82,7 +93,12 @@ fn current_surface(args: &Args) -> Result<Vec<compare::Item>, String> {
     let config: toml::Table = toml::from_str(&read(&args.config)?)
         .map_err(|e| format!("{}: {e}", args.config.display()))?;
     let version = render::generator_version(&read(&args.lockfile)?)?;
-    render::items(metadata, &render::config_entries(&config), &version)
+    render::items(
+        metadata,
+        &render::config_entries(&config),
+        &version,
+        &args.crate_name,
+    )
 }
 
 fn report(baseline: &str, findings: &[Finding]) -> String {
@@ -272,6 +288,53 @@ mod tests {
             summary: summary.into(),
             detail: Vec::new(),
         }
+    }
+
+    #[test]
+    fn parse_args_normalizes_and_requires_crate_name() {
+        let parsed = parse_args_from([
+            "check".into(),
+            "--library".into(),
+            "lib.a".into(),
+            "--config".into(),
+            "uniffi.toml".into(),
+            "--lockfile".into(),
+            "Cargo.lock".into(),
+            "--crate".into(),
+            "camera-protocol-ffi".into(),
+            "--baseline".into(),
+            "ffi-surface.txt".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.crate_name, "camera_protocol_ffi");
+
+        assert!(parse_args_from([
+            "check".into(),
+            "--library".into(),
+            "lib.a".into(),
+            "--config".into(),
+            "uniffi.toml".into(),
+            "--lockfile".into(),
+            "Cargo.lock".into(),
+            "--baseline".into(),
+            "ffi-surface.txt".into(),
+        ])
+        .is_err());
+
+        assert!(parse_args_from([
+            "check".into(),
+            "--library".into(),
+            "lib.a".into(),
+            "--config".into(),
+            "uniffi.toml".into(),
+            "--lockfile".into(),
+            "Cargo.lock".into(),
+            "--crate".into(),
+            String::new(),
+            "--baseline".into(),
+            "ffi-surface.txt".into(),
+        ])
+        .is_err());
     }
 
     #[test]

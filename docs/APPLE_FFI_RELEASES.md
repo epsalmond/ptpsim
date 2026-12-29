@@ -114,12 +114,21 @@ types the Swift generator keeps `Equatable` only if the type exports `Eq`,
 keeps `Hashable` only if it exports `Hash`, and drops `Codable` (when
 enabled); the Kotlin generator adds `Disposable`.
 
+Items and type references owned by `camera_protocol_ffi` appear by their
+unqualified name. Items and type references owned by any other crate are
+prefixed with `<crate>::` (the leading crate segment of the UniFFI module
+path), because UniFFI places each crate in its own Swift module and Kotlin
+package. Moving an item between submodules of the same crate does not change
+the snapshot. Moving an item to another crate removes the old name (breaking)
+and adds the new one, and two crates exporting the same type name keep
+distinct snapshot keys.
+
 Every difference fails the job. The report labels each difference so the
 author knows whether the pull request breaks consumers:
 
 | Change | Label |
 | --- | --- |
-| Item removed or renamed | Breaking for consumers |
+| Item removed, renamed, or moved to another crate | Breaking for consumers |
 | Function, constructor, or method signature changed (parameter names or types, return type, `async`, `throws`); a parameter that loses its default; a parameter added to a method | Breaking for consumers |
 | Record field removed, reordered, its type changed, or its default removed; a field added without a default, or added before an existing field | Breaking for consumers |
 | Record or enum starts or stops reaching an object (`contains_object`) and loses a Swift conformance it does not export, or Kotlin `Disposable` | Breaking for consumers |
