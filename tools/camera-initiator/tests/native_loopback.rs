@@ -3625,8 +3625,9 @@ fn replay_steps_from_bundle() -> (Vec<serde_yaml::Value>, usize) {
 /// #570 / #605: over real TCP on the shipped consolidated manifest, the app
 /// video selector moves the simulator into `shooting/video` with live view
 /// intact. The captured `0x9020`/`0x9021` pair and `0x9027` replay with OK
-/// replies, stills-only `0x100E` is refused in video, and stills works again
-/// after the selector returns. The `0x100E` refusal is the wire-visible
+/// replies, stills-only `0x100E` is refused in video (simulator-side refusal;
+/// real fw 2.51 leaves `0x100E` unacknowledged), and stills works again after
+/// the selector returns. The `0x100E` refusal is the wire-visible
 /// discriminator: before #570 the simulator stayed in stills and accepted it.
 #[tokio::test]
 async fn app_video_selector_replays_the_captured_pair_over_tcp() {

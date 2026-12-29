@@ -1883,16 +1883,13 @@ fn app_video_answers_carried_rows_and_refuses_stills_only_rows() {
     write_d246(&mut e, 10, 1);
     assert_eq!(e.state().active_mode.as_deref(), Some("shooting/video"));
 
-    // Rows observed returning 0x2001 in app shooting/video (docAppFw251, #605),
-    // including the AF lock/release pair 0x9026 and 0x9027.
+    // Rows observed returning 0x2001 in app shooting/video (docAppFw251, #605).
     let mut tid = 20;
     for (code, params) in [
         (0x9022u16, vec![]),
         (0x902c, vec![1]),
         (0x902d, vec![1]),
         (0x902e, vec![1]),
-        (0x9026, vec![0x0403_0504]),
-        (0x9027, vec![]),
     ] {
         tid += 1;
         assert_eq!(
@@ -1901,6 +1898,41 @@ fn app_video_answers_carried_rows_and_refuses_stills_only_rows() {
             "{code:#06x} is accepted in app video"
         );
     }
+
+    // AF lock/release (0x9026/0x9027) is accepted and functional in app video:
+    // 0xD209 settles 0 -> 1 after 2 polls and resets 1 -> 0 on 0x9027.
+    tid += 1;
+    assert_eq!(read_u16(&mut e, tid, 0xd209), 0);
+    tid += 1;
+    assert_eq!(
+        response_code(&e.on_operation(&req(0x9026, tid, vec![0x0403_0504]), None)),
+        0x2001,
+        "0x9026 is accepted in app video"
+    );
+    tid += 1;
+    assert_eq!(
+        read_u16(&mut e, tid, 0xd209),
+        0,
+        "first 0xd209 poll is pre-settle in app video"
+    );
+    tid += 1;
+    assert_eq!(
+        read_u16(&mut e, tid, 0xd209),
+        1,
+        "second 0xd209 poll settles to locked (1) in app video"
+    );
+    tid += 1;
+    assert_eq!(
+        response_code(&e.on_operation(&req(0x9027, tid, vec![]), None)),
+        0x2001,
+        "0x9027 is accepted in app video"
+    );
+    tid += 1;
+    assert_eq!(
+        read_u16(&mut e, tid, 0xd209),
+        0,
+        "0x9027 resets 0xd209 back to idle (0) in app video"
+    );
 
     // The shared 0x100E row stays stills-only so app video refuses it with
     // 0x2005 in the simulator. On firmware 2.51 hardware (docAppFw251, #605),

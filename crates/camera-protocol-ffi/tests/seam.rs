@@ -2870,8 +2870,9 @@ fn detect_mode_uses_the_connection_for_the_app_video_selector() {
     assert!(matches!(in_video(0x9026), Availability::Available));
     assert!(matches!(in_video(0x9027), Availability::Available));
     assert!(matches!(in_video(0x100e), Availability::WrongMode));
-    // No entry leaves video for image transfer directly; a client returns to
-    // stills first.
+    // No direct in-session entry leaves video for image transfer; leaving
+    // shooting/video for image-transfer requires BLE AP re-establishment
+    // (matching shooting/stills -> image-transfer; docAppFw251, #605).
     assert!(s
         .mode_entry(
             "app".into(),
