@@ -1470,6 +1470,28 @@ fn af_lock_round_trips_from_the_consolidated_manifest() {
 }
 
 #[test]
+fn app_autofocus_lock_action_polls_d212_for_d209_result() {
+    let manifest = consolidated();
+    let lock = manifest
+        .action("app", ActionVerb::AutofocusLock)
+        .expect("app autofocusLock action")
+        .clone();
+    let mut e = engine();
+    e.bind_connection("app");
+    assert_ok(&e.on_operation(&req(0x1002, 1, vec![1]), None));
+
+    let out = walk_ptpip_in(
+        &mut e,
+        &lock.initiator().expect("lock initiator").steps,
+        &BTreeMap::from([("afArea".into(), "151389187".into())]),
+        Some("app"),
+    )
+    .expect("app autofocusLock resolves 0xD209 = 1 via 0xD212 polling");
+    assert_eq!(out.await_iterations, vec![2]);
+    assert_eq!(out.observed.get(0xd209), Some(1));
+}
+
+#[test]
 fn pcss_autofocus_responder_transitions_use_bundled_invocations() {
     let mut e = engine();
     e.bind_connection("wireless-tether");

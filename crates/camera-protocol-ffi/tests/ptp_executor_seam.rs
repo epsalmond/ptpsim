@@ -782,7 +782,7 @@ struct EngineTransport {
     truncate_standard_data: AtomicBool,
     standard_data_total_override: Mutex<Option<u64>>,
     duplicate_single_frame_data: AtomicBool,
-    data_override: Mutex<Option<DataOverride>>,
+    data_override: Mutex<VecDeque<DataOverride>>,
     close_calls: AtomicUsize,
     reopen_calls: AtomicUsize,
 }
@@ -811,7 +811,7 @@ impl EngineTransport {
             truncate_standard_data: AtomicBool::new(false),
             standard_data_total_override: Mutex::new(None),
             duplicate_single_frame_data: AtomicBool::new(false),
-            data_override: Mutex::new(None),
+            data_override: Mutex::new(VecDeque::new()),
             close_calls: AtomicUsize::new(0),
             reopen_calls: AtomicUsize::new(0),
         }
@@ -819,6 +819,10 @@ impl EngineTransport {
 
     fn operations(&self) -> Vec<u16> {
         self.state.lock().expect("state").operations.clone()
+    }
+
+    fn requests(&self) -> Vec<(u16, Vec<u32>)> {
+        self.state.lock().expect("state").requests.clone()
     }
 
     fn opened_channels(&self) -> Vec<SocketRole> {
@@ -939,7 +943,16 @@ impl EngineTransport {
     }
 
     fn override_next_data(&self, operation: u16, params: Vec<u32>, payload: Vec<u8>) {
-        *self.data_override.lock().expect("data override") = Some((operation, params, payload));
+        let mut queue = self.data_override.lock().expect("data override");
+        queue.clear();
+        queue.push_back((operation, params, payload));
+    }
+
+    fn queue_data_override(&self, operation: u16, params: Vec<u32>, payload: Vec<u8>) {
+        self.data_override
+            .lock()
+            .expect("data override")
+            .push_back((operation, params, payload));
     }
 
     fn decode(&self, frame: &[u8]) -> Result<PtpIpPacket, PtpTransportError> {
@@ -974,13 +987,10 @@ impl EngineTransport {
     ) -> Result<(), PtpTransportError> {
         let mut queue_data = |mut payload: Vec<u8>| -> Result<(), PtpTransportError> {
             let mut data_override = self.data_override.lock().expect("data override");
-            if data_override
-                .as_ref()
-                .is_some_and(|(operation, params, _)| {
-                    *operation == request.code && *params == request.params
-                })
-            {
-                payload = data_override.take().expect("matched above").2;
+            if data_override.front().is_some_and(|(operation, params, _)| {
+                *operation == request.code && *params == request.params
+            }) {
+                payload = data_override.pop_front().expect("matched above").2;
             }
             drop(data_override);
             match self.framing {
@@ -1452,14 +1462,86 @@ fn real_gfx_autofocus_runs_event_then_poll_in_rust() {
     ))
     .expect("autofocus action succeeds");
 
-    let operations = transport.operations();
-    assert_eq!(operations[before], 0x9026);
-    assert!(operations[before + 1..]
-        .iter()
-        .all(|operation| *operation == 0x1015));
+    let requests = transport.requests();
+    let af_requests = &requests[before..];
+    assert_eq!(af_requests[0], (0x9026, vec![0x0906_0403]));
     assert!(
-        operations.len() >= before + 3,
-        "AF polls until the value settles"
+        af_requests[1..]
+            .iter()
+            .all(|request| *request == (0x1015, vec![0xd212])),
+        "app autofocusLock must poll 0xD212 after 0xC005, never direct 0xD209: {af_requests:?}"
+    );
+    assert!(
+        !af_requests
+            .iter()
+            .any(|request| *request == (0x1015, vec![0xd209])),
+        "direct GetDevicePropValue(0xD209) must not be issued: {af_requests:?}"
+    );
+    assert!(
+        af_requests.len() >= 3,
+        "AF polls 0xD212 until 0xD209 settles: {af_requests:?}"
+    );
+    assert!(outcome.steps_run >= 2);
+}
+
+#[test]
+fn real_gfx_autofocus_resolves_failure_from_d212_without_polling_d209() {
+    use protocol_primitives::quirk::{record_stream, RecordStreamLayout};
+
+    let transport = Arc::new(EngineTransport::new(
+        "app",
+        PtpFraming::Compressed,
+        PtpFraming::Usb,
+    ));
+    block_on(run_mode_entry(
+        store(),
+        "app".into(),
+        None,
+        "shooting/stills".into(),
+        transport.clone(),
+        Arc::new(Reports::default()),
+        Arc::new(Activities::default()),
+        Vec::new(),
+    ))
+    .expect("cold entry succeeds");
+    let before = transport.requests().len();
+
+    // Model pre-settle (0xD209 = 0) on poll 1 and AF failure (0xD209 = 2) on
+    // poll 2 inside 0xD212 (#723).
+    transport.queue_data_override(
+        0x1015,
+        vec![0xd212],
+        record_stream(&[(0xd209, 0)], &RecordStreamLayout::D212).expect("encode idle 0xD212"),
+    );
+    transport.queue_data_override(
+        0x1015,
+        vec![0xd212],
+        record_stream(&[(0xd209, 2)], &RecordStreamLayout::D212).expect("encode failure 0xD212"),
+    );
+
+    let outcome = block_on(run_initiator_action(
+        store(),
+        "app".into(),
+        ActionVerb::AutofocusLock,
+        transport.clone(),
+        Arc::new(Reports::default()),
+        Arc::new(Activities::default()),
+        vec![PtpRuntimeValue {
+            key: "afArea".into(),
+            value: 0x0403_0d01,
+        }],
+    ))
+    .expect("autofocusLock resolves terminal failure (0xD209 = 2) from 0xD212");
+
+    let requests = transport.requests();
+    let af_requests = &requests[before..];
+    assert_eq!(
+        af_requests,
+        &[
+            (0x9026, vec![0x0403_0d01]),
+            (0x1015, vec![0xd212]),
+            (0x1015, vec![0xd212]),
+        ]
     );
     assert!(outcome.steps_run >= 2);
 }
@@ -3849,7 +3931,7 @@ impl EngineTransport {
             truncate_standard_data: AtomicBool::new(false),
             standard_data_total_override: Mutex::new(None),
             duplicate_single_frame_data: AtomicBool::new(false),
-            data_override: Mutex::new(None),
+            data_override: Mutex::new(VecDeque::new()),
             close_calls: AtomicUsize::new(0),
             reopen_calls: AtomicUsize::new(0),
         }

@@ -291,13 +291,14 @@ connections:
         triggers:
           - postviewEvent: {}
         evidence: [wireAppPostview, wireReopenTrace, docLiveControls]
-      # Tap-to-AF (#35, #673, §5.5): lock S1 on a packed focus-area, await the
-      # AF completion event (0xC005), then read the lock result (0=idle,
-      # 1=success, 2=failure on app; docAppFw251). The packed area u32 is an
-      # app-supplied runtime slot: the app owns cursor->cell packing (StepParam
-      # carries no arithmetic), so ptpsim grows no packing vocabulary. Cache
-      # note (#723, docAppFw251): direct GetDevicePropValue(0xD209) stays frozen
-      # until GetDevicePropValue(0xD212) is read.
+      # Tap-to-AF (#35, #673, #723, §5.5): lock S1 on a packed focus-area, await
+      # the AF completion event (0xC005), then poll the 0xD212 record stream to
+      # read member 0xD209 (0=idle, 1=success, 2=failure on app; docAppFw251).
+      # Polling 0xD212 refreshes and carries member 0xD209; direct
+      # GetDevicePropValue(0xD209) stays stale on fw 2.51 until 0xD212 is read
+      # (#723, docAppFw251). The packed area u32 is an app-supplied runtime
+      # slot: the app owns cursor->cell packing (StepParam carries no
+      # arithmetic), so ptpsim grows no packing vocabulary.
       autofocusLock:
         mode: shooting/stills
         initiator:
@@ -305,7 +306,7 @@ connections:
           steps:
             - { sendOp: "0x9026", params: [{ runtime: afArea }] }
             - awaitUntil:
-                source: { event: { code: "0xc005", thenPoll: "0xd209" } }
+                source: { event: { code: "0xc005", thenPoll: "0xd212" } }
                 until:
                   any:
                     - { prop: "0xd209", eq: 1 }   # 0xD209 S1LockColor: 1 = locked
@@ -313,8 +314,9 @@ connections:
                 timeoutMs: 5000
                 # 0xC005 acknowledges the AF cycle, it does NOT carry the result:
                 # fw02.30 fires it ~100ms after 0x9026 while 0xD209 still reads
-                # pre-settle, so the post-event read re-polls at this cadence
-                # within timeoutMs (client application#157, #185).
+                # pre-settle, and fw 2.51 keeps direct 0x1015(0xD209) stale until
+                # 0xD212 is read, so the post-event read re-polls 0xD212 at this
+                # cadence within timeoutMs (client application#157, #185, #723).
                 intervalMs: 100
         evidence: [docLiveControls, docAppFw251]
       autofocusRelease:
@@ -1361,8 +1363,10 @@ properties:
   # 2=failure across shooting modes (2=failure was captured in shooting/stills;
   # 0 -> 1 -> 0 was captured in shooting/video); direct
   # GetDevicePropDesc(0xD209) returns 0x2001 with a 0-byte payload (#499),
-  # direct GetDevicePropValue(0xD209) stays cached until 0xD212 is read (#723),
-  # and SetDevicePropValue(0xD209) returns 0x2001 as a silent refusal (#229).
+  # direct GetDevicePropValue(0xD209) stays stale on fw 2.51 until 0xD212 is
+  # read (so app autofocusLock polls 0xD212 to refresh and read member 0xD209;
+  # #723, docAppFw251), and SetDevicePropValue(0xD209) returns 0x2001 as a
+  # silent refusal (#229).
   "0xd209":
     name: s1LockColor
     type: u16
@@ -1788,7 +1792,8 @@ events:
   # Fires when the shutter is pressed but the image isn't yet saved.
   "0xc004": { name: CapturePending,           destination: app, evidence: [wireAppPostview, docFujiPtpPropReference, wireReopenTrace] }
   # Fires when AF (0x9026 LockS1Lock) finishes; params are job counters, not AF
-  # coordinates. The app's AF await keys on this then reads 0xD209 (§5.5).
+  # coordinates. The app's AF await keys on this then polls 0xD212 to read
+  # member 0xD209 (§5.5, #723).
   "0xc005": { name: AFCAPTUER,                destination: app, evidence: [docFujiPtpPropReference] }
   # Standard PTP "image saved" event. Closes the capture cycle on the wire.
   "0x400d": { name: CaptureComplete,          destination: app, evidence: [wireAppPostview, docFujiPtpPropReference, wireReopenTrace] }

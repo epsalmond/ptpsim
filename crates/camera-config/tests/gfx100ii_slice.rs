@@ -2667,7 +2667,8 @@ fn app_autofocus_actions_lock_await_and_release() {
     use camera_config::AwaitSource;
     let m = gfx();
 
-    // Tap-to-AF lock recipe (#35): 0x9026(packed area) → await 0xC005 + read 0xD209.
+    // Tap-to-AF lock recipe (#35, #723): 0x9026(packed area) -> await 0xC005 +
+    // poll 0xD212 to refresh and read member 0xD209.
     let lock = m
         .action("app", ActionVerb::AutofocusLock)
         .expect("app.actions.autofocusLock");
@@ -2692,10 +2693,21 @@ fn app_autofocus_actions_lock_await_and_release() {
     match &aw.source {
         AwaitSource::Event { code, then_poll } => {
             assert_eq!(code, "0xc005");
-            assert_eq!(then_poll.as_deref(), Some("0xd209")); // hybrid: event then one read
+            assert_eq!(then_poll.as_deref(), Some("0xd212")); // event then poll 0xD212 record stream (#723)
         }
         other => panic!("expected an event source, got {other:?}"),
     }
+    let d212_payload = m
+        .property(0xd212)
+        .and_then(|prop| prop.payload.as_ref())
+        .expect("0xd212 record-stream payload");
+    assert!(
+        d212_payload
+            .members
+            .iter()
+            .any(|member| member.code().eq_ignore_ascii_case("0xd209")),
+        "0xd212 payload must carry member 0xd209 for autofocusLock until evaluation"
+    );
     match &aw.until {
         Predicate::Any { any } => {
             assert!(

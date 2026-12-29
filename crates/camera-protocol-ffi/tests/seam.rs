@@ -3076,13 +3076,13 @@ fn autofocus_actions_cross_the_hand_written_ffi_seam() {
         lock.initiator.as_ref().unwrap().steps[0],
         EntryStep::SendOp { op: 0x9026, .. }
     ));
-    // The AF await surfaces as an event-source AwaitUntil (event 0xC005 → read 0xD209).
+    // The AF await surfaces as an event-source AwaitUntil (event 0xC005 -> poll 0xD212, #723).
     assert!(matches!(
         &lock.initiator.as_ref().unwrap().steps[1],
         EntryStep::AwaitUntil {
             source: FfiAwaitSource::Event {
                 code: 0xc005,
-                then_poll: Some(0xd209)
+                then_poll: Some(0xd212)
             },
             ..
         }
