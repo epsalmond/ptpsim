@@ -2475,10 +2475,24 @@ valid non-OK PTP response code (standard `0x2000..=0x2FFF` or vendor
 `0xA000..=0xAFFF`, excluding `0x2001`). In that scope, direct
 `GetDevicePropValue` (`0x1015`) returns that response code, while
 `SetDevicePropValue`, `GetDeviceInfo`, and record-stream membership remain
-unaffected. `responseCode` is forbidden on all other property disposition kinds.
-Unsatisfied `requiresGate`, active queue-scoped computed values, and `valueless`
+unaffected.
+
+`directWriteRefused` on a property requires the same non-OK `responseCode`
+field. In that scope, direct `SetDevicePropValue` (`0x1016`) returns that
+response code without mutating stored state or decoding the payload, while
+`GetDevicePropValue`, `GetDevicePropDesc`, `GetDeviceInfo`, and record-stream
+membership remain unaffected. When multiple `directReadRefused` or
+`directWriteRefused` dispositions match the same scope, the first matching
+entry in declaration order applies.
+
+`responseCode` is forbidden on all property disposition kinds other than
+`directReadRefused` and `directWriteRefused`. On reads, unsatisfied
+`requiresGate`, active queue-scoped computed values, and `valueless`
 dispositions take precedence over `directReadRefused`, `descriptorUnsupported`,
-and `descriptorEmptyPayload`.
+and `descriptorEmptyPayload`. On writes, `valueless` takes precedence over
+`directWriteRefused`, which takes precedence over generic `access` refusal
+(`AccessDenied` for non-`readWrite` properties), payload decoding, and
+`silentRefusal`.
 
 Property and operation dispositions are exposed through
 `PropertyInfo.dispositions` (with `response_code: Option<u16>`) and

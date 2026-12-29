@@ -348,6 +348,28 @@ impl Property {
         })
     }
 
+    /// Non-OK response code when direct `SetDevicePropValue` is refused in the given scope.
+    pub fn direct_write_refusal_code(
+        &self,
+        connection: &str,
+        mode: Option<&str>,
+        observed: &PropView,
+    ) -> Option<u16> {
+        self.dispositions.iter().find_map(|d| {
+            (d.disposition == crate::model::PropertyDispositionKind::DirectWriteRefused
+                && disposition_scope_matches(
+                    &d.connections,
+                    &d.modes,
+                    &d.when,
+                    connection,
+                    mode,
+                    observed,
+                ))
+            .then(|| d.response_code.as_deref().and_then(parse_hex_code))
+            .flatten()
+        })
+    }
+
     fn static_value_label(&self, value: i64) -> Option<&str> {
         self.value_rows
             .iter()

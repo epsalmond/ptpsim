@@ -216,6 +216,68 @@ properties:
 }
 
 #[test]
+fn direct_write_refused_validates_roundtrips_and_queries() {
+    let manifest = CameraManifest::from_yaml(
+        r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: Dispositions, firmware: "1" }
+connections:
+  app: {}
+  usb: {}
+modes:
+  reserved-photo-receive: {}
+  shooting/stills: {}
+properties:
+  "0x500e": { name: exposureProgram, type: u16 }
+  "0xdf41":
+    name: reservedPhotoObjectCount
+    type: u32
+    access: readOnly
+    dispositions:
+      - disposition: directWriteRefused
+        responseCode: "0x200a"
+        connections: [app]
+        modes: [reserved-photo-receive]
+      - disposition: directWriteRefused
+        responseCode: "0x2007"
+        connections: [app]
+        when: { prop: "0x500e", eq: 4 }
+"#,
+    )
+    .expect("valid directWriteRefused dispositions load");
+
+    let prop = &manifest.properties["0xdf41"];
+    let empty = PropView::new();
+    let mode_s = PropView::new().with(0x500e, 4);
+
+    // First matching entry in declaration order wins when both match.
+    assert_eq!(
+        prop.direct_write_refusal_code("app", Some("reserved-photo-receive"), &mode_s),
+        Some(0x200a)
+    );
+    // Mode-scoped entry does not match shooting/stills; predicate-scoped entry does.
+    assert_eq!(
+        prop.direct_write_refusal_code("app", Some("shooting/stills"), &mode_s),
+        Some(0x2007)
+    );
+    assert_eq!(
+        prop.direct_write_refusal_code("app", Some("shooting/stills"), &empty),
+        None
+    );
+    // Non-matching connection returns None.
+    assert_eq!(
+        prop.direct_write_refusal_code("usb", Some("reserved-photo-receive"), &mode_s),
+        None
+    );
+
+    let reloaded = CameraManifest::from_yaml(&manifest.to_yaml().unwrap()).unwrap();
+    assert_eq!(
+        reloaded.properties["0xdf41"].dispositions,
+        prop.dispositions
+    );
+}
+
+#[test]
 fn descriptor_empty_payload_validates_roundtrips_and_queries() {
     let manifest = CameraManifest::from_yaml(
         r#"
@@ -305,20 +367,36 @@ fn property_disposition_response_code_contract_is_enforced_at_load() {
             "must not be 0x2001",
         ),
         (
+            "disposition: directWriteRefused",
+            "directWriteRefused requires responseCode",
+        ),
+        (
+            "disposition: directWriteRefused\n        responseCode: \"0xzzzz\"",
+            "not a hex response code",
+        ),
+        (
+            "disposition: directWriteRefused\n        responseCode: \"0x1016\"",
+            "not a PTP response code",
+        ),
+        (
+            "disposition: directWriteRefused\n        responseCode: \"0x2001\"",
+            "must not be 0x2001",
+        ),
+        (
             "disposition: valueless\n        responseCode: \"0x2007\"",
-            "valid only for directReadRefused",
+            "valid only for directReadRefused or directWriteRefused",
         ),
         (
             "disposition: silentRefusal\n        responseCode: \"0x2007\"",
-            "valid only for directReadRefused",
+            "valid only for directReadRefused or directWriteRefused",
         ),
         (
             "disposition: descriptorUnsupported\n        responseCode: \"0x2007\"",
-            "valid only for directReadRefused",
+            "valid only for directReadRefused or directWriteRefused",
         ),
         (
             "disposition: descriptorEmptyPayload\n        responseCode: \"0x2007\"",
-            "valid only for directReadRefused",
+            "valid only for directReadRefused or directWriteRefused",
         ),
     ];
 

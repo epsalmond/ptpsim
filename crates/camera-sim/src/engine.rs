@@ -2355,6 +2355,15 @@ impl Engine {
         prop.direct_read_refusal_code(&self.connection, self.disposition_mode(), &observed)
     }
 
+    fn property_direct_write_refusal(&self, code: u16) -> Option<u16> {
+        let prop = self.manifest.property(code)?;
+        if prop.dispositions.is_empty() {
+            return None;
+        }
+        let observed = self.observed_view();
+        prop.direct_write_refusal_code(&self.connection, self.disposition_mode(), &observed)
+    }
+
     fn operation_is_silent(&self, code: u16) -> bool {
         let Some(op) = self.manifest.operation(code) else {
             return false;
@@ -2804,17 +2813,22 @@ impl Engine {
         let Some(prop) = self.manifest.property(code) else {
             return Self::err(tid, resp::DEVICE_PROP_NOT_SUPPORTED);
         };
+        // A valueless property has no value to write in this scope, so the write
+        // is refused the same way the two reads are, ahead of directWriteRefused,
+        // generic read-only access denial, and silentRefusal (#464, #229).
+        if self.property_is_valueless(code) {
+            return Self::err(tid, resp::DEVICE_PROP_NOT_SUPPORTED);
+        }
+        // Wire-confirmed direct write refusal (#229) outranks generic read-only
+        // ACCESS_DENIED and payload decoding so mismatched payloads still return
+        // the camera's exact response code.
+        if let Some(response_code) = self.property_direct_write_refusal(code) {
+            return Self::err(tid, response_code);
+        }
         // The manifest's declared access is the write claim; anything else is
         // get-only, matching the DevicePropDesc the camera reports (#407).
         if prop.access != Some(camera_config::PropertyAccess::ReadWrite) {
             return Self::err(tid, resp::ACCESS_DENIED);
-        }
-        // A valueless property has no value to write in this scope, so the write
-        // is refused the same way the two reads are — not silently swallowed
-        // (#464). Checked ahead of the silentRefusal disposition: absence
-        // outranks a latched-but-present value.
-        if self.property_is_valueless(code) {
-            return Self::err(tid, resp::DEVICE_PROP_NOT_SUPPORTED);
         }
         let datatype = datatype_of(prop.ptype.as_deref());
         let Some(bytes) = data_in else {
@@ -5447,5 +5461,108 @@ properties:
         assert_eq!(engine.phase(), Phase::Streaming);
         assert!(engine.channel_ready(camera_config::SocketRole::Event));
         assert!(engine.channel_ready(camera_config::SocketRole::LiveView));
+    }
+
+    #[test]
+    fn direct_write_refused_returns_declared_code_and_respects_precedence() {
+        let manifest = CameraManifest::from_yaml(
+            r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: WriteRefusal, firmware: "1" }
+connections:
+  app: {}
+  usb: {}
+properties:
+  "0x500e": { name: exposureProgram, type: u16, access: readWrite, initialValue: 1 }
+  "0xdf41":
+    name: reservedPhotoObjectCount
+    type: u32
+    access: readOnly
+    initialValue: 3
+    dispositions:
+      - disposition: directWriteRefused
+        responseCode: "0x200a"
+        connections: [app]
+  "0x5001":
+    name: precedenceProp
+    type: u32
+    access: readWrite
+    initialValue: 10
+    dispositions:
+      - disposition: directWriteRefused
+        responseCode: "0x2007"
+        connections: [app]
+      - disposition: silentRefusal
+        connections: [app]
+      - disposition: valueless
+        connections: [app]
+        when: { prop: "0x500e", eq: 9 }
+"#,
+        )
+        .unwrap();
+
+        let mut app_engine = Engine::new(manifest.clone(), empty_store());
+        app_engine.bind_connection("app");
+        assert_ok_open(&mut app_engine);
+
+        // Matching directWriteRefused overrides generic readOnly ACCESS_DENIED
+        // and runs ahead of payload decoding (both 4-byte u32 and 2-byte u16).
+        assert_eq!(
+            response_code_of(app_engine.on_operation(
+                &req(op::SET_DEVICE_PROP_VALUE, 2, vec![0xdf41]),
+                Some(&0u32.to_le_bytes()),
+            )),
+            resp::DEVICE_PROP_NOT_SUPPORTED
+        );
+        assert_eq!(
+            response_code_of(app_engine.on_operation(
+                &req(op::SET_DEVICE_PROP_VALUE, 3, vec![0xdf41]),
+                Some(&0u16.to_le_bytes()),
+            )),
+            resp::DEVICE_PROP_NOT_SUPPORTED
+        );
+        // Stored value and direct read remain unaffected.
+        assert_eq!(poll(&mut app_engine, 0xdf41, 4), 3);
+
+        // directWriteRefused outranks silentRefusal when both match.
+        assert_eq!(
+            response_code_of(app_engine.on_operation(
+                &req(op::SET_DEVICE_PROP_VALUE, 5, vec![0x5001]),
+                Some(&99u32.to_le_bytes()),
+            )),
+            resp::INVALID_CODE_FORMAT
+        );
+        assert_eq!(poll(&mut app_engine, 0x5001, 6), 10);
+
+        // valueless outranks directWriteRefused when its predicate matches.
+        assert!(reply_is_ok(&app_engine.on_operation(
+            &req(op::SET_DEVICE_PROP_VALUE, 7, vec![0x500e]),
+            Some(&9u16.to_le_bytes()),
+        )));
+        assert_eq!(
+            response_code_of(app_engine.on_operation(
+                &req(op::SET_DEVICE_PROP_VALUE, 8, vec![0x5001]),
+                Some(&99u32.to_le_bytes()),
+            )),
+            resp::DEVICE_PROP_NOT_SUPPORTED
+        );
+
+        // Outside the matching connection, generic readOnly ACCESS_DENIED and
+        // normal readWrite behavior apply.
+        let mut usb_engine = Engine::new(manifest, empty_store());
+        usb_engine.bind_connection("usb");
+        assert_ok_open(&mut usb_engine);
+        assert_eq!(
+            response_code_of(usb_engine.on_operation(
+                &req(op::SET_DEVICE_PROP_VALUE, 2, vec![0xdf41]),
+                Some(&0u32.to_le_bytes()),
+            )),
+            resp::ACCESS_DENIED
+        );
+        assert!(reply_is_ok(&usb_engine.on_operation(
+            &req(op::SET_DEVICE_PROP_VALUE, 3, vec![0x5001]),
+            Some(&99u32.to_le_bytes()),
+        )));
+        assert_eq!(poll(&mut usb_engine, 0x5001, 4), 99);
     }
 }

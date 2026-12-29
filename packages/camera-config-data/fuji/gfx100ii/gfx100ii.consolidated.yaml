@@ -16627,6 +16627,13 @@ properties:
     evidence:
     - wireAutoImageTransfer
     - docAppFw251
+    dispositions:
+    - evidence:
+      - docAppFw251
+      connections:
+      - app
+      disposition: directWriteRefused
+      responseCode: '0x200a'
 workflows: {}
 media:
   formats:

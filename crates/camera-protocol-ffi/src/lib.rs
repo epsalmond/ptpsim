@@ -1928,6 +1928,7 @@ pub enum PropertyDispositionKind {
     DescriptorUnsupported,
     DescriptorEmptyPayload,
     DirectReadRefused,
+    DirectWriteRefused,
 }
 
 impl From<cc::PropertyDispositionKind> for PropertyDispositionKind {
@@ -1938,6 +1939,7 @@ impl From<cc::PropertyDispositionKind> for PropertyDispositionKind {
             cc::PropertyDispositionKind::DescriptorUnsupported => Self::DescriptorUnsupported,
             cc::PropertyDispositionKind::DescriptorEmptyPayload => Self::DescriptorEmptyPayload,
             cc::PropertyDispositionKind::DirectReadRefused => Self::DirectReadRefused,
+            cc::PropertyDispositionKind::DirectWriteRefused => Self::DirectWriteRefused,
         }
     }
 }
@@ -1959,7 +1961,11 @@ impl PropertyDispositionInfo {
     /// predicate as `None` would widen a narrow scope into an always-on one.
     fn try_map(value: &cc::PropertyDisposition) -> Option<Self> {
         let response_code = match (value.disposition, value.response_code.as_deref()) {
-            (cc::PropertyDispositionKind::DirectReadRefused, Some(raw)) => {
+            (
+                cc::PropertyDispositionKind::DirectReadRefused
+                | cc::PropertyDispositionKind::DirectWriteRefused,
+                Some(raw),
+            ) => {
                 let code = parse_hex_code(raw)?;
                 if !ptp_core::codes::resp::is_response_code(code)
                     || code == ptp_core::codes::resp::OK
@@ -1968,7 +1974,11 @@ impl PropertyDispositionInfo {
                 }
                 Some(code)
             }
-            (cc::PropertyDispositionKind::DirectReadRefused, None) => return None,
+            (
+                cc::PropertyDispositionKind::DirectReadRefused
+                | cc::PropertyDispositionKind::DirectWriteRefused,
+                None,
+            ) => return None,
             (_, None) => None,
             (_, Some(_)) => return None,
         };
