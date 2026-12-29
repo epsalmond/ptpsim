@@ -3926,9 +3926,9 @@ impl ConfigStore {
             })
     }
 
-    /// Encode a property label to wire bytes using the manifest row/sentinel data
-    /// and the property's declared width. This is the app-facing replacement for
-    /// per-vendor value switch tables.
+    /// Encode a property label to wire bytes using the manifest row, sentinel,
+    /// and numeric decoder data plus the property's declared width. This is the
+    /// app-facing replacement for per-vendor value switch tables.
     pub fn encode_property(&self, prop: u16, label: String) -> Result<Vec<u8>, CodecError> {
         let raw = self
             .inner
