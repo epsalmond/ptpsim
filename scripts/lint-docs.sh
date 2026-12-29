@@ -155,6 +155,18 @@ self_test() {
     printf '%s\n' 'See [missing](../missing.yml).' >notes/sub.md
     run_case fail 'broken nested non-Markdown relative link' 'notes/sub.md:1: broken relative link -> ../missing.yml'
 
+    printf '%s\n' 'root data' >root.txt
+    mkdir -p notes
+    printf '%s\n' 'See [r](root.txt).' >notes/sub.md
+    run_case fail 'relative link does not fall back to repo root' 'notes/sub.md:1: broken relative link -> root.txt'
+
+    printf '%s\n' 'paren target' >'file(1).txt'
+    printf '%s\n' 'See [doc](file(1).txt) and [escaped](file\(1\).txt).' >>guide.md
+    run_case pass 'balanced and escaped parentheses in relative link'
+
+    printf '%s\n' 'See [doc](<missing).yml>).' >>guide.md
+    run_case fail 'angle-bracketed link destination containing parenthesis' 'guide.md:4: broken relative link -> missing).yml'
+
     {
         printf '%s\n' 'External [site](https://example.invalid/missing.yml) and [mail](mailto:test@example.invalid).'
         # shellcheck disable=SC2016 # literal backticks are fixture Markdown
@@ -281,7 +293,30 @@ link_candidates=$(
                 }
                 return out
             }
-            function extract_links(path,    text, ln, fenced, fence_char, fence_len, marker, ch, len, s, pos, close_at, raw, gt, target) {
+            function skip_title_and_close(s, i,    n, c, q, close_q) {
+                n = length(s)
+                while (i <= n && substr(s, i, 1) ~ /^[ \t]$/) i++
+                if (i <= n && substr(s, i, 1) == ")") return i + 1
+                if (i > n) return 0
+                q = substr(s, i, 1)
+                if (q == "\"" || q == sq || q == "(") {
+                    close_q = (q == "(" ? ")" : q)
+                    i++
+                    while (i <= n) {
+                        c = substr(s, i, 1)
+                        if (c == "\\" && i < n && index(punct, substr(s, i + 1, 1)) > 0) {
+                            i += 2
+                            continue
+                        }
+                        if (c == close_q) { i++; break }
+                        i++
+                    }
+                    while (i <= n && substr(s, i, 1) ~ /^[ \t]$/) i++
+                    if (i <= n && substr(s, i, 1) == ")") return i + 1
+                }
+                return 0
+            }
+            function extract_links(path,    text, ln, fenced, fence_char, fence_len, marker, ch, len, s, pos, n, i, c, next_i, depth, found_gt, closed, target) {
                 ln = 0
                 fenced = 0
                 while ((getline text < path) > 0) {
@@ -310,20 +345,80 @@ link_candidates=$(
                     s = strip_code(text)
                     while ((pos = index(s, "](")) > 0) {
                         s = substr(s, pos + 2)
-                        close_at = index(s, ")")
-                        if (!close_at) break
-                        raw = substr(s, 1, close_at - 1)
-                        s = substr(s, close_at + 1)
-                        gsub(/^[ \t]+|[ \t]+$/, "", raw)
-                        if (raw == "") continue
-                        if (substr(raw, 1, 1) == "<") {
-                            gt = index(raw, ">")
-                            if (!gt) continue
-                            target = substr(raw, 2, gt - 2)
+                        sub(/^[ \t]+/, "", s)
+                        n = length(s)
+                        if (n == 0) break
+                        target = ""
+                        closed = 0
+                        if (substr(s, 1, 1) == "<") {
+                            found_gt = 0
+                            i = 2
+                            while (i <= n) {
+                                c = substr(s, i, 1)
+                                if (c == "\\" && i < n && index(punct, substr(s, i + 1, 1)) > 0) {
+                                    target = target substr(s, i + 1, 1)
+                                    i += 2
+                                    continue
+                                }
+                                if (c == ">") { found_gt = 1; i++; break }
+                                if (c == "<") break
+                                target = target c
+                                i++
+                            }
+                            if (!found_gt) {
+                                s = substr(s, 2)
+                                continue
+                            }
+                            next_i = skip_title_and_close(s, i)
+                            if (!next_i) {
+                                s = substr(s, i)
+                                continue
+                            }
+                            closed = 1
+                            s = substr(s, next_i)
                         } else {
-                            sub(/[ \t].*$/, "", raw)
-                            target = raw
+                            depth = 0
+                            i = 1
+                            while (i <= n) {
+                                c = substr(s, i, 1)
+                                if (c == "\\" && i < n && index(punct, substr(s, i + 1, 1)) > 0) {
+                                    target = target substr(s, i + 1, 1)
+                                    i += 2
+                                    continue
+                                }
+                                if (c == "(") {
+                                    depth++
+                                    target = target c
+                                    i++
+                                    continue
+                                }
+                                if (c == ")") {
+                                    if (depth == 0) { closed = 1; i++; break }
+                                    depth--
+                                    target = target c
+                                    i++
+                                    continue
+                                }
+                                if (c == " " || c == "\t") break
+                                target = target c
+                                i++
+                            }
+                            if (!closed) {
+                                if (depth == 0 && i <= n && (substr(s, i, 1) == " " || substr(s, i, 1) == "\t")) {
+                                    next_i = skip_title_and_close(s, i)
+                                    if (next_i) {
+                                        closed = 1
+                                        i = next_i
+                                    }
+                                }
+                                if (!closed) {
+                                    s = substr(s, i)
+                                    continue
+                                }
+                            }
+                            s = substr(s, i)
                         }
+                        if (target == "") continue
                         if (target ~ /^[A-Za-z][A-Za-z0-9+.-]*:/) continue
                         if (target ~ /^(\/\/|~|#)/) continue
                         sub(/#.*$/, "", target)
@@ -333,6 +428,10 @@ link_candidates=$(
                     }
                 }
                 close(path)
+            }
+            BEGIN {
+                sq = sprintf("%c", 39)
+                punct = "!\"#$%&" sq "()*+,-./:;<=>?@[\\]^_`{|}~"
             }
             {
                 path = $0
@@ -350,7 +449,7 @@ if [ -n "$link_candidates" ]; then
             err "$f:$ln: broken relative link -> $link"
             ;;
         *)
-            if [ ! -e "$dir/$link" ] && [ ! -e "$link" ]; then
+            if [ ! -e "$dir/$link" ]; then
                 err "$f:$ln: broken relative link -> $link"
             fi
             ;;
