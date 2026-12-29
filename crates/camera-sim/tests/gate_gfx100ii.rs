@@ -10,10 +10,13 @@ use camera_config::{
     AwaitUntil, CameraManifest, Leaf, ModeEntry, ModeEntryExecution, Predicate,
     RecordValueEncoding, Step, StepParam,
 };
-use camera_media_store::{fmt, ByteSource, MediaStore, ObjectQuery};
+use camera_media_store::{
+    fmt, ByteSource, DatedCardConfig, DatedCardShutterFiles, DatedCardShutterPlan, MediaStore,
+    ObjectQuery,
+};
 use camera_sim::{
     walk_establishment, walk_ptpip, walk_ptpip_in, BleResponder, Engine, FaultMutation,
-    FaultSelector, FaultSpec, FaultStage, Phase, Reply, StateOverlay, StreamCompletion,
+    FaultSelector, FaultSpec, FaultStage, Phase, QueueStats, Reply, StateOverlay, StreamCompletion,
 };
 use ptp_core::{DeviceInfo, ObjectInfo, OperationRequest, PropValue, Reader};
 use std::collections::BTreeMap;
@@ -2284,4 +2287,270 @@ fn gfx100ii_d212_encodes_negative_exposure_bias_as_zero_extended_i16() {
             .map(|(_, value)| value),
         Some(&PropValue::I16(333))
     );
+}
+
+#[test]
+fn dated_card_reveals_preserve_camera_initiated_queue_progress() {
+    let mut e = engine();
+    e.enable_dated_card(DatedCardConfig {
+        baseline_pairs: 1,
+        shutters: vec![
+            DatedCardShutterPlan {
+                files: DatedCardShutterFiles::JpegOnly,
+                delay_enumerations: 1,
+                ..Default::default()
+            },
+            DatedCardShutterPlan {
+                files: DatedCardShutterFiles::JpegOnly,
+                delay_enumerations: 5,
+                ..Default::default()
+            },
+            DatedCardShutterPlan {
+                files: DatedCardShutterFiles::Pair,
+                delay_enumerations: 0,
+                ..Default::default()
+            },
+            DatedCardShutterPlan {
+                files: DatedCardShutterFiles::JpegOnly,
+                delay_enumerations: 0,
+                ..Default::default()
+            },
+        ],
+        ..DatedCardConfig::default()
+    })
+    .unwrap();
+    activate_camera_initiated_transfer(&mut e);
+
+    let mut tid = 1u32;
+    let next_tid = |tid: &mut u32| -> u32 {
+        let current = *tid;
+        *tid += 1;
+        current
+    };
+
+    let fire_still = |engine: &mut Engine, tid: &mut u32| {
+        assert_ok(&engine.on_operation(&req(0x100e, next_tid(tid), vec![0, 0]), None));
+        let _ = data_of(engine.on_operation(&req(0x9022, next_tid(tid), vec![]), None));
+    };
+
+    // Bootstrap image-transfer once so computed objectHandles (0xD621) is unlocked.
+    let enter_image_transfer = |engine: &mut Engine, tid: &mut u32| {
+        write_u16(engine, next_tid(tid), 0xdf01, 0x14);
+        assert_ok(&engine.on_operation(&req(0x9050, next_tid(tid), vec![]), None));
+        let _ = data_of(engine.on_operation(&req(0x1015, next_tid(tid), vec![0xd212]), None));
+        let _ = data_of(engine.on_operation(&req(0x1015, next_tid(tid), vec![0xd22b]), None));
+        assert_ok(&engine.on_operation(&req(0x9053, next_tid(tid), vec![0, 30_000]), None));
+        let _ = data_of(engine.on_operation(&req(0x1015, next_tid(tid), vec![0xd212]), None));
+    };
+
+    assert_ok(&e.on_operation(&req(0x1002, next_tid(&mut tid), vec![1]), None));
+
+    // Fire two delayed shutters while in live view so neither is visible yet.
+    write_u16(&mut e, next_tid(&mut tid), 0xdf01, 0x16);
+    assert_ok(&e.on_operation(&req(0x101c, next_tid(&mut tid), vec![0, 0]), None));
+    fire_still(&mut e, &mut tid); // DSCF0002.JPG (delay 1)
+    fire_still(&mut e, &mut tid); // DSCF0003.JPG (delay 5)
+
+    // Enter camera-initiated queued receive with the baseline JPG + RAF pair queued.
+    write_u16(&mut e, next_tid(&mut tid), 0xdf01, 21);
+    write_u32(&mut e, next_tid(&mut tid), 0xdf29, 3);
+    assert_eq!(
+        e.transfer_queue_stats().camera_initiated,
+        Some(QueueStats {
+            queued: 2,
+            completed: 0,
+            total: 2,
+        })
+    );
+    assert_eq!(reserved_count(&mut e, next_tid(&mut tid)), 2);
+
+    // Complete DSCF0001.JPG so head=1 and generation=1.
+    let first = ObjectInfo::decode(&data_of(
+        e.on_operation(&req(0x1008, next_tid(&mut tid), vec![1]), None),
+    ))
+    .unwrap();
+    assert_eq!(first.filename, "DSCF0001.JPG");
+    let (_, first_completion) = stream_with_completion(e.on_operation(
+        &req(
+            0x101b,
+            next_tid(&mut tid),
+            vec![1, 0, first.object_compressed_size],
+        ),
+        None,
+    ));
+    assert!(e.complete_stream(first_completion.unwrap()));
+    assert_eq!(
+        e.transfer_queue_stats().camera_initiated,
+        Some(QueueStats {
+            queued: 1,
+            completed: 1,
+            total: 2,
+        })
+    );
+
+    // Partially transfer DSCF0001.RAF (records delivered byte range) and capture
+    // an in-flight StreamCompletion for the remaining tail before any dated-card
+    // reveal runs.
+    let second = ObjectInfo::decode(&data_of(
+        e.on_operation(&req(0x1008, next_tid(&mut tid), vec![1]), None),
+    ))
+    .unwrap();
+    assert_eq!(second.filename, "DSCF0001.RAF");
+    let half = second.object_compressed_size / 2;
+    let tail_len = second.object_compressed_size - half;
+    let (_, first_half) = stream_with_completion(
+        e.on_operation(&req(0x101b, next_tid(&mut tid), vec![1, 0, half]), None),
+    );
+    assert!(!e.complete_stream(first_half.unwrap()));
+    let (_, second_half_in_flight) = stream_with_completion(e.on_operation(
+        &req(0x101b, next_tid(&mut tid), vec![1, half, tail_len]),
+        None,
+    ));
+
+    // Reading computed objectHandles (0xD621) ticks delayed visibility and
+    // reveals DSCF0002.JPG while the queue is mid-transfer.
+    enter_image_transfer(&mut e, &mut tid);
+    let _ = data_of(e.on_operation(&req(0x1015, next_tid(&mut tid), vec![0xd621]), None));
+    assert_eq!(
+        e.transfer_queue_stats().camera_initiated,
+        Some(QueueStats {
+            queued: 2,
+            completed: 1,
+            total: 3,
+        }),
+        "delayed reveal via computed objectHandles must append without resetting completed progress"
+    );
+    write_u16(&mut e, next_tid(&mut tid), 0xdf01, 21);
+    write_u32(&mut e, next_tid(&mut tid), 0xdf29, 3);
+    assert_eq!(reserved_count(&mut e, next_tid(&mut tid)), 2);
+    let head_after_enum = ObjectInfo::decode(&data_of(
+        e.on_operation(&req(0x1008, next_tid(&mut tid), vec![1]), None),
+    ))
+    .unwrap();
+    assert_eq!(head_after_enum.filename, "DSCF0001.RAF");
+
+    // Explicit control reveal exposes DSCF0003.JPG mid-transfer without resetting queue state.
+    let (revealed, _) = e.reveal_dated_card_delayed().unwrap();
+    assert_eq!(revealed, 1);
+    assert_eq!(
+        e.transfer_queue_stats().camera_initiated,
+        Some(QueueStats {
+            queued: 3,
+            completed: 1,
+            total: 4,
+        }),
+        "reveal_dated_card_delayed must append without resetting completed progress"
+    );
+    assert_eq!(reserved_count(&mut e, next_tid(&mut tid)), 3);
+
+    // Completing the pre-reveal in-flight tail proves head, generation, and
+    // delivered byte ranges all survived both reveals intact.
+    assert!(
+        e.complete_stream(second_half_in_flight.unwrap()),
+        "in-flight tail completion must advance DSCF0001.RAF using preserved head, generation, and delivered ranges"
+    );
+    assert_eq!(
+        e.transfer_queue_stats().camera_initiated,
+        Some(QueueStats {
+            queued: 2,
+            completed: 2,
+            total: 4,
+        })
+    );
+
+    // Immediate still capture appends DSCF0004.JPG and DSCF0004.RAF without resetting completed=2.
+    write_u16(&mut e, next_tid(&mut tid), 0xdf01, 0x16);
+    assert_ok(&e.on_operation(&req(0x101c, next_tid(&mut tid), vec![0, 0]), None));
+    fire_still(&mut e, &mut tid); // DSCF0004.JPG + DSCF0004.RAF (immediate)
+    assert_eq!(
+        e.transfer_queue_stats().camera_initiated,
+        Some(QueueStats {
+            queued: 4,
+            completed: 2,
+            total: 6,
+        }),
+        "immediate dated-card capture must append without resetting completed progress"
+    );
+
+    // Re-enter queued receive and drain the remaining 4 files in deterministic order.
+    write_u16(&mut e, next_tid(&mut tid), 0xdf01, 21);
+    write_u32(&mut e, next_tid(&mut tid), 0xdf29, 3);
+    assert_eq!(reserved_count(&mut e, next_tid(&mut tid)), 4);
+    let mut drained = Vec::new();
+    while e
+        .transfer_queue_stats()
+        .camera_initiated
+        .is_some_and(|stats| stats.queued > 0)
+    {
+        let info = ObjectInfo::decode(&data_of(
+            e.on_operation(&req(0x1008, next_tid(&mut tid), vec![1]), None),
+        ))
+        .unwrap();
+        let (_, completion) = stream_with_completion(e.on_operation(
+            &req(
+                0x101b,
+                next_tid(&mut tid),
+                vec![1, 0, info.object_compressed_size],
+            ),
+            None,
+        ));
+        assert!(e.complete_stream(completion.unwrap()));
+        drained.push(info.filename);
+    }
+    assert_eq!(
+        drained,
+        vec![
+            "DSCF0002.JPG",
+            "DSCF0003.JPG",
+            "DSCF0004.JPG",
+            "DSCF0004.RAF",
+        ]
+    );
+    assert_eq!(
+        e.transfer_queue_stats().camera_initiated,
+        Some(QueueStats {
+            queued: 0,
+            completed: 6,
+            total: 6,
+        })
+    );
+    assert_eq!(reserved_count(&mut e, next_tid(&mut tid)), 0);
+
+    // Capturing after draining appends a single new item rather than re-queuing prior ones.
+    write_u16(&mut e, next_tid(&mut tid), 0xdf01, 0x16);
+    assert_ok(&e.on_operation(&req(0x101c, next_tid(&mut tid), vec![0, 0]), None));
+    fire_still(&mut e, &mut tid); // DSCF0005.JPG (immediate)
+    assert_eq!(
+        e.transfer_queue_stats().camera_initiated,
+        Some(QueueStats {
+            queued: 1,
+            completed: 6,
+            total: 7,
+        })
+    );
+    write_u16(&mut e, next_tid(&mut tid), 0xdf01, 21);
+    write_u32(&mut e, next_tid(&mut tid), 0xdf29, 3);
+    assert_eq!(reserved_count(&mut e, next_tid(&mut tid)), 1);
+    let appended = ObjectInfo::decode(&data_of(
+        e.on_operation(&req(0x1008, next_tid(&mut tid), vec![1]), None),
+    ))
+    .unwrap();
+    assert_eq!(appended.filename, "DSCF0005.JPG");
+
+    // Full dated-card reset rebuilds the queue cleanly back to the baseline handles.
+    e.reset_dated_card(None).unwrap();
+    assert_eq!(
+        e.transfer_queue_stats().camera_initiated,
+        Some(QueueStats {
+            queued: 2,
+            completed: 0,
+            total: 2,
+        })
+    );
+    assert_eq!(reserved_count(&mut e, next_tid(&mut tid)), 2);
+    let reset_head = ObjectInfo::decode(&data_of(
+        e.on_operation(&req(0x1008, next_tid(&mut tid), vec![1]), None),
+    ))
+    .unwrap();
+    assert_eq!(reset_head.filename, "DSCF0001.JPG");
 }

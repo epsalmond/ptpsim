@@ -1035,3 +1035,128 @@ fn dated_card_supports_runtime_opt_in_reveal_and_rejects_pcss_conflicts() {
     let _ = stop_tx.send(());
     rt.block_on(handle).unwrap();
 }
+
+#[test]
+fn dated_card_control_reports_and_clears_last_error() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let static_card = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(static_card.path().join("DCIM/100_FUJI")).unwrap();
+    std::fs::write(
+        static_card.path().join("DCIM/100_FUJI/STATIC01.JPG"),
+        b"\xff\xd8STATIC\xff\xd9",
+    )
+    .unwrap();
+
+    let (command_addr, control_addr, stop_tx, handle) = rt.block_on(async {
+        let server = Server::bind(Config {
+            instance_id: "dated-card-last-error".into(),
+            profile: "fuji/gfx100ii/fw0230".into(),
+            connection: "app".into(),
+            manifest_yaml: real_gfx_manifest(),
+            media_root: static_card.path().to_path_buf(),
+            command_bind: Some("127.0.0.1:0".parse().unwrap()),
+            liveview_bind: Some("127.0.0.1:0".parse().unwrap()),
+            event_bind: Some("127.0.0.1:0".parse().unwrap()),
+            knock_bind: None,
+            pcss_init_fails: 0,
+            pcss_shutter_enqueue_count: 0,
+            control_bind: "127.0.0.1:0".parse().unwrap(),
+            liveview_dir: None,
+            state_callback: None,
+        })
+        .await
+        .unwrap();
+        let cmd = server.command_addr();
+        let ctl = server.control_addr();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let h = tokio::spawn(server.run(rx));
+        (cmd, ctl, tx, h)
+    });
+
+    // Configure the card at DCF number 9999 so the next still release fails
+    // atomically and populates optional lastError.
+    let at_limit = DatedCardFixtureConfig {
+        card_id: "dcf-limit-card".into(),
+        baseline_pairs: 1,
+        first_number: 9999,
+        ..DatedCardFixtureConfig::default()
+    };
+    let (status, enabled) = http_request(
+        control_addr,
+        "PUT",
+        "/control/dated-card",
+        Some(&serde_json::to_string(&at_limit).unwrap()),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(enabled["visibleObjects"], 2);
+    assert!(enabled.get("lastError").is_none());
+
+    let (status, before) = http_request(control_addr, "GET", "/control/dated-card", None);
+    assert_eq!(status, 200);
+    assert!(before.get("lastError").is_none());
+
+    let mut cmd = connect_app_session(command_addr, 7);
+    let mut tid = 1u32;
+    tid += 1;
+    set_prop(&mut cmd, tid, 0xdf01, &0x16u16.to_le_bytes());
+    tid += 1;
+    write_frame(
+        &mut cmd,
+        &op_frame(code::INITIATE_OPEN_CAPTURE, tid, vec![0, 0]),
+    );
+    read_ok(&mut cmd);
+    let _ = fire_app_still_shutter(&mut cmd, &mut tid);
+
+    let (status, errored) = http_request(control_addr, "GET", "/control/dated-card", None);
+    assert_eq!(status, 200);
+    assert_eq!(errored["visibleObjects"], 2);
+    assert_eq!(errored["capturesCompleted"], 0);
+    let last_error = errored["lastError"]
+        .as_str()
+        .expect("lastError string must be reported after a failed dated-card capture");
+    assert!(
+        last_error.contains("9999"),
+        "expected DCF limit message, got: {last_error}"
+    );
+
+    // Reveal preserves lastError while the failed capture error remains active.
+    let (status, revealed) = http_request(control_addr, "POST", "/control/dated-card/reveal", None);
+    assert_eq!(status, 200);
+    assert_eq!(revealed["lastError"].as_str(), Some(last_error));
+
+    // Reset clears lastError.
+    let (status, reset) = http_request(control_addr, "POST", "/control/dated-card/reset", None);
+    assert_eq!(status, 200);
+    assert!(reset.get("lastError").is_none());
+    let (status, after_reset) = http_request(control_addr, "GET", "/control/dated-card", None);
+    assert_eq!(status, 200);
+    assert!(after_reset.get("lastError").is_none());
+
+    // Re-trigger lastError and verify PUT /control/dated-card clears it.
+    let _ = fire_app_still_shutter(&mut cmd, &mut tid);
+    let (status, errored_again) = http_request(control_addr, "GET", "/control/dated-card", None);
+    assert_eq!(status, 200);
+    assert!(errored_again["lastError"].is_string());
+
+    let fresh = DatedCardFixtureConfig {
+        card_id: "fresh-card".into(),
+        baseline_pairs: 1,
+        first_number: 1,
+        ..DatedCardFixtureConfig::default()
+    };
+    let (status, replaced) = http_request(
+        control_addr,
+        "PUT",
+        "/control/dated-card",
+        Some(&serde_json::to_string(&fresh).unwrap()),
+    );
+    assert_eq!(status, 200);
+    assert!(replaced.get("lastError").is_none());
+    let (status, after_replace) = http_request(control_addr, "GET", "/control/dated-card", None);
+    assert_eq!(status, 200);
+    assert!(after_replace.get("lastError").is_none());
+
+    drop(cmd);
+    let _ = stop_tx.send(());
+    rt.block_on(handle).unwrap();
+}
