@@ -15,7 +15,9 @@ use camera_config::{
     LifecycleEvidence, LiveViewDeliveryKind, PropertyDispositionKind, PropertyTransitionTerminal,
     ResponderMutation,
 };
-use camera_media_store::{ByteSource, MediaStore, ObjectQuery, SIZE_CEILING};
+use camera_media_store::{
+    ByteSource, DatedCardConfig, DatedCardSnapshot, MediaStore, ObjectQuery, SIZE_CEILING,
+};
 use ptp_core::codes::{op, resp};
 use ptp_core::dataset::PropValue;
 use ptp_core::{
@@ -48,10 +50,15 @@ fn unique_temp_root(prefix: &str) -> std::path::PathBuf {
     ))
 }
 
-const STORAGE_ID: u32 = 0x0001_0001;
 // GFX100 II firmware 2.30 returns this vendor response when PCSS live-view
 // arming is blocked by a pending object queue or an unterminated prior stream.
 const LIVE_VIEW_ARMING_BLOCKED: u16 = 0xa002;
+
+struct PostviewOutcome {
+    replaced_event: Option<u16>,
+    active: bool,
+    completed_capture: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GateSequence {
@@ -332,6 +339,8 @@ pub struct Engine {
     /// conditions, so session close, a new session, and transport loss keep
     /// them; only a state overlay changes them.
     active_states: BTreeSet<String>,
+    /// Latest error from recording a still capture on the dated card fixture.
+    last_dated_card_error: Option<String>,
 }
 
 fn postview_fixture(fixture: camera_config::model::PostviewFixture) -> &'static [u8] {
@@ -375,6 +384,7 @@ impl Engine {
             postview_pending: false,
             event_generation: 0,
             active_states: BTreeSet::new(),
+            last_dated_card_error: None,
         };
         engine.wire_property_transitions = engine.compile_wire_property_transitions();
         let handles = engine.camera_initiated_media_handles();
@@ -1084,6 +1094,72 @@ impl Engine {
             .is_some_and(|queue| queue.reusable)
     }
 
+    pub fn enable_dated_card(
+        &mut self,
+        config: DatedCardConfig,
+    ) -> Result<DatedCardSnapshot, String> {
+        if self.transfer_queue.is_some() {
+            return Err(
+                "dated card fixture cannot be enabled while a standard object transfer queue is active"
+                    .to_string(),
+            );
+        }
+        let snapshot = self.store.enable_dated_card(config)?;
+        self.last_dated_card_error = None;
+        self.rebuild_camera_initiated_queue();
+        Ok(snapshot)
+    }
+
+    pub fn reset_dated_card(
+        &mut self,
+        config: Option<DatedCardConfig>,
+    ) -> Result<DatedCardSnapshot, String> {
+        if self.transfer_queue.is_some() {
+            return Err(
+                "dated card fixture cannot be reset while a standard object transfer queue is active"
+                    .to_string(),
+            );
+        }
+        let snapshot = self.store.reset_dated_card(config)?;
+        self.last_dated_card_error = None;
+        self.rebuild_camera_initiated_queue();
+        Ok(snapshot)
+    }
+
+    pub fn reveal_dated_card_delayed(&mut self) -> Result<(usize, DatedCardSnapshot), String> {
+        let result = self.store.reveal_delayed()?;
+        self.rebuild_camera_initiated_queue();
+        Ok(result)
+    }
+
+    pub fn disable_dated_card(&mut self) -> Result<(), String> {
+        if !self.store.is_dated_card_enabled() {
+            return Ok(());
+        }
+        self.store
+            .disable_dated_card()
+            .map_err(|error| format!("restore file-backed media store: {error}"))?;
+        self.last_dated_card_error = None;
+        self.rebuild_camera_initiated_queue();
+        Ok(())
+    }
+
+    pub fn dated_card_status(&self) -> Option<DatedCardSnapshot> {
+        self.store.dated_card_snapshot()
+    }
+
+    pub fn last_dated_card_error(&self) -> Option<&str> {
+        self.last_dated_card_error.as_deref()
+    }
+
+    fn rebuild_camera_initiated_queue(&mut self) {
+        if self.manifest.camera_initiated_transfer.is_some() {
+            let handles = self.camera_initiated_media_handles();
+            self.camera_initiated_queue = Some(CameraInitiatedQueue::new(handles));
+        }
+        self.sync_camera_initiated_counts();
+    }
+
     fn ok(tid: u32) -> Reply {
         Reply::Response(OperationResponse {
             code: resp::OK,
@@ -1419,7 +1495,7 @@ impl Engine {
             op::GET_DEVICE_INFO => Self::data(tid, self.device_info_bytes()),
             op::GET_STORAGE_IDS => {
                 let mut w = Writer::new();
-                w.ptp_array(&[STORAGE_ID], |w, v| w.u32(*v));
+                w.ptp_array(&[self.store.storage_id()], |w, v| w.u32(*v));
                 Self::data(tid, w.into_vec())
             }
             op::GET_OBJECT_HANDLES => {
@@ -1680,10 +1756,50 @@ impl Engine {
         self.advance_sequence_gates(req, data_in);
         if !silent {
             self.apply_op_effects(req.code, &req.params);
-            let replaced_event = self.apply_postview(req);
-            self.apply_op_emits(req.code, &req.params, replaced_event);
+            let postview_outcome = self.apply_postview(req);
+            self.apply_op_emits(req.code, &req.params, postview_outcome.replaced_event);
+            self.apply_dated_card_operation(req, &postview_outcome);
         }
         self.advance_transfer_queue(req, data_in);
+    }
+
+    fn apply_dated_card_operation(
+        &mut self,
+        req: &OperationRequest,
+        postview_outcome: &PostviewOutcome,
+    ) {
+        if self.transfer_queue.is_some() || !self.store.is_dated_card_enabled() {
+            return;
+        }
+        let still_capture_completed = postview_outcome.completed_capture
+            || (!postview_outcome.active && req.code == op::INITIATE_CAPTURE);
+        if still_capture_completed {
+            match self.store.record_still_capture() {
+                Ok(Some(outcome)) => {
+                    self.last_dated_card_error = None;
+                    if !outcome.created_handles.is_empty() && !outcome.delayed {
+                        self.rebuild_camera_initiated_queue();
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.last_dated_card_error = Some(error);
+                }
+            }
+            return;
+        }
+        let enumerated_handles = req.code == op::GET_OBJECT_HANDLES
+            || (req.code == op::GET_DEVICE_PROP_VALUE
+                && req
+                    .params
+                    .first()
+                    .map(|code| *code as u16)
+                    .and_then(|code| self.manifest.property(code))
+                    .and_then(|prop| prop.computed)
+                    == Some(camera_config::ComputedValue::ObjectHandles));
+        if enumerated_handles && self.store.advance_delayed_enumerations() > 0 {
+            self.rebuild_camera_initiated_queue();
+        }
     }
 
     /// Arm the manifest-declared [`OpEffect`]s of operation `code` against state.
@@ -2460,10 +2576,14 @@ impl Engine {
         .then_some(spec)
     }
 
-    fn apply_postview(&mut self, req: &OperationRequest) -> Option<u16> {
+    fn apply_postview(&mut self, req: &OperationRequest) -> PostviewOutcome {
         let Some(spec) = self.active_postview() else {
             self.postview_pending = false;
-            return None;
+            return PostviewOutcome {
+                replaced_event: None,
+                active: false,
+                completed_capture: false,
+            };
         };
         let prepare = |event: &camera_config::model::PostviewEventSpec, length| {
             let code = parse_hex_code(&event.code).expect("validated postview event");
@@ -2482,14 +2602,27 @@ impl Engine {
             self.postview_pending = true;
             self.state.queue_event(pending);
             self.state.queue_event(ready);
-            return Some(replaced);
+            return PostviewOutcome {
+                replaced_event: Some(replaced),
+                active: true,
+                completed_capture: false,
+            };
         }
         if self.postview_pending && parse_hex_code(&spec.read_op) == Some(req.code) {
             let complete = prepare(&spec.complete, 0);
             self.postview_pending = false;
             self.state.queue_event(complete);
+            return PostviewOutcome {
+                replaced_event: None,
+                active: true,
+                completed_capture: true,
+            };
         }
-        None
+        PostviewOutcome {
+            replaced_event: None,
+            active: true,
+            completed_capture: false,
+        }
     }
 
     /// Take a queued completion event by code — the reference executor's

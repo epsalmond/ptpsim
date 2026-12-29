@@ -74,6 +74,14 @@ The scanner skips this reserved directory and file links into it. Reusing
 a card preserves the earlier logs without adding them to the camera gallery
 or shutter queue.
 
+For deterministic still-capture and burst reconciliation on the `app`
+connection, pass `--dated-card-fixture` (or set `PTPSIM_DATED_CARD_FIXTURE=true`)
+or mount a YAML/JSON scenario with `--dated-card-config <file>` (example at
+`packages/fixtures/dated-card/burst-and-delayed.yaml`). Reset the scenario
+between runs with `POST /control/dated-card/reset` or restore the static
+`--media-root` scan with `DELETE /control/dated-card`. Ordinary file-backed
+cards and PCSS queue behavior stay unchanged when the fixture is not enabled.
+
 ## Startup state
 
 `--startup-state` accepts a read-only bind-mounted YAML or JSON state overlay.

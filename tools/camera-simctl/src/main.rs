@@ -9,7 +9,7 @@ use std::net::TcpStream;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use camera_sim::{ActionRunRequest, AdvancePropertyRequest, StateOverlay};
+use camera_sim::{ActionRunRequest, AdvancePropertyRequest, DatedCardFixtureConfig, StateOverlay};
 use clap::{Parser, Subcommand};
 use serde::de::DeserializeOwned;
 
@@ -88,6 +88,11 @@ enum Cmd {
         #[command(subcommand)]
         command: CallbacksCmd,
     },
+    /// Manage the opt-in deterministic dated card fixture.
+    DatedCard {
+        #[command(subcommand)]
+        command: DatedCardCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -148,6 +153,45 @@ enum CallbacksCmd {
     Add {
         #[arg(long)]
         url: String,
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        control: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum DatedCardCmd {
+    /// GET /control/dated-card.
+    Get {
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        control: String,
+    },
+    /// PUT /control/dated-card with a JSON fixture configuration.
+    Set {
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        control: String,
+        /// Inline JSON dated card configuration (`{}` uses defaults).
+        #[arg(
+            long,
+            value_parser = json_text::<DatedCardFixtureConfig>,
+            conflicts_with = "config_file"
+        )]
+        config: Option<String>,
+        /// Path to a JSON dated card configuration file.
+        #[arg(long, value_name = "PATH", value_parser = json_file::<DatedCardFixtureConfig>)]
+        config_file: Option<String>,
+    },
+    /// POST /control/dated-card/reset.
+    Reset {
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        control: String,
+    },
+    /// POST /control/dated-card/reveal.
+    Reveal {
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        control: String,
+    },
+    /// DELETE /control/dated-card: restore the file-backed card scan.
+    Clear {
         #[arg(long, default_value = "127.0.0.1:8080")]
         control: String,
     },
@@ -381,6 +425,42 @@ fn request_for(cmd: Cmd) -> Request {
                 method: "POST",
                 path: "/callbacks".into(),
                 body: Some(serde_json::json!({ "url": url }).to_string()),
+            },
+        },
+        Cmd::DatedCard { command } => match command {
+            DatedCardCmd::Get { control } => Request {
+                control,
+                method: "GET",
+                path: "/control/dated-card".into(),
+                body: None,
+            },
+            DatedCardCmd::Set {
+                control,
+                config,
+                config_file,
+            } => Request {
+                control,
+                method: "PUT",
+                path: "/control/dated-card".into(),
+                body: Some(config.or(config_file).unwrap_or_else(|| "{}".into())),
+            },
+            DatedCardCmd::Reset { control } => Request {
+                control,
+                method: "POST",
+                path: "/control/dated-card/reset".into(),
+                body: Some(String::new()),
+            },
+            DatedCardCmd::Reveal { control } => Request {
+                control,
+                method: "POST",
+                path: "/control/dated-card/reveal".into(),
+                body: Some(String::new()),
+            },
+            DatedCardCmd::Clear { control } => Request {
+                control,
+                method: "DELETE",
+                path: "/control/dated-card".into(),
+                body: None,
             },
         },
     }
@@ -680,5 +760,48 @@ mod tests {
 
         let get = render_request("GET", "/state", None);
         assert!(!get.contains("Content-Length"), "{get}");
+    }
+
+    #[test]
+    fn dated_card_subcommands_map_to_control_routes() {
+        let get = request_for(Cli::parse_from(["camera-simctl", "dated-card", "get"]).cmd);
+        assert_eq!(
+            (get.method, get.path.as_str()),
+            ("GET", "/control/dated-card")
+        );
+
+        let set = request_for(
+            Cli::parse_from([
+                "camera-simctl",
+                "dated-card",
+                "set",
+                "--config",
+                r#"{"cardId":"card-1","shutters":[{"timestampDeltaSecs":0}]}"#,
+            ])
+            .cmd,
+        );
+        assert_eq!(
+            (set.method, set.path.as_str()),
+            ("PUT", "/control/dated-card")
+        );
+        assert!(set.body.as_deref().unwrap().contains("card-1"));
+
+        let reset = request_for(Cli::parse_from(["camera-simctl", "dated-card", "reset"]).cmd);
+        assert_eq!(
+            (reset.method, reset.path.as_str()),
+            ("POST", "/control/dated-card/reset")
+        );
+
+        let reveal = request_for(Cli::parse_from(["camera-simctl", "dated-card", "reveal"]).cmd);
+        assert_eq!(
+            (reveal.method, reveal.path.as_str()),
+            ("POST", "/control/dated-card/reveal")
+        );
+
+        let clear = request_for(Cli::parse_from(["camera-simctl", "dated-card", "clear"]).cmd);
+        assert_eq!(
+            (clear.method, clear.path.as_str()),
+            ("DELETE", "/control/dated-card")
+        );
     }
 }

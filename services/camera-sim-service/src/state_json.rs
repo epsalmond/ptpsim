@@ -1,5 +1,5 @@
 use camera_media_store::ObjectQuery;
-use camera_sim::Engine;
+use camera_sim::{DatedCardStatus, Engine};
 use ptp_core::dataset::PropValue;
 
 /// Build the camera-state JSON body. Snake_case + `serde_json::json!` to match
@@ -35,7 +35,7 @@ pub(crate) fn snapshot_json(engine: &Engine) -> String {
                 .map(|prop| (format!("0x{code:04x}"), serde_json::json!(prop.name)))
         })
         .collect();
-    serde_json::json!({
+    let mut snapshot = serde_json::json!({
         "phase": state.phase.state_name(),
         "session_open": state.session_open,
         "camera_initiated_transfer_active": engine.camera_initiated_transfer_active(),
@@ -45,6 +45,10 @@ pub(crate) fn snapshot_json(engine: &Engine) -> String {
         "states": engine.active_states(),
         "media": { "objects": engine.store().handles(ObjectQuery::default()).len() },
         "transfer_queues": engine.transfer_queue_stats(),
-    })
-    .to_string()
+    });
+    if let Some(dated_card) = engine.dated_card_status() {
+        snapshot["dated_card"] =
+            serde_json::to_value(DatedCardStatus::from(dated_card)).expect("status serializes");
+    }
+    snapshot.to_string()
 }
