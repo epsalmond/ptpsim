@@ -106,6 +106,15 @@ impl CameraInitiatedQueue {
         self.handles.len().saturating_sub(self.head)
     }
 
+    fn append_new_handles(&mut self, visible_handles: impl IntoIterator<Item = u32>) {
+        let mut seen: BTreeSet<u32> = self.handles.iter().copied().collect();
+        for handle in visible_handles {
+            if seen.insert(handle) {
+                self.handles.push(handle);
+            }
+        }
+    }
+
     fn acknowledge(&mut self, offset: u64, len: u64, object_size: u64) -> bool {
         let end = offset.saturating_add(len).min(object_size);
         if end > offset {
@@ -1138,7 +1147,9 @@ impl Engine {
 
     pub fn reveal_dated_card_delayed(&mut self) -> Result<(usize, DatedCardSnapshot), String> {
         let result = self.store.reveal_delayed()?;
-        self.rebuild_camera_initiated_queue();
+        if result.0 > 0 {
+            self.sync_camera_initiated_queue_for_dated_card();
+        }
         Ok(result)
     }
 
@@ -1166,6 +1177,17 @@ impl Engine {
         if self.manifest.camera_initiated_transfer.is_some() {
             let handles = self.camera_initiated_media_handles();
             self.camera_initiated_queue = Some(CameraInitiatedQueue::new(handles));
+        }
+        self.sync_camera_initiated_counts();
+    }
+
+    fn sync_camera_initiated_queue_for_dated_card(&mut self) {
+        if self.manifest.camera_initiated_transfer.is_some() {
+            let handles = self.camera_initiated_media_handles();
+            match self.camera_initiated_queue.as_mut() {
+                Some(queue) => queue.append_new_handles(handles),
+                None => self.camera_initiated_queue = Some(CameraInitiatedQueue::new(handles)),
+            }
         }
         self.sync_camera_initiated_counts();
     }
@@ -1788,7 +1810,7 @@ impl Engine {
                 Ok(Some(outcome)) => {
                     self.last_dated_card_error = None;
                     if !outcome.created_handles.is_empty() && !outcome.delayed {
-                        self.rebuild_camera_initiated_queue();
+                        self.sync_camera_initiated_queue_for_dated_card();
                     }
                 }
                 Ok(None) => {}
@@ -1808,7 +1830,7 @@ impl Engine {
                     .and_then(|prop| prop.computed)
                     == Some(camera_config::ComputedValue::ObjectHandles));
         if enumerated_handles && self.store.advance_delayed_enumerations() > 0 {
-            self.rebuild_camera_initiated_queue();
+            self.sync_camera_initiated_queue_for_dated_card();
         }
     }
 

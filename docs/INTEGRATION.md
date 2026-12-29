@@ -539,7 +539,20 @@ Reset or disable the scenario through the control endpoint or `camera-simctl`:
   the fixture and restores the ordinary file-backed scan of `--media-root`.
 - `GET /control/dated-card` (or `camera-simctl dated-card get`) reports the
   current `cardId`, `storageId`, visible and pending counts, completed capture
-  count, and active configuration.
+  count, active configuration, and optional `lastError` string. `lastError` is
+  omitted when no dated-card capture error is active or when the fixture is
+  disabled. When a completed still capture fails to update the dated card (for
+  example, DCF file numbering exceeds `9999` or a capture timestamp overflows),
+  `GET /control/dated-card` and `POST /control/dated-card/reveal` include
+  `lastError` with the error message. A subsequent successful dated-card
+  capture, `PUT /control/dated-card`, `POST /control/dated-card/reset`, or
+  `DELETE /control/dated-card` clears `lastError`.
+
+When a camera-initiated transfer queue is active, newly visible compatible
+handles from still captures or delayed reveals append to the queue without
+resetting in-progress queue position or delivered byte ranges. Replacing,
+resetting, or disabling the dated card rebuilds the queue from the resulting
+catalog.
 
 The dated card fixture is incompatible with PCSS transfer queues
 (`--pcss-shutter-enqueue-count > 0`, `--pcss-reusable-queue`, or a `pcssKnock`
