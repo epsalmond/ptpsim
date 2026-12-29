@@ -16,8 +16,8 @@ use camera_config::{
     SocketRole,
 };
 use camera_sim::{
-    ActionRunRequest, AdvancePropertyRequest, Engine, FaultSpec, PreparedResponderMutation,
-    StateOverlay,
+    ActionRunRequest, AdvancePropertyRequest, DatedCardFixtureConfig, DatedCardStatus, Engine,
+    FaultSpec, PreparedResponderMutation, StateOverlay,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -205,6 +205,52 @@ pub async fn handle(mut stream: TcpStream, context: Context) {
                 Err(error) => Response::bad_request(error),
             }
         }
+        ("GET", "/control/dated-card") => {
+            let engine = context.engine.lock().await;
+            Response::ok(dated_card_status_json(
+                engine.dated_card_status(),
+                None,
+                engine.last_dated_card_error(),
+            ))
+        }
+        ("PUT", "/control/dated-card") => match configure_dated_card(&context, &req.body).await {
+            Ok(body) => {
+                context.state_notify.notify_one();
+                context.metrics.touch();
+                Response::ok(body)
+            }
+            Err(error) => Response::bad_request(error),
+        },
+        ("POST", "/control/dated-card/reset") => {
+            match reset_dated_card(&context, &req.body).await {
+                Ok(body) => {
+                    context.state_notify.notify_one();
+                    context.metrics.touch();
+                    Response::ok(body)
+                }
+                Err(error) => Response::bad_request(error),
+            }
+        }
+        ("POST", "/control/dated-card/reveal") => match reveal_dated_card(&context).await {
+            Ok(body) => {
+                context.state_notify.notify_one();
+                context.metrics.touch();
+                Response::ok(body)
+            }
+            Err(error) => Response::bad_request(error),
+        },
+        ("DELETE", "/control/dated-card") => {
+            let mut engine = context.engine.lock().await;
+            match engine.disable_dated_card() {
+                Ok(()) => {
+                    drop(engine);
+                    context.state_notify.notify_one();
+                    context.metrics.touch();
+                    Response::ok(r#"{"ok":true,"enabled":false}"#.to_string())
+                }
+                Err(error) => Response::server_error(error),
+            }
+        }
         ("POST", path) if path.starts_with("/actions/") => {
             let action_id = path.trim_start_matches("/actions/");
             if action_id.is_empty() || action_id.contains('/') {
@@ -386,6 +432,81 @@ async fn advance_property(context: &Context, body: &[u8]) -> Result<String, Stri
         "code": format!("{code:#06x}"),
     })
     .to_string())
+}
+
+fn dated_card_status_json(
+    snapshot: Option<camera_media_store::DatedCardSnapshot>,
+    revealed: Option<usize>,
+    last_error: Option<&str>,
+) -> String {
+    match snapshot {
+        None => r#"{"ok":true,"enabled":false}"#.to_string(),
+        Some(snapshot) => {
+            let status = DatedCardStatus::from(snapshot);
+            let mut map = match serde_json::to_value(status).expect("DatedCardStatus serializes") {
+                serde_json::Value::Object(map) => map,
+                _ => unreachable!("DatedCardStatus serializes as JSON object"),
+            };
+            map.insert("ok".to_string(), serde_json::json!(true));
+            map.insert("enabled".to_string(), serde_json::json!(true));
+            if let Some(revealed) = revealed {
+                map.insert("revealed".to_string(), serde_json::json!(revealed));
+            }
+            if let Some(error) = last_error {
+                map.insert("lastError".to_string(), serde_json::json!(error));
+            }
+            serde_json::Value::Object(map).to_string()
+        }
+    }
+}
+
+fn parse_dated_card_config_body(
+    body: &[u8],
+    allow_empty_as_none: bool,
+) -> Result<Option<camera_media_store::DatedCardConfig>, String> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return if allow_empty_as_none {
+            Ok(None)
+        } else {
+            Ok(Some(camera_media_store::DatedCardConfig::default()))
+        };
+    }
+    let parsed: DatedCardFixtureConfig = serde_json::from_slice(body)
+        .map_err(|error| format!("invalid JSON dated card config: {error}"))?;
+    parsed.into_store_config().map(Some)
+}
+
+async fn configure_dated_card(context: &Context, body: &[u8]) -> Result<String, String> {
+    let config = parse_dated_card_config_body(body, false)?
+        .expect("configure_dated_card always resolves a config");
+    let mut engine = context.engine.lock().await;
+    let snapshot = engine.enable_dated_card(config)?;
+    Ok(dated_card_status_json(
+        Some(snapshot),
+        None,
+        engine.last_dated_card_error(),
+    ))
+}
+
+async fn reset_dated_card(context: &Context, body: &[u8]) -> Result<String, String> {
+    let config = parse_dated_card_config_body(body, true)?;
+    let mut engine = context.engine.lock().await;
+    let snapshot = engine.reset_dated_card(config)?;
+    Ok(dated_card_status_json(
+        Some(snapshot),
+        None,
+        engine.last_dated_card_error(),
+    ))
+}
+
+async fn reveal_dated_card(context: &Context) -> Result<String, String> {
+    let mut engine = context.engine.lock().await;
+    let (revealed, snapshot) = engine.reveal_dated_card_delayed()?;
+    Ok(dated_card_status_json(
+        Some(snapshot),
+        Some(revealed),
+        engine.last_dated_card_error(),
+    ))
 }
 
 async fn apply_state_patch(context: &Context, body: &[u8]) -> Result<String, Response> {

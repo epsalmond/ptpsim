@@ -5,6 +5,7 @@
 
 pub mod ble;
 pub mod control_request;
+pub mod dated_card;
 pub mod engine;
 pub mod fault;
 pub mod framesource;
@@ -24,6 +25,10 @@ pub use camera_config::{
     NetworkPersonaState, ProxyTransportState, PtpSessionState,
 };
 pub use control_request::{ActionRunRequest, AdvancePropertyRequest};
+pub use dated_card::{
+    DatedCardFixtureConfig, DatedCardShutterFilesSpec, DatedCardShutterPlanSpec, DatedCardStatus,
+    DATED_CARD_FIXTURE_SCHEMA,
+};
 pub use engine::{
     Engine, PreparedPropertyTransition, PreparedResponderMutation, QueueStats, Reply,
     StreamCompletion, TransferQueueStats,

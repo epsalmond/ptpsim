@@ -835,6 +835,7 @@ Implemented:
 - `PATCH /state`
 - `GET /state-overlays` and `GET /state-overlays?after=<cursor>` ([capture and replay](docs/INTEGRATION.md#8-validate-against-the-simulator))
 - `POST /control/advance-property`
+- `GET /control/dated-card`, `PUT /control/dated-card`, `POST /control/dated-card/reset`, `POST /control/dated-card/reveal`, and `DELETE /control/dated-card`
 - `GET /connection-lifecycles`
 - `POST /callbacks`
 - `GET /actions`

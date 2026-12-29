@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use camera_sim::StateOverlay;
+use camera_sim::{DatedCardFixtureConfig, StateOverlay};
 use camera_sim_service::{Config, Server, MAX_LIVEVIEW_FPS};
 use clap::Parser;
 
@@ -55,6 +55,17 @@ struct Args {
     /// Allow drained card handles to be enqueued again in a shutter-driven PCSS queue.
     #[arg(long, env = "PTPSIM_PCSS_REUSABLE_QUEUE")]
     pcss_reusable_queue: bool,
+    /// Enable the opt-in deterministic dated card fixture with default settings.
+    #[arg(
+        long,
+        env = "PTPSIM_DATED_CARD_FIXTURE",
+        conflicts_with = "dated_card_config"
+    )]
+    dated_card_fixture: bool,
+    /// Enable the opt-in deterministic dated card fixture from a YAML/JSON file
+    /// (`ptpsim-dated-card-fixture/v1`).
+    #[arg(long, conflicts_with = "dated_card_fixture")]
+    dated_card_config: Option<PathBuf>,
     /// Control HTTP bind (loopback by default).
     #[arg(long, default_value = "127.0.0.1:8080")]
     control_bind: SocketAddr,
@@ -107,6 +118,12 @@ async fn main() -> anyhow::Result<()> {
         Some(path) => Some(load_startup_state(path)?),
         None => None,
     };
+    let dated_card = match (args.dated_card_fixture, args.dated_card_config.as_deref()) {
+        (true, None) => Some(camera_media_store::DatedCardConfig::default()),
+        (false, Some(path)) => Some(load_dated_card_config(path)?),
+        (false, None) => None,
+        (true, Some(_)) => unreachable!("clap conflicts_with prevents both dated-card flags"),
+    };
     let config = Config {
         instance_id: args.instance_id,
         profile: args.profile,
@@ -129,6 +146,7 @@ async fn main() -> anyhow::Result<()> {
         camera_sim_service::SimulationOptions {
             liveview_fixtures: args.liveview_fixtures,
             pcss_reusable_queue: args.pcss_reusable_queue,
+            dated_card,
         },
     )
     .await?;
@@ -189,6 +207,17 @@ fn load_startup_state(path: &std::path::Path) -> anyhow::Result<StateOverlay> {
     let raw = std::fs::read_to_string(path)?;
     serde_yaml::from_str(&raw)
         .map_err(|e| anyhow::anyhow!("parse startup state {}: {e}", path.display()))
+}
+
+fn load_dated_card_config(
+    path: &std::path::Path,
+) -> anyhow::Result<camera_media_store::DatedCardConfig> {
+    let raw = std::fs::read_to_string(path)?;
+    let parsed: DatedCardFixtureConfig = serde_yaml::from_str(&raw)
+        .map_err(|e| anyhow::anyhow!("parse dated card config {}: {e}", path.display()))?;
+    parsed
+        .into_store_config()
+        .map_err(|e| anyhow::anyhow!("invalid dated card config {}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -260,5 +289,16 @@ mod tests {
         ])
         .expect("opt-in with both BLE flags");
         assert!(opted.ble_allow_non_loopback);
+    }
+
+    #[test]
+    fn dated_card_flags_are_opt_in_and_mutually_exclusive() {
+        let default = parse(&[]).expect("default flags");
+        assert!(!default.dated_card_fixture && default.dated_card_config.is_none());
+        let preset = parse(&["--dated-card-fixture"]).expect("default dated card flag");
+        assert!(preset.dated_card_fixture && preset.dated_card_config.is_none());
+        let custom = parse(&["--dated-card-config", "card.yaml"]).expect("dated card config");
+        assert!(!custom.dated_card_fixture && custom.dated_card_config == Some("card.yaml".into()));
+        assert!(parse(&["--dated-card-fixture", "--dated-card-config", "card.yaml"]).is_err());
     }
 }

@@ -139,7 +139,18 @@ cargo run -p camera-simctl -- state patch --overlay '{"props":{"0x500d":125000}}
 cargo run -p camera-simctl -- advance-property 0x500D
 cargo run -p camera-simctl -- actions list
 cargo run -p camera-simctl -- observations --after 0
+cargo run -p camera-simctl -- dated-card get
+cargo run -p camera-simctl -- dated-card reset
 ```
+
+For deterministic live-view still capture and image-transfer reconciliation,
+enable the opt-in dated card fixture with `--dated-card-fixture` or
+`--dated-card-config packages/fixtures/dated-card/burst-and-delayed.yaml` (or
+at runtime with `PUT /control/dated-card`). It seeds a pre-shoot catalog with
+decodable `capture_date` values, appends a numbered JPEG and RAW sibling after
+each successful still release, and supports same-second bursts, missing files,
+and delayed visibility. Reset it between runs with `POST /control/dated-card/reset`
+or `camera-simctl dated-card reset`. See [docs/INTEGRATION.md](docs/INTEGRATION.md#opt-in-dated-card-fixture).
 
 Run the bounded transfer teardown acceptance to verify a completed transfer,
 graceful close, typed close failure, response timeout, abrupt transport loss,

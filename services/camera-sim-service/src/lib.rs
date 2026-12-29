@@ -27,7 +27,7 @@ use camera_config::{
     ValuePolicy,
 };
 use camera_config::{SocketRole, WireFraming};
-use camera_media_store::{ByteSource, MediaStore};
+use camera_media_store::{ByteSource, DatedCardConfig, MediaStore};
 use camera_sim::StateOverlay;
 use camera_sim::{
     AppliedFault, AppliedStateOverlay, DataOrResponse, Engine, FrameSource, LoopingFrameSource,
@@ -244,6 +244,7 @@ impl ConnectionLifecycles {
             .expect("dispatch requires an active connection lifecycle")
             .tracker;
         let before = lifecycle.snapshot().sequence;
+        let dated_card_error_before = engine.last_dated_card_error().map(str::to_owned);
         // Feature detection compares against the tracker passed to the engine.
         // Use the owner's evidence so a sender with an unknown feature still
         // records transitions out of the shared session's active feature.
@@ -253,6 +254,15 @@ impl ConnectionLifecycles {
             data,
             materialize_data,
         );
+        if let Some(error) = engine.last_dated_card_error() {
+            if dated_card_error_before.as_deref() != Some(error) {
+                tracing::warn!(
+                    op = format_args!("{:#06x}", request.code),
+                    error,
+                    "dated card capture failed"
+                );
+            }
+        }
         let transitions = lifecycle
             .trace()
             .iter()
@@ -1176,6 +1186,8 @@ pub struct SimulationOptions {
     pub liveview_fixtures: Vec<(String, PathBuf)>,
     /// Cycle drained media handles through a shutter-driven PCSS queue.
     pub pcss_reusable_queue: bool,
+    /// Opt-in deterministic dated card fixture for still captures and bursts.
+    pub dated_card: Option<DatedCardConfig>,
 }
 
 impl Server {
@@ -1388,17 +1400,35 @@ impl Server {
                 ));
             }
         }
+        if options.dated_card.is_some()
+            && (config.pcss_shutter_enqueue_count > 0
+                || options.pcss_reusable_queue
+                || init_shape == "pcssKnock")
+        {
+            return Err(invalid_config(
+                "dated card fixture is incompatible with PCSS transfer queues",
+            ));
+        }
         let event_framing = connection.event_framing;
         let observations = observation_recorder(&config, &manifest)?;
         let mut engine_value = Engine::new(manifest, store);
         engine_value.bind_connection(&config.connection);
-        engine_value
-            .configure_standard_object_queue(&config.connection, config.pcss_shutter_enqueue_count)
-            .map_err(invalid_config)?;
-        if options.pcss_reusable_queue {
+        if let Some(dated_card) = options.dated_card {
             engine_value
-                .enable_standard_object_queue_reuse()
+                .enable_dated_card(dated_card)
                 .map_err(invalid_config)?;
+        } else {
+            engine_value
+                .configure_standard_object_queue(
+                    &config.connection,
+                    config.pcss_shutter_enqueue_count,
+                )
+                .map_err(invalid_config)?;
+            if options.pcss_reusable_queue {
+                engine_value
+                    .enable_standard_object_queue_reuse()
+                    .map_err(invalid_config)?;
+            }
         }
         let engine = Arc::new(Mutex::new(engine_value));
         let frame_bytes = load_liveview_frames(config.liveview_dir.as_deref(), liveview_fixture)?;
