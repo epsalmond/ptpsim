@@ -177,7 +177,7 @@ connections:
 **Cons:**
 - New typed field on `Connection` (one `BTreeMap<String, Action>`).
 - One new `Action` struct (4 fields: `mode`, `params`, `steps`, `evidence`).
-- Client-side adoption: client application gets a new method (`action(connection,
+- Client-side adoption: client apps get a new method (`action(connection,
   verb, runtimeScope) → Plan`); existing `mode_entry(connection, from, to)`
   unchanged.
 
@@ -268,5 +268,3 @@ for the client to plan UX:
 This is *not* control flow in the engine sense. It's a **Recipe**. Same
 sans-io model: client owns control flow; manifest declares bytes AND
 post-conditions.
-
-ptpsim

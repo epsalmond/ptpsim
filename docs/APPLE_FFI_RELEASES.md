@@ -36,9 +36,19 @@ git push origin "apple-ffi-${SHA:0:8}"
 
 The workflow rejects a tag whose suffix does not match its commit or whose
 commit is not an ancestor of `origin/main`. It builds each architecture in a
-separate step on a GitHub-hosted Apple Silicon macOS runner, generates Swift bindings with the host-only binding tool, and
-publishes the XCFramework archives and checksum to the commit's `sha-<commit>`
-release.
+separate step on a GitHub-hosted Apple Silicon macOS runner, generates Swift
+bindings with the host-only binding tool, and publishes these assets to the
+commit's `sha-<sha8>` release:
+
+| Asset | Meaning |
+| --- | --- |
+| `CameraProtocolFFI-<sha8>.xcframework.zip` | Zipped `CameraProtocolFFI.xcframework` for Swift Package Manager |
+| `CameraProtocolFFI-<sha8>.tar.gz` | Gzip tarball of `CameraProtocolFFI.xcframework` |
+| `CameraProtocolFFI-<sha8>.checksum` | SHA-256 of `CameraProtocolFFI-<sha8>.xcframework.zip` |
+
+The same `sha-<sha8>` release also carries any Linux-built artifacts published
+for that commit (Android AAR, `camera-config-data-<sha8>.{tar.gz,checksum}`,
+and Python `.whl`; see [CI.md](CI.md#release-assets)).
 
 Open the tag's `Apple FFI` Actions run to inspect its build and publication
 steps. The workflow uses its `GITHUB_TOKEN` to upload assets; no external
@@ -49,9 +59,11 @@ requires the consumer validation described below.
 
 ## Consumer workflow
 
-1. Select a successful `sha-<commit>` release whose commit is merged to
+1. Select a successful `sha-<sha8>` release whose commit is merged to
    `main`.
-2. Download `CameraProtocolFFI-<commit8>.xcframework.zip` and its checksum.
+2. Download `CameraProtocolFFI-<sha8>.xcframework.zip` and
+   `CameraProtocolFFI-<sha8>.checksum` (or `CameraProtocolFFI-<sha8>.tar.gz`
+   for tarball consumers).
 3. Integrate that exact artifact into the consumer project.
 4. Record the ptpsim commit ID and checksum with the dependency update.
 5. Run the consumer's native build and integration validation before release.

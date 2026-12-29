@@ -17,7 +17,6 @@ EXACT_PATHS = {
     "ci/github-oci-changes.py",
     "ci/test-github-oci-changes.py",
     ".github/workflows/oci-image.yml",
-    ".woodpecker/oci-image.yml",
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",

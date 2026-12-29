@@ -135,6 +135,46 @@ self_test() {
     printf '%s\n' "Tab space path $em_dash prose." >"$tab_space_name"
     run_case fail 'path with a tab plus a space' "$tab_space_name:1: em dash"
 
+    printf '%s\n' 'See [tool](tool.sh) and [anchored](tool.sh#L1).' >>guide.md
+    run_case pass 'valid non-Markdown relative link'
+
+    printf '%s\n' 'See [missing](missing.yml).' >>guide.md
+    run_case fail 'broken non-Markdown relative link' 'guide.md:4: broken relative link -> missing.yml'
+
+    printf '%s\n' 'See [missing](missing.yml#L10).' >>guide.md
+    run_case fail 'broken non-Markdown relative link with anchor' 'guide.md:4: broken relative link -> missing.yml'
+
+    printf '%s\n' 'See [missing](missing.md).' >>guide.md
+    run_case fail 'broken Markdown relative link' 'guide.md:4: broken relative link -> missing.md'
+
+    mkdir -p notes
+    printf '%s\n' 'See [tool](../tool.sh) and [dir](../notes/).' >notes/sub.md
+    run_case pass 'valid nested non-Markdown and directory relative links'
+
+    mkdir -p notes
+    printf '%s\n' 'See [missing](../missing.yml).' >notes/sub.md
+    run_case fail 'broken nested non-Markdown relative link' 'notes/sub.md:1: broken relative link -> ../missing.yml'
+
+    printf '%s\n' 'root data' >root.txt
+    mkdir -p notes
+    printf '%s\n' 'See [r](root.txt).' >notes/sub.md
+    run_case fail 'relative link does not fall back to repo root' 'notes/sub.md:1: broken relative link -> root.txt'
+
+    printf '%s\n' 'paren target' >'file(1).txt'
+    printf '%s\n' 'See [doc](file(1).txt) and [escaped](file\(1\).txt).' >>guide.md
+    run_case pass 'balanced and escaped parentheses in relative link'
+
+    printf '%s\n' 'See [doc](<missing).yml>).' >>guide.md
+    run_case fail 'angle-bracketed link destination containing parenthesis' 'guide.md:4: broken relative link -> missing).yml'
+
+    {
+        printf '%s\n' 'External [site](https://example.invalid/missing.yml) and [mail](mailto:test@example.invalid).'
+        # shellcheck disable=SC2016 # literal backticks are fixture Markdown
+        printf '%s\n' 'Inline `[not a link](missing.yml)` span.'
+        printf '%s\n' '```markdown' '[fenced](missing.yml)' '```'
+    } >>guide.md
+    run_case pass 'external URLs and links in code do not false-positive'
+
     if ! output=$("$script" --base refs/heads/missing 2>&1); then
         echo "lint-docs self-test: --base was not accepted: $output" >&2
         st_failed=1
@@ -200,16 +240,224 @@ for f in $docs_files; do
     fi
 done
 
-# Relative markdown links resolve on disk (docs/ and root-level docs).
-for f in $(git ls-files '*.md' | grep -v '^docs/consults/'); do
-    dir=$(dirname "$f")
-    # shellcheck disable=SC2013
-    for link in $(grep -o '](\([^)#]*\.md\)' "$f" | sed 's/^](//' | grep -v '^http' | grep -v '^~'); do
-        if [ ! -f "$dir/$link" ] && [ ! -f "$link" ]; then
-            err "$f: broken relative link -> $link"
-        fi
-    done
-done
+# Relative links (Markdown and non-Markdown repo files) resolve on disk.
+# Fenced code blocks, inline code spans, external URLs, anchors, and
+# docs/consults/ are skipped.
+link_candidates=$(
+    git -c core.quotePath=false ls-files --cached -- '*.md' |
+        LC_ALL=C awk '
+            function strip_code(s,    out, i, n, run, rest, pos, k, m, close_at) {
+                out = ""
+                while ((i = index(s, "`")) > 0) {
+                    out = out substr(s, 1, i - 1)
+                    s = substr(s, i)
+                    n = 0
+                    while (substr(s, n + 1, 1) == "`") n++
+                    run = substr(s, 1, n)
+                    rest = substr(s, n + 1)
+                    close_at = 0
+                    pos = 0
+                    while ((k = index(substr(rest, pos + 1), run)) > 0) {
+                        m = 0
+                        while (substr(rest, pos + k + m, 1) == "`") m++
+                        if (m == n) { close_at = pos + k; break }
+                        pos = pos + k + m - 1
+                    }
+                    if (close_at) {
+                        s = substr(rest, close_at + n)
+                    } else {
+                        out = out run
+                        s = rest
+                    }
+                }
+                return out s
+            }
+            function unquote(s,    out, i, c) {
+                out = ""
+                for (i = 2; i < length(s); i++) {
+                    c = substr(s, i, 1)
+                    if (c == "\\") {
+                        c = substr(s, ++i, 1)
+                        if (c ~ /[0-7]/) {
+                            c = sprintf("%c", c * 64 + substr(s, i + 1, 1) * 8 + substr(s, i + 2, 1))
+                            i += 2
+                        } else if (c == "a") c = "\007"
+                        else if (c == "b") c = "\010"
+                        else if (c == "t") c = "\011"
+                        else if (c == "n") c = "\012"
+                        else if (c == "v") c = "\013"
+                        else if (c == "f") c = "\014"
+                        else if (c == "r") c = "\015"
+                    }
+                    out = out c
+                }
+                return out
+            }
+            function skip_title_and_close(s, i,    n, c, q, close_q) {
+                n = length(s)
+                while (i <= n && substr(s, i, 1) ~ /^[ \t]$/) i++
+                if (i <= n && substr(s, i, 1) == ")") return i + 1
+                if (i > n) return 0
+                q = substr(s, i, 1)
+                if (q == "\"" || q == sq || q == "(") {
+                    close_q = (q == "(" ? ")" : q)
+                    i++
+                    while (i <= n) {
+                        c = substr(s, i, 1)
+                        if (c == "\\" && i < n && index(punct, substr(s, i + 1, 1)) > 0) {
+                            i += 2
+                            continue
+                        }
+                        if (c == close_q) { i++; break }
+                        i++
+                    }
+                    while (i <= n && substr(s, i, 1) ~ /^[ \t]$/) i++
+                    if (i <= n && substr(s, i, 1) == ")") return i + 1
+                }
+                return 0
+            }
+            function extract_links(path,    text, ln, fenced, fence_char, fence_len, marker, ch, len, s, pos, n, i, c, next_i, depth, found_gt, closed, target) {
+                ln = 0
+                fenced = 0
+                while ((getline text < path) > 0) {
+                    ln++
+                    sub(/\r$/, "", text)
+                    if (match(text, /^ ? ? ?(```|~~~)/)) {
+                        marker = substr(text, RSTART)
+                        sub(/^ +/, "", marker)
+                        ch = substr(marker, 1, 1)
+                        len = 0
+                        while (substr(marker, len + 1, 1) == ch) len++
+                        if (!fenced) {
+                            if (!(ch == "`" && index(substr(marker, len + 1), "`"))) {
+                                fenced = 1
+                                fence_char = ch
+                                fence_len = len
+                                continue
+                            }
+                        } else if (ch == fence_char && len >= fence_len &&
+                            substr(marker, len + 1) ~ /^[ \t]*$/) {
+                            fenced = 0
+                            continue
+                        }
+                    }
+                    if (fenced) continue
+                    s = strip_code(text)
+                    while ((pos = index(s, "](")) > 0) {
+                        s = substr(s, pos + 2)
+                        sub(/^[ \t]+/, "", s)
+                        n = length(s)
+                        if (n == 0) break
+                        target = ""
+                        closed = 0
+                        if (substr(s, 1, 1) == "<") {
+                            found_gt = 0
+                            i = 2
+                            while (i <= n) {
+                                c = substr(s, i, 1)
+                                if (c == "\\" && i < n && index(punct, substr(s, i + 1, 1)) > 0) {
+                                    target = target substr(s, i + 1, 1)
+                                    i += 2
+                                    continue
+                                }
+                                if (c == ">") { found_gt = 1; i++; break }
+                                if (c == "<") break
+                                target = target c
+                                i++
+                            }
+                            if (!found_gt) {
+                                s = substr(s, 2)
+                                continue
+                            }
+                            next_i = skip_title_and_close(s, i)
+                            if (!next_i) {
+                                s = substr(s, i)
+                                continue
+                            }
+                            closed = 1
+                            s = substr(s, next_i)
+                        } else {
+                            depth = 0
+                            i = 1
+                            while (i <= n) {
+                                c = substr(s, i, 1)
+                                if (c == "\\" && i < n && index(punct, substr(s, i + 1, 1)) > 0) {
+                                    target = target substr(s, i + 1, 1)
+                                    i += 2
+                                    continue
+                                }
+                                if (c == "(") {
+                                    depth++
+                                    target = target c
+                                    i++
+                                    continue
+                                }
+                                if (c == ")") {
+                                    if (depth == 0) { closed = 1; i++; break }
+                                    depth--
+                                    target = target c
+                                    i++
+                                    continue
+                                }
+                                if (c == " " || c == "\t") break
+                                target = target c
+                                i++
+                            }
+                            if (!closed) {
+                                if (depth == 0 && i <= n && (substr(s, i, 1) == " " || substr(s, i, 1) == "\t")) {
+                                    next_i = skip_title_and_close(s, i)
+                                    if (next_i) {
+                                        closed = 1
+                                        i = next_i
+                                    }
+                                }
+                                if (!closed) {
+                                    s = substr(s, i)
+                                    continue
+                                }
+                            }
+                            s = substr(s, i)
+                        }
+                        if (target == "") continue
+                        if (target ~ /^[A-Za-z][A-Za-z0-9+.-]*:/) continue
+                        if (target ~ /^(\/\/|~|#)/) continue
+                        sub(/#.*$/, "", target)
+                        sub(/\?.*$/, "", target)
+                        if (target == "") continue
+                        printf "%s\n%d\n%s\n", path, ln, target
+                    }
+                }
+                close(path)
+            }
+            BEGIN {
+                sq = sprintf("%c", 39)
+                punct = "!\"#$%&" sq "()*+,-./:;<=>?@[\\]^_`{|}~"
+            }
+            {
+                path = $0
+                if (substr(path, 1, 1) == "\"") path = unquote(path)
+                if (index(path, "docs/consults/") == 1) next
+                extract_links(path)
+            }
+        '
+)
+if [ -n "$link_candidates" ]; then
+    while IFS= read -r f && IFS= read -r ln && IFS= read -r link; do
+        dir=$(dirname "$f")
+        case "$link" in
+        /*)
+            err "$f:$ln: broken relative link -> $link"
+            ;;
+        *)
+            if [ ! -e "$dir/$link" ]; then
+                err "$f:$ln: broken relative link -> $link"
+            fi
+            ;;
+        esac
+    done <<EOF
+$link_candidates
+EOF
+fi
 
 # No em dash in Markdown prose (AGENTS.md "Prose register"). Code spans and
 # fenced code blocks are exempt.

@@ -26,7 +26,7 @@ becoming "vcam per transport":
 
 1. **Descriptors, ports, security, and mode gating are manifest data**
    (`connections.*`), never per-firmware/per-brand code.
-2. **The core is untouched.** `ptp-core`, the `camera-manifest` model shape, and
+2. **The core is untouched.** `ptp-core`, the `camera-config` model shape, and
    `camera-sim`'s state model do not change to add a transport.
 3. New code is allowed only for: a new **wire framing** (→ `ptp-core` /
    `protocol-primitives`), a new **protocol family** dispatcher (e.g. HTTP), or a
@@ -133,7 +133,7 @@ it lands as `connections.*` and family `usb` data per §11.29.
 
 ### Probe
 
-`camera-probe` over USB is an ordinary host (libusb/nusb); **no PHY hardware
+`camera-initiator` over USB is an ordinary host (libusb/nusb); **no PHY hardware
 needed** to learn USB behavior. Plans keyed `fuji/usb/<mode>/…` capture each
 mode's operation set + cross-mode bleed into bundles → manifest. (This is what
 the in-progress USB captures feed.)
@@ -191,7 +191,7 @@ transports:
 
 ### Probe
 
-`camera-probe` gains an `xlv`/`http` plan and a **trust-self-signed-cert** knob
+`camera-initiator` gains an `xlv`/`http` plan and a **trust-self-signed-cert** knob
 so it can talk to a real fw2.40 camera (authorized probing of your own device)
 and capture routes/props into bundles.
 
@@ -222,7 +222,7 @@ like XLV; assume PTP/IP until a capture says otherwise.
 ## 4. BLE socket (implemented, opt-in)
 
 `camera-sim-service` can serve the in-memory GATT responder
-(`camera_sim::BleResponder`) over a loopback TCP socket. A client application
+(`camera_sim::BleResponder`) over a loopback TCP socket. A client app
 in an environment with no Bluetooth radio (for example an app in the iOS
 Simulator) implements its BLE transport seam over this socket and runs its
 discovery, pairing and AP-handoff flows against the simulator. The PTP/IP
@@ -541,14 +541,14 @@ Limits:
 | XLV/HTTP | none | HTTP router + `rustls` + `on_http` dispatch | routes + firmware-keyed `tls` |
 | Wireless tether | none | maybe an establishment strategy | transport block (cheapest) |
 
-What stays invariant: `ptp-core`, the `camera-manifest` model shape, and
+What stays invariant: `ptp-core`, the `camera-config` model shape, and
 `camera-sim`'s state model. Schema additions (`kind: ptpip-usb|http-xlv|ptpip-tether`,
-`tls`, `modes`) are all optional fields; `camera-manifest/v1` stays compatible.
+`tls`, `modes`) are all optional fields; `camera-config/v1` stays compatible.
 
 ## Build order when these land
 
 1. Probe each transport into bundles (USB needs no PHY; XLV-2.40 needs the cert
-   trust knob) → reviewed manifests under `packages/protocol-spec`.
+   trust knob) → reviewed manifests under `packages/camera-config-data`.
 2. Wireless tether first if PTP/IP-shaped (reuses the engine; smallest runtime).
 3. XLV next: HTTP router + `rustls` + `on_http`; high value (web control surface,
    possibly the real live-view-size props).
