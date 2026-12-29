@@ -731,9 +731,9 @@ connections:
       completion: { action: deleteObject, after: localCommit }
       # Firmware 2.51 PCSS captures (#373, #717, docPcssFw251) transferred .jpg
       # (0x3801), .raf (0xb103), and .HEIC (standard PTP format 0x3812, rather
-      # than Fuji vendor 0xb105). Promoting 0x3812 into media.formats and
-      # updating PCSS format support tiers remains tracked with #373 and #717.
-      formats: { "0x3801": experimental, "0xb103": experimental, "0xb105": confirmed, "0x300d": experimental }
+      # than Fuji vendor 0xb105). 0xb105 stays confirmed from earlier PCSS
+      # captures; 0x300d stays experimental until a PCSS MOV transfer lands.
+      formats: { "0x3801": confirmed, "0x3812": confirmed, "0xb103": confirmed, "0xb105": confirmed, "0x300d": experimental }
     # Exposure readback (#672, docPcssFw251): GetDevicePropDesc(0xD212) returns
     # UNDEF (0x0000, RO, empty) and GetDevicePropValue(0xD212) returns 0x0000
     # (0 records) at baseline, immediately after a confirmed
@@ -753,7 +753,7 @@ connections:
         iso:          { property: "0x500f", readSource: directProperty, evidenceBasis: writeProbe,     observedEffect: confirmed, effectiveOwner: client }
         shutterSpeed: { property: "0x500d", readSource: directProperty, evidenceBasis: writeProbe,     observedEffect: confirmed, effectiveOwner: client }
         aperture:     { property: "0x5007", readSource: directProperty, evidenceBasis: writeProbe,     observedEffect: confirmed, effectiveOwner: client }
-        exposureBias: { property: "0x5010", readSource: directProperty, evidenceBasis: descriptorOnly, observedEffect: unknown,   effectiveOwner: client }
+        exposureBias: { property: "0x5010", readSource: directProperty, evidenceBasis: writeProbe,     observedEffect: confirmed, effectiveOwner: client }
         focusArea:    { property: "0xd395", readSource: directProperty, evidenceBasis: writeProbe,     observedEffect: confirmed, effectiveOwner: client }
     # Wire-confirmed NOT-supported on this connection (per the 05-27 capability snapshot
     # `wireTetherCaps20260527` + wire-capture 2026-06-02 replies). Don't author entries that
@@ -764,12 +764,15 @@ connections:
     #   - 0x9050/0x9053/0x9054/0x9055:    reference-app mode-20 vendor block; not used on PCSS.
     #   - Event socket (command socket only): 0 events delivered across 184s/34k
     #     frames of active shooting — confirms PCSS is event-less mid-shoot.
-    # Wire-confirmed SUPPORTED (wirePCSSShootDownload20260523) — recipes in `actions:`
-    # below per docs/plans/action-verbs.md. Still open: 0xD037 stills↔video flip
-    # transition capture (Q3) — the 05-27 video evidence is a capability snapshot
-    # only, not proof of PCSS movie recording or MOV transfer. Keep PCSS MOV /
-    # >4 GiB MOV transfer unmodeled until a real PCSS MOV transfer capture lands;
-    # the simulator's PCSS object queue therefore excludes movie-formatted objects.
+    # Wire-confirmed SUPPORTED (wirePCSSShootDownload20260523): recipes in `actions:`
+    # below per docs/plans/action-verbs.md. Movie mode (#718, docPcssFw251):
+    # 0xD037 is hardware-locked to the physical STILL/MOVIE lever (1 stills,
+    # 257 movie); firmware 2.51 PCSS verified movie record start/stop
+    # (0xD208 = 0x0804 / 0x0080), live telemetry (0xD284/0xD285/0xD292),
+    # in-recording live view and 0xD171 focus drive, and hardware scope JPEGs
+    # (0xD2A1 -> 0xD2A2/0xD2A8/0xD2A3). Recorded clips stay on card (0x1007
+    # count 0), so PCSS MOV transfer stays unmodeled and PCSS shooting/video
+    # actions are tracked in #718.
     actions:
       # Session-scoped identity read (#173): the actual body's unit serial (the
       # saved-camera merge key) + supported ops, via parse_device_info on the
@@ -787,6 +790,11 @@ connections:
       # The full-session PCSS capture contains 13 TerminateOpenCapture requests
       # versus 11 InitiateOpenCapture requests. Every terminate carries literal
       # 1, while every initiate carries (0, 0).
+      # Ordering (#541, docPcssFw251): write 0xD174 (liveViewImageSize: 1=1024x768,
+      # 2=640x480, 3=320x240) before startLiveView (writing while active returns
+      # 0xA002); write 0xD01B (liveViewMagnification, [1, 2, 4, 5, 6, 11] in
+      # stills, [1, 2, 3] in movie) after startLiveView, then write 0xD395 to pan
+      # the magnified crop.
       startLiveView:
         mode: shooting/stills
         initiator:
@@ -805,9 +813,11 @@ connections:
             - { sendOp: "0x101c", params: [0, 0] }
         evidence: [wirePCSSShootDownload20260523]
       # Exactly one polled PCSS live-view payload. Callers own repetition and
-      # may follow this with another action on the same open session. General
-      # Error is transient while the camera arms the stream; no other response
-      # selects replay for this opcode.
+      # may follow this with another action on the same open session; docPcssFw251
+      # confirmed 0x9018 continues returning frames immediately after shutter and
+      # object queue drain without re-calling startLiveView. General Error is
+      # transient while the camera arms the stream; no other response selects
+      # replay for this opcode.
       pollLiveView:
         mode: shooting/stills
         initiator:
@@ -909,9 +919,10 @@ connections:
                 # (failed) in 1676-1754 ms (30-39 polls), confirming 3000 ms
                 # covers full hunt-to-failure with ~1.25 s margin (earlier
                 # 177-210 poll counts reflect ~9 ms back-to-back polling).
-                # Those timings were collected using 0xD208 = 0x0200 (S1ON) in
-                # AF-S because 0xD208 = 0xA000 returned 0x2002 on fw 2.51
-                # (tracked in #715); docPcssFw251 does not validate 0xA000.
+                # Focus-mode split (#715, docPcssFw251): 0xD208 = 0xA000
+                # (INSTANTAF) / 0x0006 (AEOFF|S1OFF) succeeds in MF (0x500A = 1),
+                # whereas AF-S (0x500A = 0x8001) rejects 0xA000 with 0x2002 and
+                # requires 0x0200 (S1ON) / 0x0004 (S1OFF); tracked in #715.
                 intervalMs: 25
                 timeoutMs: 3000
               captures:
@@ -1317,7 +1328,9 @@ properties:
   # runs -5000..5000 milliEV (negative EV writes two's-complement, e.g. -0.3 -> 0xFEB3) (#88).
   # On `app`, firmware 2.30 was observed emitting a 4-byte `0x5010` member with
   # value 0 in `0xd212` (wireD212Heterogeneous20260719); a negative value in
-  # `0xd212` has not been observed.
+  # `0xd212` has not been observed. On `wireless-tether` (docPcssFw251), direct
+  # writes and exact readback (0 -> -1000 -> 0) succeeded in Shutter Priority
+  # (0x500E = 4).
   "0x5010":
     name: exposureBias
     ptpName: ExposureBiasCompensation
@@ -1325,7 +1338,7 @@ properties:
     access: readWrite
     initialValue: 0
     controls: { app: { setMethod: vendorStep, operation: "0x902e", readback: "0xd212" }, wireless-tether: { setMethod: absolute, operation: "0x1016" } }
-    evidence: [docLiveControls, wireTether, wireD212Heterogeneous20260719]
+    evidence: [docLiveControls, wireTether, wireD212Heterogeneous20260719, docPcssFw251]
   "0x5012": { name: selfTimer, ptpName: SelfTimer, type: u16, access: readWrite,
               controls: { app: { setMethod: absolute, operation: "0x1016" } }, evidence: [docLiveControls] }
   "0xd001": { name: filmSimulation, type: u16, access: readWrite,
@@ -1500,6 +1513,9 @@ properties:
     evidence: [wireTether]
   # Camera-side simultaneous card recording policy. Rows 1/2 are controlled
   # capture results; rows 3/4 retain their vendor-definition provenance.
+  # Firmware 2.51 PCSS (docPcssFw251) confirmed 0xD20C = 2 (rawOnly) writes the
+  # .raf to the physical card (0xD20D remaining shots decrements) while 0x100B
+  # (DeleteObject) only pops the virtual PCSS queue and preserves the card copy.
   "0xd20c":
     name: simultaneousCardRecording
     type: u16
@@ -1511,9 +1527,12 @@ properties:
       - { label: rawOnly, raw: 2, evidence: [wirePcssParity20260714] }
       - { label: processedOnly, raw: 3, evidence: [sdkPcssParity20260714] }
       - { label: noCardRecording, raw: 4, evidence: [sdkPcssParity20260714] }
-    evidence: [wirePcssParity20260714, sdkPcssParity20260714]
+    evidence: [wirePcssParity20260714, sdkPcssParity20260714, docPcssFw251]
   # Writes of 1, 2, and 4 are captured; the x1.0/x2.5/x4.0 meanings are static
-  # SDK labels. No UI or control effect is claimed from those writes.
+  # SDK labels. Firmware 2.51 PCSS (docPcssFw251) observed 6 magnification steps
+  # [1, 2, 4, 5, 6, 11] in stills mode (and [1, 2, 3] in movie mode) magnifying
+  # the 0x9018 JPEG feed when written after startLiveView, with 0xD395 panning
+  # the magnified crop.
   "0xd01b":
     name: liveViewMagnification
     type: u16
@@ -1526,7 +1545,7 @@ properties:
           - { label: x2.5, raw: 2 }
           - { label: x4.0, raw: 4 }
         evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718]
-    evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718]
+    evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718, docPcssFw251]
   # Live View "Move Focus Area" sends the click coordinates as a PTP string
   # value on this property. It is placement, not the autofocus trigger; captured
   # omission reused prior state, while clean-session omission remains unknown.
@@ -1596,16 +1615,13 @@ properties:
   # Probe enrichment fills `type`/`access`/`descriptor` (see generate.rs::enrich);
   # the name + evidence here win.
   #
-  # 0xD037 — ptpsim Q3 OPEN ITEM (see connections.wireless-tether comment above).
-  # FUJI_PTP_PROP_REFERENCE labels this as the PCSS-path stills/video toggle
-  # (`0x0001`=stills, `0x0101`=video), but the flip-transition is UNTESTED on
-  # wire and the values come from a 05-27 wireless-stills vs wireless-video
-  # capability-snapshot diff. The video snapshot does not prove PCSS movie
-  # recording or MOV transfer behavior. Label as a hypothesis until a real flip
-  # is captured. Scaffold-classified so a generic settings-by-name path doesn't
-  # reach it.
+  # 0xD037: PCSS stills/movie state (1 = stills, 257 = movie). Firmware 2.51
+  # PCSS (docPcssFw251) confirmed 0xD037 is hardware-locked to the physical
+  # STILL/MOVIE lever and verified movie recording, live telemetry, and hardware
+  # scopes in 0xD037 = 257 (PCSS shooting/video modeling is tracked in #718).
+  # Scaffold-classified so a generic settings-by-name path does not reach it.
   "0xd037": { name: pcssStillsVideoToggleHypothesis, kind: scaffold,
-              evidence: [docFujiPtpPropReference] }
+              evidence: [docFujiPtpPropReference, docPcssFw251] }
   # 0xD246 — reference-app Take in-screen toggle (`0`=stills, `1`=video). PCSS equivalent
   # is 0xD037 above. DevicePropDesc enum reports `[0x00, 0x00]` (Fuji bool quirk).
   "0xd246": { name: appInShooterStillsVideo, type: u8, access: readWrite, initialValue: 0,
@@ -1667,6 +1683,8 @@ media:
   # are full assets, so all are photos-compatible.
   formats:
     "0x3801": { name: exifJpeg, vendor: standard, category: jpeg,  isPhotosCompatible: true }
+    # Standard PTP HEIF/HEIC observed on firmware 2.51 PCSS captures (#717, docPcssFw251).
+    "0x3812": { name: heif,     vendor: standard, category: heif,  isPhotosCompatible: true }
     # embeddedJpeg: RAF header layout per exiftool FujiFilm::ProcessRAF + dcraw
     # parse_fuji — magic FUJIFILMCCD-RAW @0, JPEG offset u32-BE @0x54, length @0x58.
     # The app reads these to GetPartialObject the embedded JPG; the sim just serves

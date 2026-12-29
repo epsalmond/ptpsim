@@ -1551,12 +1551,18 @@ fn pcss_transfer_and_semantic_controls_surface_evidence_state() {
         transfer.completion_after,
         Some(ObjectTransferCompletionTiming::LocalCommit)
     ));
-    assert_eq!(transfer.formats.len(), 4);
+    assert_eq!(transfer.formats.len(), 5);
+    for confirmed_code in [0x3801_u16, 0x3812, 0xb103, 0xb105] {
+        assert!(
+            transfer.formats.iter().any(|format| {
+                format.code == confirmed_code
+                    && matches!(format.support, ObjectTransferFormatSupport::Confirmed)
+            }),
+            "expected format 0x{confirmed_code:04x} confirmed on wireless-tether"
+        );
+    }
     assert!(transfer.formats.iter().any(|format| {
-        format.code == 0xb105 && matches!(format.support, ObjectTransferFormatSupport::Confirmed)
-    }));
-    assert!(transfer.formats.iter().any(|format| {
-        format.code == 0x3801 && matches!(format.support, ObjectTransferFormatSupport::Experimental)
+        format.code == 0x300d && matches!(format.support, ObjectTransferFormatSupport::Experimental)
     }));
 
     let controls = s.control_surface("wireless-tether".into(), "shooting/stills".into());
@@ -1577,11 +1583,11 @@ fn pcss_transfer_and_semantic_controls_surface_evidence_state() {
     ));
     assert!(matches!(
         exposure_bias.evidence_basis,
-        ControlEvidenceBasis::DescriptorOnly
+        ControlEvidenceBasis::WriteProbe
     ));
     assert!(matches!(
         exposure_bias.observed_effect,
-        ControlObservedEffect::Unknown
+        ControlObservedEffect::Confirmed
     ));
     assert_eq!(exposure_bias.control.operation, Some(0x1016));
 }
@@ -3409,6 +3415,16 @@ fn media_format_table_classifies_objects_through_ffi() {
     assert!(!heif.is_raw && !heif.is_movie);
     assert!(heif.embedded_jpeg.is_none());
 
+    let standard_heif = s
+        .media_format(0x3812)
+        .expect("standard PTP HEIF in the format table");
+    assert_eq!(standard_heif.name, "heif");
+    assert_eq!(standard_heif.vendor.as_deref(), Some("standard"));
+    assert_eq!(standard_heif.category, MediaFormatCategory::Heif);
+    assert!(!standard_heif.is_raw && !standard_heif.is_movie);
+    assert!(standard_heif.embedded_jpeg.is_none());
+    assert!(standard_heif.is_photos_compatible);
+
     let mov = s.media_format(0x300d).expect("MOV in the table");
     assert_eq!(mov.category, MediaFormatCategory::Movie);
     assert!(mov.is_movie && !mov.is_raw);
@@ -3448,6 +3464,10 @@ fn media_format_categories_cover_other_bundled_manifests_and_other_variant() {
     assert_eq!(
         consolidated.media_format(0x3801).unwrap().category,
         MediaFormatCategory::Jpeg
+    );
+    assert_eq!(
+        consolidated.media_format(0x3812).unwrap().category,
+        MediaFormatCategory::Heif
     );
     assert_eq!(
         consolidated.media_format(0xb103).unwrap().category,
