@@ -36,12 +36,37 @@ fn rank(header: &str) -> u8 {
     }
 }
 
+/// `(crate_name, type_name)` identity for cross-crate type lookups.
+type TypeKey = (String, String);
+
+fn type_key(module_path: &str, name: &str) -> TypeKey {
+    (
+        uniffi_meta::crate_name(module_path).to_string(),
+        name.to_string(),
+    )
+}
+
+/// Qualify an item or type name with its owning crate when it differs from
+/// `primary_crate`. UniFFI groups bindings by crate, not submodule, so only
+/// the leading crate segment of `module_path` affects consumers.
+fn qualified(module_path: &str, name: &str, primary_crate: &str) -> String {
+    let crate_name = uniffi_meta::crate_name(module_path);
+    if crate_name == primary_crate {
+        name.to_string()
+    } else {
+        format!("{crate_name}::{name}")
+    }
+}
+
 /// Build snapshot items from library metadata, binding config entries and the
-/// generator version.
+/// generator version. Items and type references owned by `primary_crate` are
+/// rendered unqualified; items from any other crate are prefixed with
+/// `<crate>::`.
 pub fn items(
     metadata: Vec<Metadata>,
     config: &[(String, String)],
     generator_version: &str,
+    primary_crate: &str,
 ) -> Result<Vec<Item>, String> {
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     // Fields and cases keep declaration order; other members are sorted.
@@ -61,8 +86,8 @@ pub fn items(
     };
 
     let graph = field_types(&metadata);
-    let object_qualifier = |name: &str| {
-        if contains_object(name, &graph) {
+    let object_qualifier = |module_path: &str, name: &str| {
+        if contains_object(&type_key(module_path, name), &graph) {
             " contains_object"
         } else {
             ""
@@ -76,7 +101,13 @@ pub fn items(
 
     for item in metadata {
         match item {
-            Metadata::Namespace(meta) => add(format!("namespace {}", meta.name), Vec::new())?,
+            Metadata::Namespace(meta) => add(
+                format!(
+                    "namespace {}",
+                    qualified(&meta.crate_name, &meta.name, primary_crate)
+                ),
+                Vec::new(),
+            )?,
             Metadata::UdlFile(meta) => {
                 return Err(format!(
                     "UDL file `{}` found; UDL-defined items are not in library metadata and this snapshot cannot cover them",
@@ -87,11 +118,12 @@ pub fn items(
                 format!(
                     "fn {}",
                     callable(
-                        &meta.name,
+                        &qualified(&meta.module_path, &meta.name, primary_crate),
                         &meta.inputs,
                         meta.is_async,
                         meta.throws.as_ref(),
-                        meta.return_type.as_ref()
+                        meta.return_type.as_ref(),
+                        primary_crate,
                     )
                 ),
                 Vec::new(),
@@ -102,26 +134,33 @@ pub fn items(
                     ObjectImpl::Trait => " trait",
                     ObjectImpl::CallbackTrait => " callback_trait",
                 };
-                add(format!("object {}{qualifier}", meta.name), Vec::new())?;
+                let item_name = qualified(&meta.module_path, &meta.name, primary_crate);
+                add(format!("object {item_name}{qualifier}"), Vec::new())?;
             }
             Metadata::CallbackInterface(meta) => {
-                add(format!("callback_interface {}", meta.name), Vec::new())?
+                let item_name = qualified(&meta.module_path, &meta.name, primary_crate);
+                add(format!("callback_interface {item_name}"), Vec::new())?
             }
             Metadata::Record(meta) => {
+                let item_name = qualified(&meta.module_path, &meta.name, primary_crate);
                 let fields = meta
                     .fields
                     .iter()
-                    .map(|f| format!("field {}", field(f)))
+                    .map(|f| format!("field {}", field(f, primary_crate)))
                     .collect();
                 add(
-                    format!("record {}{}", meta.name, object_qualifier(&meta.name)),
+                    format!(
+                        "record {item_name}{}",
+                        object_qualifier(&meta.module_path, &meta.name)
+                    ),
                     fields,
                 )?;
             }
             Metadata::Enum(meta) => {
-                let mut header = format!("enum {}", meta.name);
+                let item_name = qualified(&meta.module_path, &meta.name, primary_crate);
+                let mut header = format!("enum {item_name}");
                 if let Some(discr_type) = &meta.discr_type {
-                    header.push_str(&format!(" repr={}", ty(discr_type)));
+                    header.push_str(&format!(" repr={}", ty(discr_type, primary_crate)));
                 }
                 let flat_error = meta.shape == EnumShape::Error { flat: true };
                 match meta.shape {
@@ -132,7 +171,7 @@ pub fn items(
                 if meta.non_exhaustive {
                     header.push_str(" non_exhaustive");
                 }
-                header.push_str(object_qualifier(&meta.name));
+                header.push_str(object_qualifier(&meta.module_path, &meta.name));
                 let cases = meta
                     .variants
                     .iter()
@@ -140,11 +179,15 @@ pub fn items(
                         let mut case = format!("case {}", variant.name);
                         // Flat errors expose only the case name and a message.
                         if !flat_error && !variant.fields.is_empty() {
-                            let fields: Vec<String> = variant.fields.iter().map(field).collect();
+                            let fields: Vec<String> = variant
+                                .fields
+                                .iter()
+                                .map(|f| field(f, primary_crate))
+                                .collect();
                             case.push_str(&format!("({})", fields.join(", ")));
                         }
                         if let Some(discr) = &variant.discr {
-                            case.push_str(&format!(" = {}", literal(discr)));
+                            case.push_str(&format!(" = {}", literal(discr, primary_crate)));
                         }
                         case
                     })
@@ -152,7 +195,7 @@ pub fn items(
                 add(header, cases)?;
             }
             Metadata::Constructor(meta) => attached.push((
-                meta.self_name.clone(),
+                qualified(&meta.module_path, &meta.self_name, primary_crate),
                 format!(
                     "constructor {}",
                     callable(
@@ -160,12 +203,13 @@ pub fn items(
                         &meta.inputs,
                         meta.is_async,
                         meta.throws.as_ref(),
-                        None
+                        None,
+                        primary_crate,
                     )
                 ),
             )),
             Metadata::Method(meta) => attached.push((
-                meta.self_name.clone(),
+                qualified(&meta.module_path, &meta.self_name, primary_crate),
                 format!(
                     "method {}",
                     callable(
@@ -173,12 +217,13 @@ pub fn items(
                         &meta.inputs,
                         meta.is_async,
                         meta.throws.as_ref(),
-                        meta.return_type.as_ref()
+                        meta.return_type.as_ref(),
+                        primary_crate,
                     )
                 ),
             )),
             Metadata::TraitMethod(meta) => attached.push((
-                meta.trait_name.clone(),
+                qualified(&meta.module_path, &meta.trait_name, primary_crate),
                 format!(
                     "method {}",
                     callable(
@@ -186,29 +231,35 @@ pub fn items(
                         &meta.inputs,
                         meta.is_async,
                         meta.throws.as_ref(),
-                        meta.return_type.as_ref()
+                        meta.return_type.as_ref(),
+                        primary_crate,
                     )
                 ),
             )),
-            Metadata::CustomType(meta) => add(
-                format!("custom {} = {}", meta.name, ty(&meta.builtin)),
-                Vec::new(),
-            )?,
-            Metadata::UniffiTrait(meta) => {
-                let name = match &meta {
-                    UniffiTraitMetadata::Debug { .. } => "Debug",
-                    UniffiTraitMetadata::Display { .. } => "Display",
-                    UniffiTraitMetadata::Eq { .. } => "Eq",
-                    UniffiTraitMetadata::Hash { .. } => "Hash",
-                    UniffiTraitMetadata::Ord { .. } => "Ord",
-                };
+            Metadata::CustomType(meta) => {
+                let item_name = qualified(&meta.module_path, &meta.name, primary_crate);
                 add(
-                    format!("uniffi_trait {}.{name}", meta.self_name()),
+                    format!("custom {item_name} = {}", ty(&meta.builtin, primary_crate)),
                     Vec::new(),
-                )?;
+                )?
+            }
+            Metadata::UniffiTrait(meta) => {
+                let (trait_name, method) = match &meta {
+                    UniffiTraitMetadata::Debug { fmt } => ("Debug", fmt),
+                    UniffiTraitMetadata::Display { fmt } => ("Display", fmt),
+                    UniffiTraitMetadata::Eq { eq, .. } => ("Eq", eq),
+                    UniffiTraitMetadata::Hash { hash } => ("Hash", hash),
+                    UniffiTraitMetadata::Ord { cmp } => ("Ord", cmp),
+                };
+                let self_name = qualified(&method.module_path, &method.self_name, primary_crate);
+                add(format!("uniffi_trait {self_name}.{trait_name}"), Vec::new())?;
             }
             Metadata::ObjectTraitImpl(meta) => add(
-                format!("trait_impl {}.{}", ty(&meta.ty), ty(&meta.trait_ty)),
+                format!(
+                    "trait_impl {}.{}",
+                    ty(&meta.ty, primary_crate),
+                    ty(&meta.trait_ty, primary_crate)
+                ),
                 Vec::new(),
             )?,
         }
@@ -246,31 +297,40 @@ pub fn items(
     Ok(items)
 }
 
-/// The types each record, enum and callback interface refers to, by name:
-/// fields and variant fields, plus the parameters, return and error types of
-/// its constructors and methods. This is the set UniFFI's
-/// `item_contains_object_references` walks.
-fn field_types(metadata: &[Metadata]) -> BTreeMap<String, Vec<Type>> {
-    let mut graph: BTreeMap<String, Vec<Type>> = BTreeMap::new();
-    let mut callable = |owner: &str, inputs: &[FnParamMetadata], other: [Option<&Type>; 2]| {
-        graph.entry(owner.to_string()).or_default().extend(
-            inputs
-                .iter()
-                .map(|p| p.ty.clone())
-                .chain(other.into_iter().flatten().cloned()),
-        );
-    };
+/// The types each record, enum and callback interface refers to, keyed by
+/// `(crate_name, type_name)`: fields and variant fields, plus the parameters,
+/// return and error types of its constructors and methods. This is the set
+/// UniFFI's `item_contains_object_references` walks.
+fn field_types(metadata: &[Metadata]) -> BTreeMap<TypeKey, Vec<Type>> {
+    let mut graph: BTreeMap<TypeKey, Vec<Type>> = BTreeMap::new();
+    let mut callable =
+        |module_path: &str, owner: &str, inputs: &[FnParamMetadata], other: [Option<&Type>; 2]| {
+            graph
+                .entry(type_key(module_path, owner))
+                .or_default()
+                .extend(
+                    inputs
+                        .iter()
+                        .map(|p| p.ty.clone())
+                        .chain(other.into_iter().flatten().cloned()),
+                );
+        };
     for item in metadata {
         match item {
-            Metadata::Constructor(meta) => {
-                callable(&meta.self_name, &meta.inputs, [meta.throws.as_ref(), None])
-            }
+            Metadata::Constructor(meta) => callable(
+                &meta.module_path,
+                &meta.self_name,
+                &meta.inputs,
+                [meta.throws.as_ref(), None],
+            ),
             Metadata::Method(meta) => callable(
+                &meta.module_path,
                 &meta.self_name,
                 &meta.inputs,
                 [meta.return_type.as_ref(), meta.throws.as_ref()],
             ),
             Metadata::TraitMethod(meta) => callable(
+                &meta.module_path,
                 &meta.trait_name,
                 &meta.inputs,
                 [meta.return_type.as_ref(), meta.throws.as_ref()],
@@ -281,14 +341,17 @@ fn field_types(metadata: &[Metadata]) -> BTreeMap<String, Vec<Type>> {
     for item in metadata {
         match item {
             Metadata::Record(meta) => graph
-                .entry(meta.name.clone())
+                .entry(type_key(&meta.module_path, &meta.name))
                 .or_default()
                 .extend(meta.fields.iter().map(|f| f.ty.clone())),
-            Metadata::Enum(meta) => graph.entry(meta.name.clone()).or_default().extend(
-                meta.variants
-                    .iter()
-                    .flat_map(|v| v.fields.iter().map(|f| f.ty.clone())),
-            ),
+            Metadata::Enum(meta) => graph
+                .entry(type_key(&meta.module_path, &meta.name))
+                .or_default()
+                .extend(
+                    meta.variants
+                        .iter()
+                        .flat_map(|v| v.fields.iter().map(|f| f.ty.clone())),
+                ),
             _ => {}
         }
     }
@@ -300,11 +363,11 @@ fn field_types(metadata: &[Metadata]) -> BTreeMap<String, Vec<Type>> {
 /// interfaces. UniFFI's Swift generator drops `Equatable`, `Hashable` and
 /// `Codable` from such types (each unless exported), and Kotlin adds
 /// `Disposable`.
-fn contains_object(name: &str, graph: &BTreeMap<String, Vec<Type>>) -> bool {
+fn contains_object(owner: &TypeKey, graph: &BTreeMap<TypeKey, Vec<Type>>) -> bool {
     fn reaches(
         ty: &Type,
-        graph: &BTreeMap<String, Vec<Type>>,
-        seen: &mut BTreeSet<String>,
+        graph: &BTreeMap<TypeKey, Vec<Type>>,
+        seen: &mut BTreeSet<TypeKey>,
     ) -> bool {
         match ty {
             Type::Object { .. } => true,
@@ -316,20 +379,27 @@ fn contains_object(name: &str, graph: &BTreeMap<String, Vec<Type>>) -> bool {
                 value_type,
             } => reaches(key_type, graph, seen) || reaches(value_type, graph, seen),
             Type::Custom { builtin, .. } => reaches(builtin, graph, seen),
-            Type::Record { name, .. }
-            | Type::Enum { name, .. }
-            | Type::CallbackInterface { name, .. } => {
-                seen.insert(name.clone())
+            Type::Record {
+                module_path, name, ..
+            }
+            | Type::Enum {
+                module_path, name, ..
+            }
+            | Type::CallbackInterface {
+                module_path, name, ..
+            } => {
+                let target = type_key(module_path, name);
+                seen.insert(target.clone())
                     && graph
-                        .get(name)
+                        .get(&target)
                         .is_some_and(|types| types.iter().any(|t| reaches(t, graph, seen)))
             }
             _ => false,
         }
     }
-    let mut seen = BTreeSet::from([name.to_string()]);
+    let mut seen = BTreeSet::from([owner.clone()]);
     graph
-        .get(name)
+        .get(owner)
         .is_some_and(|types| types.iter().any(|t| reaches(t, graph, &mut seen)))
 }
 
@@ -355,13 +425,14 @@ fn callable(
     is_async: bool,
     throws: Option<&Type>,
     return_type: Option<&Type>,
+    primary_crate: &str,
 ) -> String {
     let params: Vec<String> = inputs
         .iter()
         .map(|param| {
-            let mut out = format!("{}: {}", param.name, ty(&param.ty));
+            let mut out = format!("{}: {}", param.name, ty(&param.ty, primary_crate));
             if let Some(default) = &param.default {
-                out.push_str(&format!(" = {}", default_value(default)));
+                out.push_str(&format!(" = {}", default_value(default, primary_crate)));
             }
             out
         })
@@ -371,23 +442,23 @@ fn callable(
         out.push_str(" async");
     }
     if let Some(error) = throws {
-        out.push_str(&format!(" throws({})", ty(error)));
+        out.push_str(&format!(" throws({})", ty(error, primary_crate)));
     }
     if let Some(returned) = return_type {
-        out.push_str(&format!(" -> {}", ty(returned)));
+        out.push_str(&format!(" -> {}", ty(returned, primary_crate)));
     }
     out
 }
 
-fn field(field: &FieldMetadata) -> String {
-    let mut out = format!("{}: {}", field.name, ty(&field.ty));
+fn field(field: &FieldMetadata, primary_crate: &str) -> String {
+    let mut out = format!("{}: {}", field.name, ty(&field.ty, primary_crate));
     if let Some(default) = &field.default {
-        out.push_str(&format!(" = {}", default_value(default)));
+        out.push_str(&format!(" = {}", default_value(default, primary_crate)));
     }
     out
 }
 
-fn ty(ty: &Type) -> String {
+fn ty(ty: &Type, primary_crate: &str) -> String {
     match ty {
         Type::UInt8 => "u8".into(),
         Type::Int8 => "i8".into(),
@@ -404,41 +475,59 @@ fn ty(ty: &Type) -> String {
         Type::Bytes => "Bytes".into(),
         Type::Timestamp => "Timestamp".into(),
         Type::Duration => "Duration".into(),
-        Type::Object { name, .. }
-        | Type::Record { name, .. }
-        | Type::Enum { name, .. }
-        | Type::CallbackInterface { name, .. }
-        | Type::Custom { name, .. } => name.clone(),
-        Type::Optional { inner_type } => format!("Option<{}>", self::ty(inner_type)),
-        Type::Sequence { inner_type } => format!("Vec<{}>", self::ty(inner_type)),
+        Type::Object {
+            module_path, name, ..
+        }
+        | Type::Record {
+            module_path, name, ..
+        }
+        | Type::Enum {
+            module_path, name, ..
+        }
+        | Type::CallbackInterface {
+            module_path, name, ..
+        }
+        | Type::Custom {
+            module_path, name, ..
+        } => qualified(module_path, name, primary_crate),
+        Type::Optional { inner_type } => {
+            format!("Option<{}>", self::ty(inner_type, primary_crate))
+        }
+        Type::Sequence { inner_type } => format!("Vec<{}>", self::ty(inner_type, primary_crate)),
         Type::Map {
             key_type,
             value_type,
         } => {
-            format!("Map<{}, {}>", self::ty(key_type), self::ty(value_type))
+            format!(
+                "Map<{}, {}>",
+                self::ty(key_type, primary_crate),
+                self::ty(value_type, primary_crate)
+            )
         }
     }
 }
 
-fn default_value(value: &DefaultValueMetadata) -> String {
+fn default_value(value: &DefaultValueMetadata, primary_crate: &str) -> String {
     match value {
         DefaultValueMetadata::Default => "default".into(),
-        DefaultValueMetadata::Literal(literal) => self::literal(literal),
+        DefaultValueMetadata::Literal(literal) => self::literal(literal, primary_crate),
     }
 }
 
-fn literal(literal: &LiteralMetadata) -> String {
+fn literal(literal: &LiteralMetadata, primary_crate: &str) -> String {
     match literal {
         LiteralMetadata::Boolean(value) => value.to_string(),
         LiteralMetadata::String(value) => format!("{value:?}"),
         LiteralMetadata::UInt(value, _, _) => value.to_string(),
         LiteralMetadata::Int(value, _, _) => value.to_string(),
         LiteralMetadata::Float(value, _) => value.clone(),
-        LiteralMetadata::Enum(case, enum_type) => format!("{}.{case}", ty(enum_type)),
+        LiteralMetadata::Enum(case, enum_type) => {
+            format!("{}.{case}", ty(enum_type, primary_crate))
+        }
         LiteralMetadata::EmptySequence => "[]".into(),
         LiteralMetadata::EmptyMap => "{}".into(),
         LiteralMetadata::None => "None".into(),
-        LiteralMetadata::Some { inner } => format!("Some({})", default_value(inner)),
+        LiteralMetadata::Some { inner } => format!("Some({})", default_value(inner, primary_crate)),
     }
 }
 
@@ -598,7 +687,7 @@ mod tests {
     }
 
     fn render(metadata: Vec<Metadata>) -> String {
-        text("", &items(metadata, &[], "0.31.1").unwrap())
+        text("", &items(metadata, &[], "0.31.1", MODULE).unwrap())
     }
 
     #[test]
@@ -715,7 +804,7 @@ mod tests {
             checksum: None,
             docstring: None,
         });
-        assert!(items(vec![orphan], &[], "0.31.1").is_err());
+        assert!(items(vec![orphan], &[], "0.31.1", MODULE).is_err());
     }
 
     #[test]
@@ -728,6 +817,7 @@ mod tests {
             )],
             &[("bindings.swift.module_name".into(), "\"M\"".into())],
             "0.31.1",
+            MODULE,
         )
         .unwrap();
         let parsed = crate::compare::parse(&text("# preamble\n", &rendered)).unwrap();
@@ -758,7 +848,7 @@ mod tests {
     /// `update` writes `text(PREAMBLE, items)`; `check` parses that file and
     /// compares it with freshly rendered items. The pair must always agree.
     fn assert_update_then_check_passes(config: &[(String, String)]) {
-        let rendered = items(Vec::new(), config, "0.31.1").unwrap();
+        let rendered = items(Vec::new(), config, "0.31.1", MODULE).unwrap();
         let written = text("# preamble\n", &rendered);
         let parsed = crate::compare::parse(&written).unwrap();
         assert_eq!(parsed, rendered, "{written}");
@@ -972,7 +1062,7 @@ mod tests {
         let render_config = |config: &toml::Table| {
             text(
                 "",
-                &items(Vec::new(), &config_entries(config), "0.31.1").unwrap(),
+                &items(Vec::new(), &config_entries(config), "0.31.1", MODULE).unwrap(),
             )
         };
         // Explicit near-collisions.
@@ -1122,5 +1212,402 @@ mod tests {
         assert_eq!(generator_version(lock).unwrap(), "0.31.1");
         assert!(generator_version("").is_err());
         assert!(generator_version(&format!("{lock}{lock}")).is_err());
+    }
+
+    #[test]
+    fn same_named_items_in_two_crates_do_not_collide() {
+        use uniffi_meta::{
+            ConstructorMetadata, CustomTypeMetadata, NamespaceMetadata, ObjectTraitImplMetadata,
+        };
+
+        let other = "camera_config";
+        let metadata = vec![
+            Metadata::Namespace(NamespaceMetadata {
+                crate_name: MODULE.into(),
+                name: MODULE.into(),
+            }),
+            Metadata::Namespace(NamespaceMetadata {
+                crate_name: other.into(),
+                name: other.into(),
+            }),
+            Metadata::Object(ObjectMetadata {
+                module_path: format!("{MODULE}::store"),
+                name: "Store".into(),
+                remote: false,
+                imp: ObjectImpl::Struct,
+                docstring: None,
+            }),
+            Metadata::Constructor(ConstructorMetadata {
+                module_path: format!("{MODULE}::store"),
+                self_name: "Store".into(),
+                name: "new".into(),
+                is_async: false,
+                inputs: vec![FnParamMetadata::simple("path", Type::String)],
+                throws: None,
+                checksum: None,
+                docstring: None,
+            }),
+            Metadata::Method(MethodMetadata {
+                module_path: format!("{MODULE}::store"),
+                self_name: "Store".into(),
+                name: "local_only".into(),
+                is_async: false,
+                inputs: Vec::new(),
+                return_type: Some(Type::Record {
+                    module_path: format!("{other}::models"),
+                    name: "Descriptor".into(),
+                }),
+                throws: None,
+                takes_self_by_arc: false,
+                checksum: None,
+                docstring: None,
+            }),
+            Metadata::Object(ObjectMetadata {
+                module_path: format!("{other}::types"),
+                name: "Store".into(),
+                remote: false,
+                imp: ObjectImpl::Struct,
+                docstring: None,
+            }),
+            Metadata::Method(MethodMetadata {
+                module_path: format!("{other}::methods"),
+                self_name: "Store".into(),
+                name: "other_only".into(),
+                is_async: false,
+                inputs: Vec::new(),
+                return_type: None,
+                throws: None,
+                takes_self_by_arc: false,
+                checksum: None,
+                docstring: None,
+            }),
+            // Local Descriptor has no object; camera_config::Descriptor does.
+            Metadata::Record(RecordMetadata {
+                module_path: format!("{MODULE}::models"),
+                name: "Descriptor".into(),
+                remote: false,
+                fields: vec![field_of("id", Type::String)],
+                docstring: None,
+            }),
+            Metadata::Record(RecordMetadata {
+                module_path: format!("{other}::models"),
+                name: "Descriptor".into(),
+                remote: false,
+                fields: vec![field_of(
+                    "store",
+                    Type::Object {
+                        module_path: format!("{other}::types"),
+                        name: "Store".into(),
+                        imp: ObjectImpl::Struct,
+                    },
+                )],
+                docstring: None,
+            }),
+            Metadata::Enum(EnumMetadata {
+                module_path: format!("{other}::models"),
+                name: "Mode".into(),
+                shape: EnumShape::Enum,
+                remote: false,
+                variants: vec![variant("Read", Vec::new())],
+                discr_type: None,
+                non_exhaustive: false,
+                docstring: None,
+            }),
+            Metadata::CustomType(CustomTypeMetadata {
+                module_path: other.into(),
+                name: "Handle".into(),
+                builtin: Type::UInt64,
+                docstring: None,
+            }),
+            Metadata::Func(FnMetadata {
+                module_path: MODULE.into(),
+                name: "version".into(),
+                is_async: false,
+                inputs: Vec::new(),
+                return_type: Some(Type::String),
+                throws: None,
+                checksum: None,
+                docstring: None,
+            }),
+            Metadata::Func(FnMetadata {
+                module_path: format!("{other}::api"),
+                name: "version".into(),
+                is_async: false,
+                inputs: vec![FnParamMetadata {
+                    name: "mode".into(),
+                    ty: Type::Enum {
+                        module_path: format!("{other}::models"),
+                        name: "Mode".into(),
+                    },
+                    by_ref: false,
+                    optional: false,
+                    default: Some(DefaultValueMetadata::Literal(LiteralMetadata::Enum(
+                        "Read".into(),
+                        Type::Enum {
+                            module_path: format!("{other}::models"),
+                            name: "Mode".into(),
+                        },
+                    ))),
+                }],
+                return_type: Some(Type::String),
+                throws: None,
+                checksum: None,
+                docstring: None,
+            }),
+            Metadata::UniffiTrait(UniffiTraitMetadata::Eq {
+                eq: MethodMetadata {
+                    module_path: other.into(),
+                    self_name: "Descriptor".into(),
+                    name: "uniffi_trait_eq_eq".into(),
+                    is_async: false,
+                    inputs: Vec::new(),
+                    return_type: None,
+                    throws: None,
+                    takes_self_by_arc: false,
+                    checksum: None,
+                    docstring: None,
+                },
+                ne: MethodMetadata {
+                    module_path: other.into(),
+                    self_name: "Descriptor".into(),
+                    name: "uniffi_trait_eq_ne".into(),
+                    is_async: false,
+                    inputs: Vec::new(),
+                    return_type: None,
+                    throws: None,
+                    takes_self_by_arc: false,
+                    checksum: None,
+                    docstring: None,
+                },
+            }),
+            Metadata::CallbackInterface(CallbackInterfaceMetadata {
+                module_path: MODULE.into(),
+                name: "Listener".into(),
+                docstring: None,
+            }),
+            Metadata::TraitMethod(TraitMethodMetadata {
+                module_path: MODULE.into(),
+                trait_name: "Listener".into(),
+                index: 0,
+                name: "on_local".into(),
+                is_async: false,
+                inputs: Vec::new(),
+                return_type: Some(Type::String),
+                throws: None,
+                takes_self_by_arc: false,
+                checksum: None,
+                docstring: None,
+            }),
+            Metadata::CallbackInterface(CallbackInterfaceMetadata {
+                module_path: other.into(),
+                name: "Listener".into(),
+                docstring: None,
+            }),
+            Metadata::TraitMethod(TraitMethodMetadata {
+                module_path: other.into(),
+                trait_name: "Listener".into(),
+                index: 0,
+                name: "on_other".into(),
+                is_async: false,
+                inputs: Vec::new(),
+                return_type: Some(Type::Object {
+                    module_path: other.into(),
+                    name: "Store".into(),
+                    imp: ObjectImpl::Struct,
+                }),
+                throws: None,
+                takes_self_by_arc: false,
+                checksum: None,
+                docstring: None,
+            }),
+            Metadata::Record(RecordMetadata {
+                module_path: MODULE.into(),
+                name: "LocalListenerHolder".into(),
+                remote: false,
+                fields: vec![field_of(
+                    "listener",
+                    Type::CallbackInterface {
+                        module_path: MODULE.into(),
+                        name: "Listener".into(),
+                    },
+                )],
+                docstring: None,
+            }),
+            Metadata::Record(RecordMetadata {
+                module_path: MODULE.into(),
+                name: "ForeignListenerHolder".into(),
+                remote: false,
+                fields: vec![field_of(
+                    "listener",
+                    Type::CallbackInterface {
+                        module_path: other.into(),
+                        name: "Listener".into(),
+                    },
+                )],
+                docstring: None,
+            }),
+            Metadata::ObjectTraitImpl(ObjectTraitImplMetadata {
+                ty: object_type("Store"),
+                trait_ty: Type::Object {
+                    module_path: other.into(),
+                    name: "Logger".into(),
+                    imp: ObjectImpl::Trait,
+                },
+            }),
+        ];
+
+        let rendered_items = items(metadata, &[], "0.31.1", MODULE).unwrap();
+        let snapshot = text("# preamble\n", &rendered_items);
+
+        assert!(
+            snapshot.contains("\nnamespace camera_protocol_ffi\n"),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains("\nnamespace camera_config::camera_config\n"),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains("\nrecord Descriptor\n  field id: String\n"),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains(
+                "\nrecord camera_config::Descriptor contains_object\n  field store: camera_config::Store\n"
+            ),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains("\nrecord LocalListenerHolder\n  field listener: Listener\n"),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains(
+                "\nrecord ForeignListenerHolder contains_object\n  field listener: camera_config::Listener\n"
+            ),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains("\ncallback_interface Listener\n  method on_local() -> String\n"),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains(
+                "\ncallback_interface camera_config::Listener\n  method on_other() -> camera_config::Store\n"
+            ),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains(
+                "\nobject Store\n  constructor new(path: String)\n  method local_only() -> camera_config::Descriptor\n"
+            ),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains("\nobject camera_config::Store\n  method other_only()\n"),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains("\ncustom camera_config::Handle = u64\n"),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains("\nfn version() -> String\n"),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains(
+                "\nfn camera_config::version(mode: camera_config::Mode = camera_config::Mode.Read) -> String\n"
+            ),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains("\nuniffi_trait camera_config::Descriptor.Eq\n"),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains("\ntrait_impl Store.camera_config::Logger\n"),
+            "{snapshot}"
+        );
+
+        let parsed = crate::compare::parse(&snapshot).unwrap();
+        assert_eq!(parsed, rendered_items);
+        assert!(crate::compare::compare(&parsed, &rendered_items).is_empty());
+    }
+
+    #[test]
+    fn type_moving_to_another_crate_is_reported_as_breaking() {
+        let surface_for = |descriptor_module: &str| {
+            let rendered = items(
+                vec![
+                    Metadata::Record(RecordMetadata {
+                        module_path: descriptor_module.into(),
+                        name: "Descriptor".into(),
+                        remote: false,
+                        fields: vec![field_of("id", Type::String)],
+                        docstring: None,
+                    }),
+                    Metadata::Func(FnMetadata {
+                        module_path: MODULE.into(),
+                        name: "read_descriptor".into(),
+                        is_async: false,
+                        inputs: Vec::new(),
+                        return_type: Some(Type::Record {
+                            module_path: descriptor_module.into(),
+                            name: "Descriptor".into(),
+                        }),
+                        throws: None,
+                        checksum: None,
+                        docstring: None,
+                    }),
+                ],
+                &[],
+                "0.31.1",
+                MODULE,
+            )
+            .unwrap();
+            crate::compare::parse(&text("# preamble\n", &rendered)).unwrap()
+        };
+
+        // Moving between submodules of the same crate does not change the snapshot.
+        let local_a = surface_for("camera_protocol_ffi::alpha");
+        let local_b = surface_for("camera_protocol_ffi::beta");
+        assert!(crate::compare::compare(&local_a, &local_b).is_empty());
+
+        // Moving to another crate reports both the moved type and its reference as breaking.
+        let foreign_a = surface_for("camera_config::alpha");
+        let findings = crate::compare::compare(&local_a, &foreign_a);
+        let breaking: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.severity == crate::compare::Severity::Breaking)
+            .map(|f| f.summary.as_str())
+            .collect();
+        assert_eq!(
+            breaking,
+            [
+                "removed `record Descriptor`",
+                "changed `fn read_descriptor`"
+            ]
+        );
+
+        // Moving between submodules of a foreign crate is also a no-op.
+        let foreign_b = surface_for("camera_config::beta");
+        assert!(crate::compare::compare(&foreign_a, &foreign_b).is_empty());
+
+        // Moving between two distinct non-primary crates is breaking.
+        let third_crate = surface_for("protocol_primitives::models");
+        let cross_findings = crate::compare::compare(&foreign_a, &third_crate);
+        let cross_breaking: Vec<&str> = cross_findings
+            .iter()
+            .filter(|f| f.severity == crate::compare::Severity::Breaking)
+            .map(|f| f.summary.as_str())
+            .collect();
+        assert_eq!(
+            cross_breaking,
+            [
+                "removed `record camera_config::Descriptor`",
+                "changed `fn read_descriptor`",
+            ]
+        );
     }
 }

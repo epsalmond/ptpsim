@@ -66,7 +66,7 @@ test -f "${LIBRARY}" || {
 }
 
 TOOL="${TARGET_DIR}/debug/ffi-surface"
-inputs=(--library "${LIBRARY}" --config "${CONFIG}" --lockfile Cargo.lock)
+inputs=(--library "${LIBRARY}" --config "${CONFIG}" --lockfile Cargo.lock --crate "${CRATE}")
 if [[ "${EXACT}" == 1 ]]; then
     exact=0
     "${TOOL}" check "${inputs[@]}" --baseline "${BASELINE}" || exact=$?
