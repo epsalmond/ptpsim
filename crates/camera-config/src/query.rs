@@ -117,7 +117,8 @@ impl CameraManifest {
 
     /// Encode a presentation label to its raw property value. Exact manifest
     /// rows win; if absent, a generic sentinel/mask descriptor can combine the
-    /// sentinel bits with the raw value of the label suffix.
+    /// sentinel bits with the raw value of the label suffix, and an invertible
+    /// numeric decoder handles unauthored numeric labels.
     pub fn encode_property_raw(&self, property_code: u16, label: &str) -> Option<i64> {
         let p = self.property(property_code)?;
         if let Some(raw) = p.raw_for_label(label) {
@@ -130,7 +131,10 @@ impl CameraManifest {
             else {
                 continue;
             };
-            let Some(base_raw) = p.raw_for_label(base_label) else {
+            let Some(base_raw) = p
+                .raw_for_label(base_label)
+                .or_else(|| p.encode_algorithmically(base_label))
+            else {
                 continue;
             };
             if masks
@@ -139,9 +143,12 @@ impl CameraManifest {
             {
                 continue;
             }
+            if base_raw & sentinel.mask != 0 {
+                continue;
+            }
             return Some(base_raw | sentinel.equals.unwrap_or(sentinel.mask));
         }
-        None
+        p.encode_algorithmically(label)
     }
 
     /// Resolve the scoped value profile for a property. Exact connection and
@@ -385,6 +392,15 @@ impl Property {
         }
     }
 
+    fn encode_algorithmically(&self, label: &str) -> Option<i64> {
+        match self.value_encoding.as_ref()?.decoder.as_ref()? {
+            PropertyValueDecoder::Integer { .. } | PropertyValueDecoder::ShutterSpeed { .. } => {
+                None
+            }
+            PropertyValueDecoder::FNumber { scale } => parse_fnumber(label, *scale),
+        }
+    }
+
     fn raw_for_label(&self, label: &str) -> Option<i64> {
         self.value_rows
             .iter()
@@ -435,6 +451,62 @@ fn format_fnumber(raw: i64, scale: i64) -> Option<String> {
         fraction.pop();
     }
     Some(format!("F{whole}.{fraction}"))
+}
+
+fn parse_fnumber(label: &str, scale: i64) -> Option<i64> {
+    if scale <= 0 {
+        return None;
+    }
+    let decimal_places = scale.checked_ilog10()? as usize;
+    if 10_i64.checked_pow(decimal_places as u32)? != scale {
+        return None;
+    }
+
+    let rest = label.strip_prefix('F')?;
+    let mut parts = rest.split('.');
+    let whole_str = parts.next()?;
+    let frac_str = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+
+    if whole_str.is_empty()
+        || !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || (whole_str.len() > 1 && whole_str.starts_with('0'))
+    {
+        return None;
+    }
+    let whole = whole_str.parse::<i64>().ok()?;
+    let scaled_whole = whole.checked_mul(scale)?;
+
+    let scaled_frac = match frac_str {
+        None => 0,
+        Some(frac) => {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            if decimal_places == 0 {
+                // `format_fnumber` emits `F2.0` for values below 10 even at scale 1.
+                if frac != "0" {
+                    return None;
+                }
+                0
+            } else {
+                if frac.len() > decimal_places {
+                    return None;
+                }
+                let frac_value = frac.parse::<i64>().ok()?;
+                let pad_factor = 10_i64.checked_pow((decimal_places - frac.len()) as u32)?;
+                frac_value.checked_mul(pad_factor)?
+            }
+        }
+    };
+
+    let raw = scaled_whole.checked_add(scaled_frac)?;
+    if raw <= 0 {
+        return None;
+    }
+    Some(raw)
 }
 
 /// Does a disposition's scope cover the current connection, mode, and observed
