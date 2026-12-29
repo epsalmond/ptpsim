@@ -147,8 +147,9 @@ Canon, and Nikon all make service discovery an explicit state transition.
 Three setup verbs make those expressible:
 
 - `bleDelay: { durationMs: <u32> }`: wait for one nonzero, manifest-authored
-  interval using the transport clock. legacy manufacturer app uses it between connect and
-  MTU request; it is not folded into `bleConnect` or retry policy.
+  interval using the transport clock. The legacy app pairing flow uses it
+  between connect and the MTU request; it is not folded into `bleConnect` or
+  retry policy.
 - `bleRequestMtu: { requestedMtu: <u16>, minimumMtu: <u16>? }`:
   `requestedMtu` is the request target the reference app asks the stack for
   (the Android `requestMtu` argument); a platform without a request API
@@ -799,7 +800,7 @@ until it holds or `timeoutMs` elapses**; (3) when it holds, apply any enclosing
 `propValue` captures to that final `thenPoll` reply without another read. The
 event acknowledges the operation;
 it does NOT guarantee the polled value has settled: fw02.30 fires `0xC005`
-~100ms after `0x9026` while `0xD209` still reads pre-settle (client application#157 wire
+~100ms after `0x9026` while `0xD209` still reads pre-settle (live wire
 capture: a fast consumer's single instantaneous read deterministically lost
 the race). `thenPoll: null` = event arrival alone satisfies `until` over the
 existing scope (a prior `getProp`); nothing to re-read, one evaluation. The
@@ -849,7 +850,7 @@ previous no-event behavior.
 
 The former "event-coupled effects MUST settle ≤1" invariant is **retired**
 (#185):
-it assumed the single post-event read, and the client application#157 wire capture showed
+it assumed the single post-event read, and live wire captures showed
 real fw settles the value *after* the event. Author `settleAfterPolls` to the
 measured latency (gfx100ii `0x9026` → `0xD209` uses `settle: 2`); the
 re-polling event source absorbs it, and simulating the latency is what keeps
@@ -899,11 +900,10 @@ their event behavior per connection with the §11.29 `events.delivery` trait:
 keeps the happy path. The source is per-step manifest data, so poll-only
 connections simply keep authoring `{ poll: }` and the engine needs no branch.
 
-**Out of scope (deferred follow-ups).** The real gfx100ii data authoring
-(`0x9026 emits: ["0xc005"]` and switching the `app` AF/capture entry steps to
-`{ event: }`) is curated protocol-mapper/data-owner work; this change ships only
-a synthetic round-trip fixture. Confirm `0xC005` parameter meanings and
-`apState` values against a rig capture (#52).
+**GFX100 II status.** The GFX100 II `app` profile authors `0x9026` with
+`emits: ["0xc005"]` and uses `{ event: { code: "0xc005", thenPoll: "0xd209" } }`
+in `autofocusLock`. Confirming `0xC005` parameter meanings and `apState` values
+against a rig capture remains tracked in #52.
 
 ### 11.17 Nikon LSS named primitives
 
@@ -2134,10 +2134,19 @@ unconditional effect of the shared operation.
 The initiator transport and simulator command path write the same canonical
 observation records. The simulator exposes `GET /actions`,
 `POST /actions/{id}`, and cursor-based
-`GET /observations?after=<cursor>`. Observation cursors survive ordinary service
-restart when the configured log is reused. `/trace` remains a bounded human
-operator projection and explicitly reports dropped events, truncated fields,
-and its current cursor.
+`GET /observations?after=<cursor>`. `camera-sim-service` persists its bundle to
+`<media-root>/.ptpsim/observations-<file-id>.jsonl`, where `<file-id>` is
+`--instance-id` with any character outside ASCII alphanumerics, `-`, and `_`
+replaced by `_`. `ObservationRecorder::open` validates existing records and
+appends across restarts rather than truncating, failing closed on a partial or
+mismatched bundle. Observation cursors survive ordinary service restart when
+the configured log is reused, and consumers reading the file or querying
+`GET /observations` without `after` see earlier sessions that shared the same
+`--media-root` and `--instance-id`. The media scanner skips the reserved
+`.ptpsim/` directory (case-insensitively) and rejects links into it, so
+observation logs are never served as camera media. `/trace` remains a bounded
+human operator projection and explicitly reports dropped events, truncated
+fields, and its current cursor.
 
 The TUI fetches and proxies the simulator catalog. Local phase patches and quit
 are named under reserved `operator:*` ids and use `/operator/actions/{id}`;
@@ -2280,23 +2289,9 @@ mirroring the BLE verb design (§11.4, §11.4a):
   frame.
 
 The connection trait describes camera capability. Simulator delivery faults are
-runtime controls and do not change it. `camera-sim-service` starts in
-`complete` fidelity and exposes `PUT /control/event-delivery` with one of these
-closed request shapes:
-
-```json
-{"mode":"complete"}
-{"mode":"batched","size":5}
-{"mode":"dropFraction","numerator":1,"denominator":5}
-```
-
-`complete` forwards each event immediately. `batched` holds events until
-`size` are pending, then forwards that batch in order. `dropFraction` drops the
-first `numerator` events in each consecutive `denominator`-event window and
-forwards the rest. Batch size, numerator, and denominator must be positive;
-the numerator must be smaller than the denominator. Replacing the control
-flushes any pending batch before installing the new mode. The service restart
-default remains `complete`.
+runtime controls and do not change it. Runtime event-delivery fault controls
+(such as batching or dropping pushed events) are not yet implemented in
+`camera-sim-service`; the service currently forwards every event immediately.
 
 USB verbs are valid only inside `families.<fam>.usb.establishments` plans;
 the loader rejects them anywhere else. BLE verbs keep their existing

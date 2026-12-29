@@ -95,7 +95,12 @@ stalled handshakes, data-phase deadlines, role capacity recovery, partial-frame
 interruption, complete datasets, and parameter alignment. Valid 1 MiB inbound
 data and large outbound objects remain supported.
 
-The fuzz harness requested in issue #408 remains separate work. Its requested
-coverage includes HTTP parsers, service frame and data-phase reads, FFI
-execution, PCSS identity checks, binary codecs, initiator framing, Nikon fixed
-layouts, and media parsers.
+Parser fuzzing from issue #408 lives in the standalone `fuzz/` package with 13
+targets under `fuzz/fuzz_targets/` covering HTTP parsers (`http_service`,
+`http_tui`), service frame and data-phase reads (`service_frames`,
+`service_data`), FFI codecs and execution (`ffi_codecs`, `ffi_executor`), PCSS
+identity checks (`pcss`), PTP and vendor binary codecs (`ptp_packets`,
+`ptp_datasets`, `vendor_codecs`), initiator framing (`initiator_frames`), Nikon
+LSS fixed layouts (`nikon_lss`), and media preview parsers (`media_previews`).
+See [Parser fuzzing](FUZZING.md) for local `cargo-fuzz` setup, target
+inventory, and synthetic seed corpus details.

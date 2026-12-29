@@ -61,12 +61,14 @@ A single `ConfigStore`, built once from the bundled manifest YAML, then queried:
 | `ConfigStore.from_bundle(body, manufacturer?)` | the loaded store (single-body) |
 | `ConfigStore.from_tiers(body, manufacturer?, fw_overlays)` | as above, with firmware-tier overlays merged onto the body |
 | `ConfigStore.model_store(modelId)` | a direct-query view whose body is the selected model from a manufacturer-index store. Use this after recognition before calling body-scoped APIs; otherwise those APIs intentionally retain the index's primary (first-declared) body. |
+| `camera_identity()` | active body's manifest identity (`manufacturer`, `model`, `firmware`, and declared `identities` key/value pairs). |
 | `connections(platform)` | connections valid on this platform and firmware. iOS exposes daemon-owned USB pass-through while raw USB stays hidden. |
 | `ConnectionInfo.command_listener_volatile` | whether closing the active PTP/IP transport may remove the command listener, so a consumer must not assume it can immediately redial the same endpoint as generic recovery. A manifest-authored outer connection re-establishment may create a new listener. |
 | `ConnectionInfo.postview` | optional simulator postview contract with the capture and read operations, mode selector, fixture, and event parameters. |
 | `connection_establishment(connection)` | how to bring a connection up (PCSS knock ports, BLE→Wi-Fi handover) **as data; you drive the I/O** *(renamed from `establishment(connection)`; the bare name now belongs to the pull-model flow §9)* |
-| `connection_transition(fromConnection, targetConnection, targetMode?)` | a mode-qualified connection edge plus fixed establishment bindings. legacy manufacturer app uses this to expose each feature's `launchMode` without app-side vendor literals. When the manifest gates the edge, `ConnectionEstablishmentInfo.requires` carries the predicate; evaluate it with `await_until_satisfied` over props you observed and take the edge only when it holds. `connection_establishment(connection)` returns the same record with `requires` empty; only mode-qualified transitions are gated. |
-| `connection_init_with_runtime(connection, runtimeScope)` / `connection_init_identity_with_runtime(connection, runtimeScope)` | resolve a manifest-owned reference app, legacy manufacturer app, or canonical `standardPtpIp` InitCommandRequest, or the shape-independent initiator GUID/friendly name. legacy manufacturer app additionally consumes the route-selected local IPv4 runtime value. Normalize the raw host name once with `normalize_client_name`, store that result in the shared `terminalName` runtime slot used during pairing, and use the identity query for PCSS and other layouts; do not reinterpret a returned packet. |
+| `connection_transition(fromConnection, targetConnection, targetMode?)` | a mode-qualified connection edge plus fixed establishment bindings. Legacy app connections (such as the X-A7 profile) use this to expose each feature's `launchMode` without app-side vendor literals. When the manifest gates the edge, `ConnectionEstablishmentInfo.requires` carries the predicate; evaluate it with `await_until_satisfied` over props you observed and take the edge only when it holds. `connection_establishment(connection)` returns the same record with `requires` empty; only mode-qualified transitions are gated. |
+| `connection_init(connection)` | pre-built `InitCommandRequest` (`InitShapeInfo`) for `app82`, `legacyApp82`, or `standardPtpIp` when all identity values are fixed in the manifest. Returns `None` when the connection declares no such shape or `init` block, when any identity field uses a non-fixed value policy (such as generated, pairing-derived, or `client-derived`), or when hex, IPv4, or packet assembly fails; use `connection_init_with_runtime` when supplying runtime scope. |
+| `connection_init_with_runtime(connection, runtimeScope)` / `connection_init_identity_with_runtime(connection, runtimeScope)` | resolve a manifest-owned `app82`, `legacyApp82`, or canonical `standardPtpIp` `InitCommandRequest`, or the shape-independent initiator GUID and friendly name. `legacyApp82` additionally consumes the route-selected local IPv4 runtime value. Normalize the raw host name once with `normalize_client_name`, store that result in the shared `terminalName` runtime slot used during pairing, and use the identity query for PCSS and other layouts; do not reinterpret a returned packet. |
 | `connection_expected_responder_guid(connection)` | fixed responder identity required by init shapes that authenticate the camera acknowledgment. Pass it to `validate_legacy_app_init_ack`; an empty or mismatched GUID is a hard init failure. |
 | `connection_init_retry_policy(connection)` | typed InitFail retry limit, backoff, and selected u32 reason codes. Retry only listed reasons on the same socket; transport failures and unlisted reasons escape that retry loop. On PCSS establishment, first-Init transport unavailability may separately select the one manifest-authorized outer unicast rendezvous recovery. |
 | `pcss_rendezvous(connection)` + `build_pcss_discovery` / `parse_pcss_notify` / `build_pcss_callback_ack` / `build_pcss_init` | typed discovery-target, callback/knock, expected camera identity, and retry policy plus byte-exact PCSS packet codecs. The host supplies the route-selected local IPv4 address, initiator GUID, and friendly name. The camera may keep its callback TCP socket open: stop after receiving the rendezvous record's exact manifest-rendered terminator bytes, including the final CRLF, then pass the accumulated payload to `parse_pcss_notify`. `NOTIFY` supplies the camera address and command port; neither is inferred from a captured default. When the rendezvous record supplies `camera_name`, match it to the parsed typed `CAMERANAME` before acknowledging the callback or opening the command endpoint. |
@@ -77,7 +79,7 @@ A single `ConfigStore`, built once from the bundled manifest YAML, then queried:
 | `open_ptp_ip_session(store, connection, transport)` / `close_ptp_ip_session(store, connection, transport)` | Rust-owned session bootstrap and teardown on a host-owned PTP/IP command socket after Init acknowledgement. |
 | `inspect_buffered_ptp_ip_frame_prefix(prefix)` | the required prefix size or the declared frame length for a buffered PTP/IP TCP receive, including init, command, and event frames. A per-frame limit applies before the host reads or allocates the body. |
 | `decode_init_command_response(packet)` | a typed response for canonical standard PTP/IP Ack/InitFail packets and the fixed-width 68-byte PCSS Ack. `Acknowledged.protocol_version` is `Some(version)` for standard Ack and `None` for PCSS, whose wire shape omits that field. The InitFail reason drives manifest-owned retry policy; consumers do not inspect packet-type literals or offsets. |
-| `validate_legacy_app_init_ack(packet, expectedResponderGuid)` | legacy manufacturer app's APK-compatible 68-byte Ack check: exact length/type plus the fixed responder GUID. Bytes after the GUID are intentionally opaque rather than forced through PCSS's camera-name/padding grammar. |
+| `validate_legacy_app_init_ack(packet, expectedResponderGuid)` | `legacyApp82` 68-byte Ack check: exact length and type plus the fixed responder GUID. Bytes after the GUID are intentionally opaque rather than forced through PCSS's camera-name and padding grammar. |
 | `port_for_role(connection, role)` / `socket_bindings(connection)` | the port to bind for a socket role (`command` / `event` / `liveView`); bind by role, not by the Fuji command port + `+1`/`+2` offsets. Equal command/event ports mean both roles share one listener and are demultiplexed by their first standard PTP/IP init packet; do not bind the address twice. `None` = the connection has no such socket (e.g. poll-based `wireless-tether` has no event socket) |
 | `camera_initiated_transfer(model)` | BLE trigger states, optional/cached handoff, resolved endpoint, reserved count/head, metadata/data operations, chunk limit, and completion policy for the camera-controlled pull queue. Requires a manufacturer-index store so symbolic GATT names resolve. |
 | `transport_close(connection)` | the manifest-resolved frame plus its declared `when` context (Fuji `app`: the 8-byte sentinel before image-transfer re-establishment), `None` when absent; malformed sentinel data is an error. Use it only in the declared context; sending it does not by itself guarantee that the endpoint is immediately redialable. |
@@ -88,14 +90,18 @@ A single `ConfigStore`, built once from the bundled manifest YAML, then queried:
 | `selected_object_transfer(connection)` | typed lazy-gallery projection of the canonical `importObjects` per-handle preparation plus the existing chunk-read action; exposes the preparation-step index whose response is ObjectInfo and manifest-owned u64 transfer-size/u32 chunk-size slots without requiring consumers to inspect nested action ASTs; returns a contract error when a connection declares the actions with an invalid shape |
 | `object_transfer_contract(connection)` | transfer strategy (`chunked` or `wholeObject`), resume policy, read/completion actions, completion timing, and per-format confidence. A completion action is eligible only after the host has atomically committed the object locally. |
 | `media_format(code)` | `MediaFormatInfo` for a PTP object-format code (`name`, `vendor`, `category: MediaFormatCategory` (`Raw`/`Heif`/`Jpeg`/`Movie`/`Other`), `is_raw`, `is_movie`, `is_photos_compatible`, and optional `embedded_jpeg`), or `None` when unlisted. Filter downloads by `category` instead of matching format names. |
+| `object_info_size_sentinel()` | manifest-declared `ObjectInfo.ObjectCompressedSize` sentinel (`Option<u64>`) for oversized objects, or `None` when the camera declares none. |
 | `operation_available(connection, mode, op, observed)` | `Available / WrongMode / WrongConnection / Blocked / Unavailable` |
 | `operations()` | the complete operation catalog: code, semantic or stable raw name, `executable`/`advertisedOnly` classification, atomic positive observed scopes, and evidence ids |
 | `control_for(connection, mode, prop)` | the set-mechanism (absolute vs vendor-step; differs by connection) |
 | `control_surface(connection, mode)` | semantic control roles mapped to manifest-owned properties, write effects/evidence state, effective owner, and the existing set/readback mechanism. `descriptorOnly` and other non-confirmed effects must be presented as experimental and verified by readback. |
+| `focus_grid()` | tap-to-focus AF grid dimensions (`FocusGridInfo { columns, rows }`), or `None` when the manifest declares none. Pass these dimensions to `pack_af_area`. |
+| `property_payload(prop)` | composite record-stream layout and allowed member list (`PayloadInfo`) for a composite property (such as `0xD212`), or `None` for a scalar or unknown property. Pass to `parse_record_stream`. |
 | `property_value_width(prop)` | the manifest property's generic scalar encoder width (`u8`, `u16`, `u32`, `i16`, or `i32`), or `None` for non-scalar/unknown types |
 | `descriptor_unsupported(connection, mode?, prop, observed)` | whether direct `GetDevicePropDesc` yields no usable descriptor for `prop` in the given scope (`descriptorUnsupported` or `descriptorEmptyPayload`), delegating to `camera-config` disposition matching (empty connection/mode wildcards, slash-delimited mode prefixes, `None` matching only mode-unscoped dispositions, and `when` predicates evaluated against `observed`; `false` for unknown properties) |
 | `properties()` | the complete property catalog: semantic and optional source-native/PTP names, `setting`/`scaffold`/`catalogOnly` classification, atomic positive observed scopes, descriptor form/source, evidence ids, a typed descriptor-value list (`int` or `string`, matching the property type), and value metadata |
-| `value(key)` / `value_label(prop, value)` / `decode_property(prop, raw)` / `encode_property(prop, label)` | value-policy resolution, human labels, and manifest-backed property label↔wire-byte encoding |
+| `fixed_value(key)` | fixed scalar string for a `values:` key, or `None` when the key's policy is generated, pairing-derived, client-derived, or absent. Use `value(key)` when you need the full `ResolvedValue`. |
+| `value(key)` / `value_label(prop, value)` / `decode_property(prop, raw)` / `encode_property(prop, label)` | value-policy resolution, human labels, and manifest-backed property decoding and encoding using exact rows/labels, sentinel/mask metadata, and algorithmic `PropertyValueDecoderInfo` fallbacks (`decode_property` supports `Integer`, `ShutterSpeed`, and `FNumber`; `encode_property` reverses only `FNumber` algorithmically) |
 | `encode_property_text(prop, value)` / `encode_structured_integer_property(prop, values)` | PTP `STR` encoding. The structured form validates manifest-declared field count and separators without inventing model-specific limits. |
 
 `OperationInfo.evidence`, `PropertyInfo.evidence`, and
@@ -120,9 +126,9 @@ limit.
 
 ## 3. Generate bindings (uniffi 0.31, library mode, no UDL)
 
-Build the lib, then point the bundled generator at it. **One binary, four
-languages.** uniffi 0.31 dropped the `--library` flag (auto-detected); the
-`-l <lang>` flag selects.
+Build the library, then point the bundled generator at it. One binary generates
+Swift, Kotlin, and Python bindings (`-l <lang>` selects the target; uniffi 0.31
+auto-detects library mode without `--library`).
 
 **Run from the workspace root.** Bindgen discovers `uniffi.toml` via cargo
 metadata starting at the *current* directory; running from a subdirectory
@@ -350,13 +356,14 @@ and trigger values with the [wake and transfer scenario](TRANSPORTS.md#scenario-
   (`app` WiFi-AP, `ble`, `wireless-tether` PCSS, `usb`, `xlv` HTTP); firmware-tier
   overlays via `ConfigStore.from_tiers(body, manufacturer, fw_overlays)` (e.g.
   `fw2.40.yaml` flips XLV to HTTPS).
-- **Codecs (§B): G1–G3 landed + in the bindings.** G1: manifest-built reference app/Camera
-  Remote init packets plus `validate_init_ack` / `validate_legacy_app_init_ack`;
-  transport-close frames come from `transport_close`. G2:
+- **Codecs (§B): G1–G3 landed + in the bindings.** G1: manifest-built `app82`,
+  `legacyApp82`, and `standardPtpIp` init packets plus `validate_init_ack` /
+  `validate_legacy_app_init_ack`; transport-close frames come from `transport_close`. G2:
   `encode_value(raw, width)` (generic 8-, 16-, and 32-bit scalar
   width encoder) plus `ConfigStore.encode_property(prop, label)` /
-  `decode_property(prop, raw)` for manifest-backed property value rows and generic
-  sentinel/mask forms. Per-value semantics live in data, not app switch tables. G3: packet
+  `decode_property(prop, raw)` for manifest-backed property value rows, generic
+  sentinel/mask forms, and algorithmic decoders (`PropertyValueDecoderInfo`).
+  Per-value semantics live in data, not app switch tables. G3: packet
   framing `build_command` / `build_data` / `parse_response` / `parse_data_payload` /
   `parse_data_phase` (standard framing streams `StartData`/`Data`/`EndData`; the Fuji
   compressed and USB channels deliver the whole data phase in one type-2 `Data` frame,
@@ -373,7 +380,12 @@ and trigger values with the [wake and transfer scenario](TRANSPORTS.md#scenario-
   filter UI/write choices from those profiles when present, use each row's `raw` as the
   canonical write value, treat `aliases` as readback/input matches, and avoid sending rows
   marked `legal: false`. `value_encoding.masks` carries additional flag/sentinel forms
-  alongside the legacy single `sentinel`.
+  alongside the legacy single `sentinel`, and `value_encoding.decoder` exposes optional
+  algorithmic `PropertyValueDecoderInfo` fallbacks (`Integer { min, max }`,
+  `ShutterSpeed { fraction_mask, scale }`, and `FNumber { scale }`). Exact `value_rows`
+  and `labels` win first; `FNumber` formats positive power-of-ten scaled values as
+  `F`-prefixed decimals (such as `F2.0` or `F11`) and also supports reverse encoding of
+  `F`-prefixed labels in `encode_property`.
 - **Semantic assertions retain their evidence.** Catalog rows expose canonical-name,
   source-native-name, typed value-row, and scoped-profile provenance from the durable
   `semanticAssertions` ledger. Each provenance record includes the evidence reference,
@@ -533,13 +545,6 @@ The dated card fixture is incompatible with PCSS transfer queues
 (`--pcss-shutter-enqueue-count > 0`, `--pcss-reusable-queue`, or a `pcssKnock`
 connection).
 
-`PUT /control/event-delivery` selects simulator event fidelity. The default
-`{"mode":"complete"}` forwards every event. `{"mode":"batched","size":5}`
-holds five events and forwards them together. `{"mode":"dropFraction",
-"numerator":1,"denominator":5}` drops one event from each five-event window.
-Use the incomplete mode to verify that object discovery reconciles with
-`GetObjectHandles` instead of trusting `ObjectAdded` alone.
-
 The bounded `scripts/acceptance-transfer-teardown.sh` runner completes an
 image transfer, then exercises orderly `CloseSession`, a typed close response
 failure, a close response timeout, abrupt command-socket loss, and a
@@ -595,6 +600,10 @@ available for manufacturers whose indexed bodies are entirely self-contained.
 | `reconnectPolicy(model)` | The manifest-authored saved-camera scan window. `None` means the model has no automatic BLE reconnect contract. |
 | `reconnectDecision(model, observation, persistedScope)` | Classifies a fresh advert for one saved camera as `Wake{plan, runtimeScope}`, `Ready{plan, runtimeScope}`, or `NoMatch`. The manifest owns advert-state recognition, identity keys, and plan selection; callers must not infer readiness from a cached peripheral. |
 | `recognizeReadyForReconnect(observation, persistedScope)` | Returns `ReadyReconnectRecognition::NoMatch`, `Candidate{candidate}`, or `Disambiguate{candidates}`. Each `ReadyReconnectCandidate` contains `model` and `isFallback`. Candidates are profiles whose existing reconnect decision is `Ready` for the supplied observation and saved scope. |
+| `establishment(model, connection, initialScope)` | `EstablishmentPlan { planHandle, mechanism, prerequisite?, postExitReadiness: [Step], steps: [Step], activities: [ConnectionActivityDescriptor], wifiHandoff? }`. Activities contain the plan's executor spans followed by the selected connection's host activities (§11.23). A typed host establishment is executable contract: `networkIdentityExact` requires the observed identity to exactly match its runtime-scope key, and `retainedSessionOpen` opens and keeps the real session as reachability proof. Each descriptor's `optional` presentation marker distinguishes a conditionally inapplicable activity from one that is still upcoming; it never controls whether the executor runs that activity. `initialScope` is typically the `runtimeScope` from a `Candidate`. After an orderly feature exit, walk the optional `postExitReadiness` sequence before replaying `steps`; do not infer readiness by negating a launch predicate. |
+| `bleAction(model, action)` | `BleActionPlan { action, params, steps, evidence }` for a named BLE-native control action (such as `remote-shutter` or `write-gps`) runnable over the resting BLE link via `runBleAction`, or `None` when the model or action is unknown or the store has no manufacturer index. |
+| `refineEstablishment(planHandle, firmware, scope, nextStepIndex)` | validates the plan handle and returns `NoChange` or `ReplaceTail{steps, activities}` per §11.5/§11.23; replacement activity spans are relative to the returned tail. Invalid handles/indices are errors. Current manifests return `NoChange` because no establishment overlays exist yet. |
+| `connectionEstablishment(connection)` | Single-body connection bring-up, including the connection's host-owned activity descriptors. Descriptive work uses `hostCheckpoint`; executable gates use typed `hostEstablishment` actions (§11.23). |
 
 `ScanObservation::BleAdvert` carries `{ serviceUuids, manufacturerData?:
 { companyId, payload }, serviceData: [{uuid, payload}], localName?,
@@ -612,9 +621,6 @@ and its automatic-recognition platform list. Product ID matching applies only
 when the manifest declares an evidenced PID. The current GFX100 II row is a
 vendor-level candidate, so run its `readDeviceInfo` action and require
 `confirmDeviceInfo` before saving the model identity.
-| `establishment(model, connection, initialScope)` | `EstablishmentPlan { planHandle, mechanism, prerequisite?, postExitReadiness: [Step], steps: [Step], activities: [ConnectionActivityDescriptor], wifiHandoff? }`. Activities contain the plan's executor spans followed by the selected connection's host activities (§11.23). A typed host establishment is executable contract: `networkIdentityExact` requires the observed identity to exactly match its runtime-scope key, and `retainedSessionOpen` opens and keeps the real session as reachability proof. Each descriptor's `optional` presentation marker distinguishes a conditionally inapplicable activity from one that is still upcoming; it never controls whether the executor runs that activity. `initialScope` is typically the `runtimeScope` from a `Candidate`. After an orderly feature exit, walk the optional `postExitReadiness` sequence before replaying `steps`; do not infer readiness by negating a launch predicate. |
-| `refineEstablishment(planHandle, firmware, scope, nextStepIndex)` | validates the plan handle and returns `NoChange` or `ReplaceTail{steps, activities}` per §11.5/§11.23; replacement activity spans are relative to the returned tail. Invalid handles/indices are errors. Current manifests return `NoChange` because no establishment overlays exist yet. |
-| `connectionEstablishment(connection)` | Single-body connection bring-up, including the connection's host-owned activity descriptors. Descriptive work uses `hostCheckpoint`; executable gates use typed `hostEstablishment` actions (§11.23). |
 
 A plan that launches a camera Wi-Fi access point can carry `wifiHandoff`, a
 `WifiHandoffPolicy { maxAttempts, retryDelayMs, join: { settleMs,
@@ -677,7 +683,7 @@ model id. The selector returns no executable plans or replacement credentials.
 X-A7 migration is intentionally one-time and explicit. Records created before
 the dedicated `xa7` model remain keyed as `fuji-generic`; persistence ids are
 never silently re-keyed. Delete the saved X-A7 and pair it again so recognition
-selects `xa7` and the legacy manufacturer app establishment/transport contract.
+selects `xa7` and the legacy app establishment and transport contract.
 
 ### 9.3 Walking plans: the Rust executor
 
@@ -1107,7 +1113,7 @@ or the response code alone. Treat a
 read from the loaded manifest, so no FFI type describes them; they reach the app
 only as these context strings.
 
-### 9.4 The Step grammar (reference)
+### 9.5 The Step grammar (reference)
 
 The executor implements this grammar for you. Read this section as the verb
 reference, not permission to create a second app-side protocol authority. Each
@@ -1138,7 +1144,7 @@ called out above.
 | `nikonLssAuthenticate` | resolve `clientDeviceId` and fresh runtime `nonce` to exactly 8 bytes each; enable indications on `gatt`; perform the exact four 17-byte LSS stages. Retain the resulting opaque cipher session only inside the walk. Bind nothing to scope or FFI. Optional `timeoutMs` is the per-stage budget (default 10 seconds). |
 | `nikonLssReadConnectionConfiguration` | require the executor-private LSS session, read `gatt` once, decrypt/decode its fixed flags/Wi-Fi/security/optional-SPP layout, and bind only the declared `*CaptureAs` fields. Malformed lengths and calls before authentication fail the step. |
 
-### 9.5 StepValue resolution
+### 9.6 StepValue resolution
 
 | variant | bytes by |
 |---|---|
@@ -1191,13 +1197,13 @@ and writes establishment byte `0x02`; `0x01` belongs to the out-of-scope
 Bluetooth RFCOMM path. The body profile is APK-static/provisional until a live
 D850 validates exposure, persistence, reconnect, and returned DeviceInfo.
 
-### 9.6 Zero camera knowledge in app source
+### 9.7 Zero camera knowledge in app source
 
 If you find yourself hardcoding a UUID, byte literal, or Fuji-specific behaviour
 in app source, something's wrong on the ptpsim side: flag it. The whole point of
 the pull model is that the app source is identical with one manifest or fifty.
 
-### 9.7 Out of scope (queued for P2+)
+### 9.8 Out of scope (queued for P2+)
 
 USB verbs and their I/O primitives are defined in schema §11.29. Still queued:
 mDNS / UDP / WiFi-join verbs and their I/O primitives.
@@ -1207,7 +1213,7 @@ AP establishment, but OS network association, DHCP, and AP management remain
 host-owned. Adding another I/O primitive is one schema verb + one dispatcher
 case; no other layer changes.
 
-### 9.8 Dynamic connection lifecycle contract
+### 9.9 Dynamic connection lifecycle contract
 
 `ptpsim-connection-lifecycle/v1` records five independent runtime layers:
 network persona, command listener, proxy transport, PTP session, and feature

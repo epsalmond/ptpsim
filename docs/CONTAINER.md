@@ -59,6 +59,20 @@ Set `PTPSIM_LIVEVIEW_FPS=60` or add `--liveview-fps 60` to run the App push
 stream at 60 FPS continuously.
 With this option, the service bypasses the manifest's synthetic pauses and
 skips missed intervals when a client falls behind.
+To switch between named local JPEG frame sets from `--startup-state` or
+`PATCH /state` (`liveview_fixture`), repeat `--liveview-fixture ID=DIR` (each
+`ID` must be unique and use ASCII alphanumerics, `-`, or `_`, and `DIR` must
+contain at least one `.jpg` file).
+
+For an opt-in in-memory BLE GATT responder over newline-delimited JSON (see
+[TRANSPORTS.md](TRANSPORTS.md#4-ble-socket-implemented-opt-in)), pass
+`--ble-bind <addr>` and `--ble-scenario <file>` together (for example
+`packages/fixtures/ble/gfx100ii-pair-handoff.yaml`). The local `./run` wrapper
+accepts `PTPSIM_BLE_BIND` and `PTPSIM_BLE_SCENARIO` and forwards both flags.
+Binding `--ble-bind` to a non-loopback address (such as `0.0.0.0:55750` when
+publishing the port from a container) also requires `--ble-allow-non-loopback`,
+because the BLE socket protocol is unauthenticated and can arm the PTP/IP init
+gate.
 
 For a reusable transfer demonstration on the `wireless-tether` connection,
 pass `--pcss-shutter-enqueue-count 1 --pcss-reusable-queue`. You can also set
@@ -69,10 +83,26 @@ later shutters can enqueue media handles that were drained. The default
 startup-seeded and finite shutter-fed queue policies keep their existing
 behavior.
 
-The service keeps its observations in `.ptpsim/` at the root of the card.
-The scanner skips this reserved directory and file links into it. Reusing
-a card preserves the earlier logs without adding them to the camera gallery
+The service writes its canonical observation log to
+`<media-root>/.ptpsim/observations-<file-id>.jsonl`, where `<file-id>` comes
+from `--instance-id` (`local` by default, replacing any character outside ASCII
+alphanumerics, `-`, and `_` with `_`). `ObservationRecorder::open` opens the
+bundle append-only across restarts: it validates the existing header and
+records, appends new entries with continuing ordinals, and fails closed if an
+existing file is partial, corrupt, or has a different bundle header. Reusing a
+`--media-root` and `--instance-id` therefore preserves `GET /observations?after=<cursor>`
+continuity, and readers inspecting the file or querying `GET /observations`
+without `after` see earlier sessions too. Pass a distinct `--instance-id`, use
+a separate `--media-root`, or remove the prior file to start a fresh log. The
+media scanner skips the reserved `.ptpsim/` directory (case-insensitively) and
+rejects file links into it, so observation logs never enter the camera gallery
 or shutter queue.
+
+The local `./run` launcher intentionally defaults `PTPSIM_MEDIA_ROOT` to
+`packages/fixtures/gfx100ii` and `PTPSIM_INSTANCE_ID` to `local`, which writes
+to `packages/fixtures/gfx100ii/.ptpsim/observations-local.jsonl` (ignored by
+`.gitignore`). Override `PTPSIM_MEDIA_ROOT` with a scratch directory or set a
+per-run `PTPSIM_INSTANCE_ID` when isolating runs.
 
 For deterministic still-capture and burst reconciliation on the `app`
 connection, pass `--dated-card-fixture` (or set `PTPSIM_DATED_CARD_FIXTURE=true`)
