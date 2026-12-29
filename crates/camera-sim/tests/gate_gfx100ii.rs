@@ -2157,3 +2157,65 @@ fn gfx100ii_initiate_open_capture_requires_two_parameters() {
     assert!(e.channel_ready(camera_config::SocketRole::Event));
     assert!(e.channel_ready(camera_config::SocketRole::LiveView));
 }
+
+#[test]
+fn gfx100ii_df41_write_returns_not_supported_and_preserves_reserved_queue() {
+    let mut e = engine_with_two_jpegs();
+    assert_ok(&e.on_operation(&req(0x1002, 1, vec![1]), None));
+
+    // Enter reserved-photo-receive on app with two queued reserved photos.
+    write_u16(&mut e, 2, 0xdf01, 21);
+    write_u32(&mut e, 3, 0xdf29, 3);
+    assert_eq!(read_u32(&mut e, 4, 0xdf41), 2);
+    assert_eq!(reserved_count(&mut e, 5), 2);
+    let queue_before = e.transfer_queue_stats().camera_initiated;
+
+    // Both valid 4-byte u32 payloads and mismatched 2-byte u16 payloads return
+    // 0x200A (DevicePropNotSupported) on app (#229).
+    for (tid, payload) in [
+        (6, 0u32.to_le_bytes().as_slice()),
+        (7, 1u32.to_le_bytes().as_slice()),
+        (8, 0u16.to_le_bytes().as_slice()),
+    ] {
+        assert_eq!(
+            response_code(&e.on_operation(&req(0x1016, tid, vec![0xdf41]), Some(payload))),
+            ptp_core::codes::resp::DEVICE_PROP_NOT_SUPPORTED,
+            "SetDevicePropValue(0xDF41) in reserved-photo-receive must return 0x200A",
+        );
+    }
+
+    // Both direct 0xDF41, 0xD212 member 0xDF41, and the reserved queue remain unchanged.
+    assert_eq!(read_u32(&mut e, 9, 0xdf41), 2);
+    assert_eq!(reserved_count(&mut e, 10), 2);
+    assert_eq!(e.transfer_queue_stats().camera_initiated, queue_before);
+    let head =
+        ObjectInfo::decode(&data_of(e.on_operation(&req(0x1008, 11, vec![1]), None))).unwrap();
+    assert_eq!(head.filename, "DSCF0001.JPG");
+
+    // Read-only properties without directWriteRefused continue returning 0x200F.
+    let zero_u32 = 0u32.to_le_bytes();
+    assert_eq!(
+        response_code(&e.on_operation(&req(0x1016, 12, vec![0xd235]), Some(&zero_u32))),
+        ptp_core::codes::resp::ACCESS_DENIED,
+        "read-only property without directWriteRefused keeps generic AccessDenied",
+    );
+
+    // Confirm 0xDF41 returns 0x200A in image-transfer and shooting/stills on app.
+    let (mut import_engine, _) = image_import_ready();
+    assert_eq!(
+        response_code(
+            &import_engine.on_operation(&req(0x1016, 100, vec![0xdf41]), Some(&zero_u32))
+        ),
+        ptp_core::codes::resp::DEVICE_PROP_NOT_SUPPORTED,
+        "SetDevicePropValue(0xDF41) in image-transfer must return 0x200A",
+    );
+
+    let mut stills_engine = engine();
+    assert_ok(&stills_engine.on_operation(&req(0x1002, 1, vec![1]), None));
+    write_u16(&mut stills_engine, 2, 0xdf01, 0x16);
+    assert_eq!(
+        response_code(&stills_engine.on_operation(&req(0x1016, 3, vec![0xdf41]), Some(&zero_u32))),
+        ptp_core::codes::resp::DEVICE_PROP_NOT_SUPPORTED,
+        "SetDevicePropValue(0xDF41) in shooting/stills must return 0x200A",
+    );
+}

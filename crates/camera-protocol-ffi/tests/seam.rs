@@ -4753,3 +4753,55 @@ connections:
         }
     ));
 }
+
+#[test]
+fn direct_write_refused_crosses_ffi_and_gfx100ii_df41_exposes_200a() {
+    let synthetic = ConfigStore::from_bundle(
+        r#"schema: camera-config/v1
+camera: { manufacturer: Test, model: WriteRefusalSeam }
+connections:
+  app: {}
+modes:
+  reserved-photo-receive: {}
+properties:
+  "0xdf41":
+    name: reservedPhotoObjectCount
+    type: u32
+    access: readOnly
+    dispositions:
+      - disposition: directWriteRefused
+        responseCode: "0x200a"
+        connections: [app]
+        modes: [reserved-photo-receive]
+"#
+        .into(),
+        None,
+    )
+    .expect("synthetic manifest loads");
+
+    let synthetic_df41 = synthetic
+        .properties()
+        .into_iter()
+        .find(|p| p.code == 0xdf41)
+        .expect("synthetic 0xdf41");
+    assert!(synthetic_df41.dispositions.iter().any(|d| {
+        d.disposition == PropertyDispositionKind::DirectWriteRefused
+            && d.response_code == Some(0x200a)
+            && d.connections == ["app"]
+            && d.modes == ["reserved-photo-receive"]
+    }));
+
+    for gfx in [store(), consolidated_store()] {
+        let df41 = gfx
+            .properties()
+            .into_iter()
+            .find(|p| p.code == 0xdf41)
+            .expect("GFX100 II 0xdf41");
+        assert!(df41.dispositions.iter().any(|d| {
+            d.disposition == PropertyDispositionKind::DirectWriteRefused
+                && d.response_code == Some(0x200a)
+                && d.connections == ["app"]
+                && d.evidence == ["docAppFw251"]
+        }));
+    }
+}

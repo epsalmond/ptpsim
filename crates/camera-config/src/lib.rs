@@ -1092,10 +1092,16 @@ fn require_valid_property_dispositions(
     for (index, disposition) in property.dispositions.iter().enumerate() {
         let path = format!("properties.{code}.dispositions[{index}]");
         match disposition.disposition {
-            PropertyDispositionKind::DirectReadRefused => {
+            PropertyDispositionKind::DirectReadRefused
+            | PropertyDispositionKind::DirectWriteRefused => {
+                let kind_name = match disposition.disposition {
+                    PropertyDispositionKind::DirectReadRefused => "directReadRefused",
+                    PropertyDispositionKind::DirectWriteRefused => "directWriteRefused",
+                    _ => unreachable!(),
+                };
                 let Some(raw_code) = disposition.response_code.as_deref() else {
                     return Err(ManifestError::Contract(format!(
-                        "{path} directReadRefused requires responseCode"
+                        "{path} {kind_name} requires responseCode"
                     )));
                 };
                 let Some(parsed) = parse_hex_code(raw_code) else {
@@ -1120,7 +1126,7 @@ fn require_valid_property_dispositions(
             | PropertyDispositionKind::DescriptorEmptyPayload => {
                 if disposition.response_code.is_some() {
                     return Err(ManifestError::Contract(format!(
-                        "{path} responseCode is valid only for directReadRefused"
+                        "{path} responseCode is valid only for directReadRefused or directWriteRefused"
                     )));
                 }
             }

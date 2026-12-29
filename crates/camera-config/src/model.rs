@@ -451,8 +451,8 @@ pub struct PropertyDisposition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<Predicate>,
     pub disposition: PropertyDispositionKind,
-    /// Non-OK PTP response code returned by direct reads when `disposition` is
-    /// `DirectReadRefused`.
+    /// Non-OK PTP response code returned when `disposition` is
+    /// `DirectReadRefused` or `DirectWriteRefused`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_code: Option<HexCode>,
 }
@@ -484,6 +484,13 @@ pub enum PropertyDispositionKind {
     /// this scope. Writes, DeviceInfo, and record streams remain unaffected.
     #[serde(rename = "directReadRefused")]
     DirectReadRefused,
+    /// Direct SetDevicePropValue returns the declared non-OK `responseCode`
+    /// without mutating state or decoding the payload, taking precedence over
+    /// generic read-only AccessDenied, payload decode, and silentRefusal while
+    /// yielding to `valueless` (#229). Reads, DeviceInfo, and record streams
+    /// remain unaffected.
+    #[serde(rename = "directWriteRefused")]
+    DirectWriteRefused,
 }
 
 /// An operation-level disposition controlling silent-refusal behavior (#465).
