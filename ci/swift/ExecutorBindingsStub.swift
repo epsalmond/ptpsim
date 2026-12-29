@@ -162,3 +162,13 @@ func mediaFormatCategoryBindingShape(_ store: ConfigStore, code: UInt16) -> Stri
     case .other: return "other"
     }
 }
+
+func pcssRendezvousRecoveryBindingShape(_ store: ConfigStore, connection: String) -> Bool? {
+    guard let info: PcssRendezvousInfo = store.pcssRendezvous(connection: connection) else {
+        return nil
+    }
+    switch info.defaultDiscoveryTarget {
+    case .subnetBroadcast, .explicitUnicast:
+        return info.recoverEndpointByUnicast
+    }
+}

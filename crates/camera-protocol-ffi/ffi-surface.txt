@@ -727,7 +727,7 @@ record PcssRendezvousInfo
   field camera_name: Option<String>
   field default_discovery_target: PcssDiscoveryTarget
   field supported_discovery_targets: Vec<PcssDiscoveryTarget>
-  field retry_discovered_unicast: bool
+  field recover_endpoint_by_unicast: bool
   field callback_message_terminator: Bytes
   field retry_interval_ms: u32
   field max_attempts: u32

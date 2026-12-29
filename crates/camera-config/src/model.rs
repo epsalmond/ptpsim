@@ -1806,10 +1806,8 @@ pub struct PcssDiscoveryTargets {
     pub supported: Vec<PcssDiscoveryTarget>,
     /// After a callback's command endpoint or first Init transport attempt is
     /// unavailable, perform one fresh rendezvous by unicast to the callback's
-    /// validated DSC. Currently requires both `subnetBroadcast` and
-    /// `explicitUnicast` in `supported` even when authorizing known-address
-    /// recovery.
-    pub retry_discovered_unicast: bool,
+    /// validated DSC. Requires `explicitUnicast` in `supported`.
+    pub recover_endpoint_by_unicast: bool,
 }
 
 /// Addressing mode for the byte-identical PCSS discovery datagram.

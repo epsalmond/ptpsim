@@ -2524,10 +2524,10 @@ pub struct PcssRendezvousInfo {
     pub camera_name: Option<String>,
     pub default_discovery_target: PcssDiscoveryTarget,
     pub supported_discovery_targets: Vec<PcssDiscoveryTarget>,
-    /// Whether an unavailable broadcast-discovered command endpoint or first
-    /// Init transport attempt may trigger a fresh unicast rendezvous to the
-    /// validated discovered address.
-    pub retry_discovered_unicast: bool,
+    /// Whether an unavailable command endpoint or first Init transport attempt
+    /// may trigger one fresh unicast rendezvous to the validated camera address
+    /// on both auto-discovery and known-address establishment.
+    pub recover_endpoint_by_unicast: bool,
     /// Exact manifest-derived bytes, including the final CRLF, that complete
     /// the callback even when the camera keeps the TCP socket open.
     pub callback_message_terminator: Vec<u8>,
@@ -3209,7 +3209,7 @@ impl ConfigStore {
                 .copied()
                 .map(Into::into)
                 .collect(),
-            retry_discovered_unicast: knock.discovery_targets.retry_discovered_unicast,
+            recover_endpoint_by_unicast: knock.discovery_targets.recover_endpoint_by_unicast,
             callback_message_terminator: protocol_primitives::pcss_notify_message_terminator(
                 &knock.protocol,
             ),

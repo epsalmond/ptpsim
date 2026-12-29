@@ -9,6 +9,8 @@ import dev.ptpsim.cameraprotocol.ConnectionActivityRetry
 import dev.ptpsim.cameraprotocol.KeyValue
 import dev.ptpsim.cameraprotocol.MediaFormatCategory
 import dev.ptpsim.cameraprotocol.MediaFormatInfo
+import dev.ptpsim.cameraprotocol.PcssDiscoveryTarget
+import dev.ptpsim.cameraprotocol.PcssRendezvousInfo
 import dev.ptpsim.cameraprotocol.ReadyReconnectRecognition
 import dev.ptpsim.cameraprotocol.ScanObservation
 import dev.ptpsim.cameraprotocol.ConfigStore
@@ -74,6 +76,14 @@ fun mediaFormatCategoryBindingShape(store: ConfigStore, code: UShort): String? {
         MediaFormatCategory.JPEG -> "jpeg"
         MediaFormatCategory.MOVIE -> "movie"
         MediaFormatCategory.OTHER -> "other"
+    }
+}
+
+fun pcssRendezvousRecoveryBindingShape(store: ConfigStore, connection: String): Boolean? {
+    val info: PcssRendezvousInfo = store.pcssRendezvous(connection) ?: return null
+    return when (info.defaultDiscoveryTarget) {
+        PcssDiscoveryTarget.SUBNET_BROADCAST,
+        PcssDiscoveryTarget.EXPLICIT_UNICAST -> info.recoverEndpointByUnicast
     }
 }
 

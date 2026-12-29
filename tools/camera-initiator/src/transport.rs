@@ -1023,12 +1023,14 @@ impl NativePtpTransport {
                 identity.friendly_name.clone(),
             )
             .map_err(|error| failed(error.to_string()))?;
-        let recovery = rendezvous.retry_discovered_unicast.then(|| PcssRecovery {
-            callback,
-            camera_ip: first.camera_ip,
-            identity_guid: identity.guid,
-            friendly_name: identity.friendly_name,
-        });
+        let recovery = rendezvous
+            .recover_endpoint_by_unicast
+            .then(|| PcssRecovery {
+                callback,
+                camera_ip: first.camera_ip,
+                identity_guid: identity.guid,
+                friendly_name: identity.friendly_name,
+            });
         match self
             .connect_pcss_endpoint(
                 first_endpoint,

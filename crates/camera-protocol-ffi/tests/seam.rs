@@ -1382,7 +1382,7 @@ fn pcss_rendezvous_is_typed_and_codecs_are_manifest_driven() {
             PcssDiscoveryTarget::ExplicitUnicast,
         ]
     );
-    assert!(rendezvous.retry_discovered_unicast);
+    assert!(rendezvous.recover_endpoint_by_unicast);
     assert_eq!(
         rendezvous.callback_message_terminator,
         b"SERVICE: PCSS/1.0\r\n"
@@ -1488,6 +1488,26 @@ fn pcss_rendezvous_is_typed_and_codecs_are_manifest_driven() {
             .camera_name,
         None
     );
+
+    let unicast_only_manifest = data("fuji/gfx100ii/gfx100ii.yaml").replace(
+        "        default: subnetBroadcast\n        supported: [subnetBroadcast, explicitUnicast]",
+        "        default: explicitUnicast\n        supported: [explicitUnicast]",
+    );
+    let unicast_only =
+        ConfigStore::from_bundle(unicast_only_manifest, Some(data("fuji/fuji.yaml")))
+            .expect("explicitUnicast-only body with endpoint recovery loads");
+    let unicast_rendezvous = unicast_only
+        .pcss_rendezvous("wireless-tether".into())
+        .expect("explicitUnicast-only PCSS rendezvous");
+    assert_eq!(
+        unicast_rendezvous.default_discovery_target,
+        PcssDiscoveryTarget::ExplicitUnicast
+    );
+    assert_eq!(
+        unicast_rendezvous.supported_discovery_targets,
+        [PcssDiscoveryTarget::ExplicitUnicast]
+    );
+    assert!(unicast_rendezvous.recover_endpoint_by_unicast);
 }
 
 #[test]
