@@ -7,6 +7,8 @@ import dev.ptpsim.cameraprotocol.ConnectionActivityFailure
 import dev.ptpsim.cameraprotocol.ConnectionActivityObserver
 import dev.ptpsim.cameraprotocol.ConnectionActivityRetry
 import dev.ptpsim.cameraprotocol.KeyValue
+import dev.ptpsim.cameraprotocol.MediaFormatCategory
+import dev.ptpsim.cameraprotocol.MediaFormatInfo
 import dev.ptpsim.cameraprotocol.ReadyReconnectRecognition
 import dev.ptpsim.cameraprotocol.ScanObservation
 import dev.ptpsim.cameraprotocol.ConfigStore
@@ -63,6 +65,17 @@ fun descriptorUnsupportedBindingShape(store: ConfigStore, mode: String?): Boolea
         0xdf00u.toUShort(),
         listOf(PropObservation(0x500eu.toUShort(), 1L)),
     )
+
+fun mediaFormatCategoryBindingShape(store: ConfigStore, code: UShort): String? {
+    val info: MediaFormatInfo = store.mediaFormat(code) ?: return null
+    return when (info.category) {
+        MediaFormatCategory.RAW -> "raw"
+        MediaFormatCategory.HEIF -> "heif"
+        MediaFormatCategory.JPEG -> "jpeg"
+        MediaFormatCategory.MOVIE -> "movie"
+        MediaFormatCategory.OTHER -> "other"
+    }
+}
 
 class ExecutorBindingsStub : BleExecutorTransport {
     override suspend fun connect() = Unit

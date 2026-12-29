@@ -1470,7 +1470,7 @@ properties:
     payload: { form: recordStream, members: ["0xdf41"] }
 media:
   formats:
-    "0x3801": { name: jpeg, isPhotosCompatible: true }
+    "0x3801": { name: jpeg, category: jpeg, isPhotosCompatible: true }
 "#;
 
     #[test]

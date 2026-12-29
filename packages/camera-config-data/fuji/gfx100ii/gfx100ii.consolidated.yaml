@@ -16539,18 +16539,21 @@ media:
     '0x300d':
       name: mov
       vendor: standard
+      category: movie
       isRaw: false
       isMovie: true
       isPhotosCompatible: true
     '0x3801':
       name: exifJpeg
       vendor: standard
+      category: jpeg
       isRaw: false
       isMovie: false
       isPhotosCompatible: true
     '0xb103':
       name: raf
       vendor: fuji
+      category: raw
       isRaw: true
       isMovie: false
       isPhotosCompatible: true
@@ -16562,6 +16565,7 @@ media:
     '0xb105':
       name: heif
       vendor: fuji
+      category: heif
       isRaw: false
       isMovie: false
       isPhotosCompatible: true

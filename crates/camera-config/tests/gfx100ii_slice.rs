@@ -2365,7 +2365,7 @@ fn object_transfer_contract_requires_reachable_matching_action_modes() {
 camera: {{ manufacturer: Test, model: Test, firmware: "1" }}
 media:
   formats:
-    "0x3801": {{ name: jpeg }}
+    "0x3801": {{ name: jpeg, category: jpeg }}
 connections:
   app:
     commandFraming: compressed
@@ -2776,4 +2776,148 @@ fn app_video_selector_bundle_backs_app_video_detection() {
         m.detect_mode("app", &PropView::new().with(0xdf01, 0x16)),
         Some("shooting/stills")
     );
+}
+
+#[test]
+fn bundled_manifests_classify_media_format_categories_cleanly() {
+    use camera_config::MediaFormatCategory;
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    fn collect_body_manifests(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).expect("read camera-config-data dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_body_manifests(root, &path, out);
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("yaml") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("read yaml");
+            if text
+                .lines()
+                .any(|line| line.trim() == "schema: camera-config/v1")
+            {
+                let rel = path
+                    .strip_prefix(root)
+                    .expect("strip data root")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel);
+            }
+        }
+    }
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/camera-config-data");
+    let mut discovered = BTreeSet::new();
+    collect_body_manifests(&root, &root, &mut discovered);
+
+    let bundled = [
+        (
+            "fuji/gfx100ii/gfx100ii.yaml",
+            vec![
+                ("0x3801", MediaFormatCategory::Jpeg),
+                ("0xb103", MediaFormatCategory::Raw),
+                ("0xb105", MediaFormatCategory::Heif),
+                ("0x300d", MediaFormatCategory::Movie),
+            ],
+        ),
+        (
+            "fuji/gfx100ii/gfx100ii.consolidated.yaml",
+            vec![
+                ("0x3801", MediaFormatCategory::Jpeg),
+                ("0xb103", MediaFormatCategory::Raw),
+                ("0xb105", MediaFormatCategory::Heif),
+                ("0x300d", MediaFormatCategory::Movie),
+            ],
+        ),
+        ("fuji/gfx100ii/fw0230.yaml", vec![]),
+        (
+            "fuji/xa7/xa7.yaml",
+            vec![("0x3801", MediaFormatCategory::Jpeg)],
+        ),
+        ("fuji/fuji-generic/fuji-generic.yaml", vec![]),
+    ];
+    let overlays = ["fuji/gfx100ii/fw2.40.yaml"];
+
+    let mut expected_paths: BTreeSet<String> = bundled
+        .iter()
+        .map(|(rel_path, _)| (*rel_path).to_string())
+        .collect();
+    expected_paths.extend(overlays.iter().map(|rel_path| (*rel_path).to_string()));
+    assert_eq!(
+        discovered, expected_paths,
+        "every bundled camera-config/v1 manifest must be verified here"
+    );
+
+    let assert_formats =
+        |label: &str, manifest: &CameraManifest, expected: &[(&str, MediaFormatCategory)]| {
+            let formats = manifest.media.as_ref().map(|media| &media.formats);
+            assert_eq!(
+                formats.map(|map| map.len()).unwrap_or(0),
+                expected.len(),
+                "{label} declared format count mismatch"
+            );
+            for &(code, expected_category) in expected {
+                let format = formats
+                    .and_then(|map| map.get(code))
+                    .unwrap_or_else(|| panic!("{label} missing media format {code}"));
+                assert_eq!(format.category, expected_category, "{label} {code}");
+                assert_eq!(
+                    format.is_raw,
+                    expected_category == MediaFormatCategory::Raw,
+                    "{label} {code} is_raw"
+                );
+                assert_eq!(
+                    format.is_movie,
+                    expected_category == MediaFormatCategory::Movie,
+                    "{label} {code} is_movie"
+                );
+            }
+        };
+
+    for (rel_path, expected) in &bundled {
+        let manifest = CameraManifest::from_yaml(&data(rel_path))
+            .unwrap_or_else(|err| panic!("failed to load {rel_path}: {err}"));
+        assert_formats(rel_path, &manifest, expected);
+    }
+
+    let fw240 = CameraManifest::from_tiers(
+        &data("fuji/gfx100ii/gfx100ii.yaml"),
+        &[&data("fuji/gfx100ii/fw2.40.yaml")],
+    )
+    .expect("gfx100ii + fw2.40 overlay loads");
+    assert_formats(
+        "fuji/gfx100ii/gfx100ii.yaml + fw2.40.yaml",
+        &fw240,
+        &bundled[0].1,
+    );
+}
+
+#[test]
+fn media_formats_reject_invalid_code_or_flag_contradictions() {
+    let invalid_code = r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: Test, firmware: "1" }
+media:
+  formats:
+    "not-hex": { name: exifJpeg, category: jpeg }
+"#;
+    let err = CameraManifest::from_yaml(invalid_code)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not a hex object-format code"), "got: {err}");
+
+    let contradictory = r#"
+schema: camera-config/v1
+camera: { manufacturer: Test, model: Test, firmware: "1" }
+media:
+  formats:
+    "0x3801": { name: exifJpeg, category: jpeg, isRaw: true }
+"#;
+    let err = CameraManifest::from_yaml(contradictory)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("contradicts isRaw"), "got: {err}");
 }
