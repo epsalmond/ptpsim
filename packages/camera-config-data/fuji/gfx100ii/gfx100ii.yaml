@@ -698,8 +698,11 @@ connections:
     # succeeds once and immediately tears down the listener (subsequent connects
     # fail with ECONNREFUSED until a fresh UDP knock re-arms it). Retain real
     # PCSS knock plus Init/OpenSession as the sole reachability proof.
-    # `commandListenerVolatile` remains false here because that flag governs
-    # in-session live-view reopenSession refusal on `app` (#103).
+    # `commandListenerVolatile` remains false here because docPcssFw251 tested a
+    # pre-Init bare TCP connect-and-close rather than an in-session transport
+    # close / reopenSession (crates/camera-protocol-ffi/tests/seam.rs asserts
+    # !wt.command_listener_volatile and crates/camera-sim/src/ptpip.rs uses the
+    # flag to gate reopenSession).
     knock:
       callbackPort: 51560
       knockPort: 51562
@@ -726,16 +729,19 @@ connections:
       resumePolicy: restartFromZero
       readAction: getObject
       completion: { action: deleteObject, after: localCommit }
-      # Firmware 2.51 PCSS captures (#373, docPcssFw251) transferred .jpg (0x3801),
-      # .raf (0xb103), and .HEIC using standard PTP format 0x3812 rather than Fuji
-      # vendor 0xb105. Promoting 0x3812 into media.formats and updating PCSS format
-      # support tiers remains tracked with #373.
+      # Firmware 2.51 PCSS captures (#373, #717, docPcssFw251) transferred .jpg
+      # (0x3801), .raf (0xb103), and .HEIC (standard PTP format 0x3812, rather
+      # than Fuji vendor 0xb105). Promoting 0x3812 into media.formats and
+      # updating PCSS format support tiers remains tracked with #373 and #717.
       formats: { "0x3801": experimental, "0xb103": experimental, "0xb105": confirmed, "0x300d": experimental }
-    # Exposure readback (#672, docPcssFw251): no batched or differential exposure
-    # read exists on PCSS. GetDevicePropDesc(0xD212) returns UNDEF (0x0000, RO,
-    # empty) and GetDevicePropValue(0xD212) returns 0x0000 (0 records) at baseline
-    # and immediately after confirmed exposure writes (0x5007). Clients polling
-    # exposure must read each property directly (0x5007, 0x500D, 0x500F, 0x5010).
+    # Exposure readback (#672, docPcssFw251): GetDevicePropDesc(0xD212) returns
+    # UNDEF (0x0000, RO, empty) and GetDevicePropValue(0xD212) returns 0x0000
+    # (0 records) at baseline, immediately after a confirmed
+    # SetDevicePropValue(0x5007, 400) write, and after restore. No batched
+    # exposure read is currently known on PCSS (other exposure properties were
+    # not perturbed against 0xD212 and no other batched opcode was observed), so
+    # clients continue per-property GetDevicePropValue polling (0x5007, 0x500D,
+    # 0x500F, 0x5010).
     #
     # Focus area 0xD395 (#675, docPcssFw251): origin (0, 0) is frame centre,
     # +X is right, +Y is up, and (x, y) is the AF box centre. GetDevicePropDesc
@@ -881,12 +887,6 @@ connections:
       # PCSS focus placement is an optional exact PTP string write. The lock
       # result is captured from the satisfying poll so consumers do not read
       # D209 again. Only success/failure are terminal; D209=4 is not.
-      # Measured wall timing (#674, docPcssFw251): at intervalMs 25, 0xD209
-      # reached 2 (locked) in 79-527 ms (2-12 polls) and 3 (failed) in
-      # 1676-1754 ms (30-39 polls), confirming the 3000 ms timeout covers full
-      # hunt-to-failure with ~1.25 s margin (earlier 177-210 poll counts reflect
-      # ~9 ms back-to-back polling). Firmware 2.51 AF-S trigger differences
-      # (0xD208 0xA000 vs 0x0200/0x0004) are tracked separately in #715.
       autofocusLock:
         mode: shooting/stills
         initiator:
@@ -904,6 +904,14 @@ connections:
                   any:
                     - { prop: "0xd209", eq: 2 }
                     - { prop: "0xd209", eq: 3 }
+                # Measured wall timing (#674, docPcssFw251): at intervalMs 25,
+                # 0xD209 reached 2 (locked) in 79-527 ms (2-12 polls) and 3
+                # (failed) in 1676-1754 ms (30-39 polls), confirming 3000 ms
+                # covers full hunt-to-failure with ~1.25 s margin (earlier
+                # 177-210 poll counts reflect ~9 ms back-to-back polling).
+                # Those timings were collected using 0xD208 = 0x0200 (S1ON) in
+                # AF-S because 0xD208 = 0xA000 returned 0x2002 on fw 2.51
+                # (tracked in #715); docPcssFw251 does not validate 0xA000.
                 intervalMs: 25
                 timeoutMs: 3000
               captures:
@@ -917,7 +925,7 @@ connections:
             initial: 1
             terminal: { kind: parameter, parameter: result }
             settleAfterPolls: 2
-        evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718, docPcssFw251]
+        evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718]
       # Always invoke this cleanup in a finally-style path after either lock
       # outcome. D21C remains opaque cleanup/keepalive, not an AF-release label.
       autofocusRelease:
@@ -1211,8 +1219,10 @@ properties:
   # payload-local PTP string and does not define that code's global datatype.
   # On wireless-tether (#672, docPcssFw251), GetDevicePropDesc(0xD212) returns
   # UNDEF (0x0000, RO, empty) and GetDevicePropValue(0xD212) returns 0x0000
-  # (0 records) even immediately after confirmed exposure writes; PCSS clients
-  # must poll individual exposure properties directly.
+  # (0 records) at baseline, immediately after a confirmed
+  # SetDevicePropValue(0x5007, 400) write, and after restore; no batched
+  # exposure read is currently known on PCSS, so clients continue per-property
+  # GetDevicePropValue polling.
   "0xd212":
     name: liveStatus
     type: u8a

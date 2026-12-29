@@ -18877,7 +18877,6 @@ connections:
         evidence:
         - wirePcssAutofocus20260718
         - sdkPcssAutofocus20260718
-        - docPcssFw251
       autofocusRelease:
         mode: shooting/stills
         initiator:
