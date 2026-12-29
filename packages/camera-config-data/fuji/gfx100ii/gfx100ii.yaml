@@ -43,6 +43,7 @@ evidence:
   fieldImageImportSlot1Empty20260718: { kind: doc, path: "evidence/IMAGE_IMPORT_EMPTY_SLOT_20260718.md" }
   fieldAppShutterDescriptorEmpty20261216: { kind: doc, path: "evidence/APP_SHUTTER_DESCRIPTOR_EMPTY_20261216.md", date: "2026-12-16" }
   docPcssFw251: { kind: doc, path: "evidence/PCSS_FW251_20261229.md", date: "2026-12-29" }
+  docAppFw251: { kind: doc, path: "evidence/APP_FW251_20261229.md", date: "2026-12-29" }
   docXlv: { kind: doc, path: "docs/TRANSPORTS.md#xlv" }
   captureXlv: { kind: wire-capture, path: "docs/TRANSPORTS.md#xlv" }
 
@@ -254,6 +255,11 @@ connections:
           # Public enumeration priming (0x9050/0x9053) belongs to the action below.
           - { sendOp: "0x9054", params: [0x10000001], tolerant: true }
           - { sendOp: "0x9055", params: [0x10000001], tolerant: true }
+      # Firmware 2.51 (docAppFw251, #605): direct 0xDF01 = 0x14 from
+      # shooting/video also returns 0x2001 silently without leaving live-view
+      # video (both while open-capture is active and after 0x1018). Leaving
+      # shooting/video for image-transfer requires BLE AP re-establishment
+      # (launchMode = 3), matching shooting/stills -> image-transfer.
       - to: image-transfer            # from live-view: exit, re-arm the AP through BLE, then enter cold
         from: shooting/stills
         reestablishConnection:
@@ -265,6 +271,12 @@ connections:
             # Consume CloseSession, close 55741/55742 normally, send+flush the
             # declared close frame on 55740, then cleanly close the command socket.
             - { closeSession: { transportClose: true } }
+    # readDeviceInfo is intentionally omitted on `app` (#175, docAppFw251): on
+    # firmware 2.51 (closing #175, originally framed on firmware 2.30),
+    # GetDeviceInfo (0x1001) returns 0x2001 with a 0-byte empty data phase
+    # across the four tested app states (cold pre-mode, shooting/stills,
+    # image-transfer, and reserved-photo-receive; shooting/video not separately
+    # probed).
     actions:
       shutter:
         mode: shooting/stills
@@ -279,10 +291,13 @@ connections:
         triggers:
           - postviewEvent: {}
         evidence: [wireAppPostview, wireReopenTrace, docLiveControls]
-      # Tap-to-AF (#35, §5.5): lock S1 on a packed focus-area, await the AF
-      # completion event (0xC005), then read the lock result. The packed area
-      # u32 is an app-supplied runtime slot — the app owns cursor→cell packing
-      # (StepParam carries no arithmetic), so ptpsim grows no packing vocabulary.
+      # Tap-to-AF (#35, #673, §5.5): lock S1 on a packed focus-area, await the
+      # AF completion event (0xC005), then read the lock result (0=idle,
+      # 1=success, 2=failure on app; docAppFw251). The packed area u32 is an
+      # app-supplied runtime slot: the app owns cursor->cell packing (StepParam
+      # carries no arithmetic), so ptpsim grows no packing vocabulary. Cache
+      # note (#723, docAppFw251): direct GetDevicePropValue(0xD209) stays frozen
+      # until GetDevicePropValue(0xD212) is read.
       autofocusLock:
         mode: shooting/stills
         initiator:
@@ -301,13 +316,13 @@ connections:
                 # pre-settle, so the post-event read re-polls at this cadence
                 # within timeoutMs (client application#157, #185).
                 intervalMs: 100
-        evidence: [docLiveControls]
+        evidence: [docLiveControls, docAppFw251]
       autofocusRelease:
         mode: shooting/stills
         initiator:
           steps:
             - { sendOp: "0x9027" }
-        evidence: [docLiveControls]
+        evidence: [docLiveControls, docAppFw251]
       # reference-app enumeration. Wire-confirmed by IMAGE_TRANSFER_FW230.md
       # §"Confirmed enumeration": reference-app **never** calls 0x1007
       # GetObjectHandles — camera rejects with 0x2005 Operation_Not_Supported
@@ -777,10 +792,12 @@ connections:
       # Session-scoped identity read (#173): the actual body's unit serial (the
       # saved-camera merge key) + supported ops, via parse_device_info on the
       # data phase. Empty mode = not mode-gated. The 05-27 probe snapshots are
-      # per-(connection,mode) GetDeviceInfo captures on this connection. NOT
-      # authored on `app`: the reference app never sends 0x1001 on the reference app
-      # channel (v6 wire-level run has zero 0x1001 frames) — deferred pending
-      # a capture.
+      # per-(connection,mode) GetDeviceInfo captures on this connection.
+      # Intentionally omitted on `app` (#175, docAppFw251): on firmware 2.51
+      # (closing #175, originally framed on firmware 2.30), 0x1001 returns
+      # 0x2001 with a 0-byte empty data phase across the four tested app states
+      # (cold pre-mode, shooting/stills, image-transfer, and
+      # reserved-photo-receive; shooting/video not separately probed).
       readDeviceInfo:
         mode: ""
         initiator:
@@ -1056,62 +1073,71 @@ operations:
   "0x100a": { name: GetThumb,             owner: standard-ptp, modes: [image-transfer], connections: [app, wireless-tether], evidence: [docImageTransfer, wirePCSSShootDownload20260523] }
   "0x100b": { name: DeleteObject,         owner: standard-ptp, modes: [image-transfer], connections: [wireless-tether], evidence: [wirePCSSShootDownload20260523] }
   # wireAppPostview describes the postview sequence on the app connection only.
-  # The row is shared with wireless-tether, so it stays stills-only: app video
-  # answers 0x2005. That refusal is a consequence of the shared row, not an
-  # observed camera refusal.
-  "0x100e": { name: InitiateCapture,      owner: standard-ptp, modes: [shooting/stills], connections: [app, wireless-tether], emits: ["0xc001"], evidence: [wireAppPostview, docLiveControls, wireTetherCaps20260527] }
+  # The row stays stills-only so the simulator refuses 0x100E in app video with
+  # 0x2005. On real firmware 2.51 hardware in shooting/video (0xD246=1),
+  # 0x100E(0, 0) did not return 0x2005: it emitted 0xC004, left the command
+  # transaction unacknowledged past 5 s, and reduced 0xD22A by 5 s until
+  # 0x1018 + 0x1003 replied 0x2001 (docAppFw251, #605).
+  "0x100e": { name: InitiateCapture,      owner: standard-ptp, modes: [shooting/stills], connections: [app, wireless-tether], emits: ["0xc001"], evidence: [wireAppPostview, docLiveControls, wireTetherCaps20260527, docAppFw251] }
   "0x1014": { name: GetDevicePropDesc,    owner: standard-ptp, modes: [shooting], connections: [app, wireless-tether], evidence: [wireTetherCaps20260527] }
   "0x1015": { name: GetDevicePropValue,   owner: standard-ptp, modes: [shooting, image-transfer, reserved-photo-receive], connections: [app, wireless-tether], evidence: [docImageTransfer, wireAutoImageTransfer, wireTetherCaps20260527, wirePCSSShootDownload20260523] }
   "0x1016": { name: SetDevicePropValue,   owner: standard-ptp, modes: [shooting, image-transfer, reserved-photo-receive], connections: [app, wireless-tether], evidence: [docImageTransfer, wireAutoImageTransfer, wireTether] }
   "0x101b": { name: GetPartialObject,     owner: standard-ptp, modes: [image-transfer, reserved-photo-receive], connections: [app], evidence: [docImageTransfer, wireAutoImageTransfer] }
   "0x101c": { name: InitiateOpenCapture,  owner: standard-ptp, modes: [shooting], connections: [app, wireless-tether], evidence: [wirePCSSShootDownload20260523] }
   "0x1018": { name: TerminateOpenCapture, owner: standard-ptp, modes: [shooting], connections: [app, wireless-tether], evidence: [wirePCSSShootDownload20260523] }
-  # shooting/video is carried from current behavior, not observed.
-  "0x9022": { name: FujiVendor9022,       owner: fuji-vendor,  modes: [shooting/stills, shooting/video], connections: [app], evidence: [wireAppPostview, docLiveControls] }
+  # Observed returning 0x2001 in shooting/video (docAppFw251, #605).
+  "0x9022":
+    name: FujiVendor9022
+    owner: fuji-vendor
+    modes: [shooting/stills, shooting/video]
+    connections: [app]
+    observedScopes:
+      - { connection: app, mode: shooting/video, state: open-capture }
+    evidence: [wireAppPostview, docLiveControls, docAppFw251]
   # Tap-to-AF (S1 lock). PTP_PROPERTIES_REFERENCE.md §5.1/§5.2: param is a 4-byte
   # LE u32 packing the AF area, built by the reference app as the hex
   # string "WWHHIIJJ". As wire bytes (LE) it unpacks: byte15=W=asp_w (aspect-ratio
   # width numerator), byte14=H=asp_h (aspect-ratio height numerator), byte13=I=col,
-  # byte12=J=row — col/row are the 1-indexed AF-grid cell (GFX100 II 4:3: observed
-  # up to col=9,row=6). Camera moves the AF area, focuses, then fires 0xC005 and
-  # flips 0xD209 (read success/fail from the property, not the event). owner =
-  # fuji-vendor, matching the sibling 0x90xx ops in this file.
-  # Stills-only, so app video answers 0x2005: the video descriptor snapshot
-  # (wireAppPropertyDescriptorSnapshots) omits 0xD17C, which this op writes.
+  # byte12=J=row (1-indexed AF-grid cell; firmware 2.51 4:3 grid reached up to
+  # col=13, row=9 in docAppFw251). Camera moves the AF area, focuses, then fires
+  # 0xC005 and flips 0xD209 (read success/fail from the property, not the event).
+  # Firmware 2.51 (docAppFw251, #605) confirmed 0x9026 is accepted (0x2001) and
+  # functional in shooting/video (0xD209 0 -> 1, 0xC005 fired), even though
+  # 0xD17C is omitted from video 0x902B/0xD212.
   "0x9026":
     name: LockS1Lock
     owner: fuji-vendor
-    modes: [shooting/stills]
+    modes: [shooting/stills, shooting/video]
     connections: [app]
     # AF tap (§5.5): settle 0xD209 S1_LOCK_COLOR to locked, then emit the 0xC005
     # AFCAPTUER completion event. settleAfterPolls: 2 models the measured fw02.30
-    # latency — 0xC005 fires before 0xD209 settles, so the first post-event read
-    # sees the old value and the event-source await re-polls (#185; the former
-    # "settle ≤1 event-coupling invariant" assumed a single post-event read and
-    # is retired, client application#157). 0xD17C S1LockAreaState mirrors the packed
-    # AF-area (§5.5: high bytes aspect, low bytes tap col/row) straight from the
-    # 0x9026 request param — fromParam identity copy, immediate (#96).
+    # latency (0xC005 fires before 0xD209 settles, so the first post-event read
+    # sees the old value and the event-source await re-polls; #185). 0xD17C
+    # S1LockAreaState mirrors the packed AF-area (§5.5: high bytes aspect, low
+    # bytes tap col/row) straight from the 0x9026 request param (#96).
     emits: ["0xc005"]
     effects:
       - { setProp: "0xd209", value: 1, settleAfterPolls: 2 }
       - { setProp: "0xd17c", fromParam: { index: 0 } }
-    evidence: [docLiveControls]
-  # AF unlock/release companion to 0x9026 (PTP_PROPERTIES_REFERENCE.md §5.1: clears
-  # the AF lock, resets 0xD209 S1_LOCK_COLOR to 0). PRELIMINARY: §5.1 marks the
-  # opcode→UnlockS1Lock mapping itself "likely", and a label reconcile is pending
-  # operators-side — do not treat the name as wire-final. (The issue-35 brief cited a
-  # FUJI_PTP_PROP_REFERENCE "LiveStateSnapshotShort" conflict; the current operators
-  # doc does NOT carry that label — it agrees on UnlockS1Lock and explicitly says
-  # "not a live-state snapshot" — so no name conflict is asserted here; see report.)
-  # Stills-only with its 0x9026 companion, so app video answers 0x2005.
+    observedScopes:
+      - { connection: app, mode: shooting/stills, state: open-capture }
+      - { connection: app, mode: shooting/video, state: open-capture }
+    evidence: [docLiveControls, docAppFw251]
+  # AF unlock/release companion to 0x9026 (PTP_PROPERTIES_REFERENCE.md §5.1:
+  # clears the AF lock, resets 0xD209 S1_LOCK_COLOR to 0). Firmware 2.51
+  # (docAppFw251, #605, #673) confirmed 0x9027 returns 0x2001 and resets 0xD209
+  # to 0 in both shooting/stills and shooting/video.
   "0x9027":
     name: UnlockS1Lock
     owner: fuji-vendor
-    modes: [shooting/stills]
+    modes: [shooting/stills, shooting/video]
     connections: [app]
     effects:
       - { setProp: "0xd209", value: 0 }
-    evidence: [docLiveControls]
+    observedScopes:
+      - { connection: app, mode: shooting/stills, state: open-capture }
+      - { connection: app, mode: shooting/video, state: open-capture }
+    evidence: [docLiveControls, docAppFw251]
   "0x902b":
     name: FujiVendor902B
     owner: fuji-vendor
@@ -1153,10 +1179,47 @@ operations:
     - connection: app
       mode: shooting/video
       state: open-capture
-  # The step ops' shooting/video scope is carried from current behavior, not observed.
-  "0x902c": { name: StepShutterspeed,     owner: fuji-vendor,  modes: [shooting/stills, shooting/video], connections: [app], handler: property.step, property: "0xd240", evidence: [docLiveControls] }
-  "0x902d": { name: StepFnumber,          owner: fuji-vendor,  modes: [shooting/stills, shooting/video], connections: [app], handler: property.step, property: "0x5007", evidence: [docLiveControls] }
-  "0x902e": { name: StepExposureBias,     owner: fuji-vendor,  modes: [shooting/stills, shooting/video], connections: [app], handler: property.step, property: "0x5010", evidence: [docLiveControls] }
+  # Vendor step ops accept a single binary direction parameter only ([1]
+  # increment, [0] decrement) in both shooting/stills and shooting/video
+  # (docAppFw251, #605, #671). Multi-step probes ran in shooting/stills (S
+  # mode): params=[2] (all three) and params=[0xFFFFFFFF] (0x902E only) return
+  # 0x2006 (ParameterNotSupported); two-parameter params=[1, 2] (all three)
+  # returns 0x2001 as a silent no-op with no value change. Direct 0x1016 writes
+  # to 0xD240, 0x5007, and 0x5010 also return 0x2001 as silent refusals.
+  # Mutating 0x5007 via 0x902D was not verified in M, A, or shooting/video.
+  "0x902c":
+    name: StepShutterspeed
+    owner: fuji-vendor
+    modes: [shooting/stills, shooting/video]
+    connections: [app]
+    handler: property.step
+    property: "0xd240"
+    observedScopes:
+      - { connection: app, mode: shooting/stills, state: open-capture }
+      - { connection: app, mode: shooting/video, state: open-capture }
+    evidence: [docLiveControls, docAppFw251]
+  "0x902d":
+    name: StepFnumber
+    owner: fuji-vendor
+    modes: [shooting/stills, shooting/video]
+    connections: [app]
+    handler: property.step
+    property: "0x5007"
+    observedScopes:
+      - { connection: app, mode: shooting/stills, state: open-capture }
+      - { connection: app, mode: shooting/video, state: open-capture }
+    evidence: [docLiveControls, docAppFw251]
+  "0x902e":
+    name: StepExposureBias
+    owner: fuji-vendor
+    modes: [shooting/stills, shooting/video]
+    connections: [app]
+    handler: property.step
+    property: "0x5010"
+    observedScopes:
+      - { connection: app, mode: shooting/stills, state: open-capture }
+      - { connection: app, mode: shooting/video, state: open-capture }
+    evidence: [docLiveControls, docAppFw251]
   "0x9054": { name: FujiImageImportCurrentObjectInfo,  owner: fuji-vendor, modes: [image-transfer], connections: [app], evidence: [docImageTransfer] }
   "0x9055": { name: FujiImageImportCurrentObjectThumb, owner: fuji-vendor, modes: [image-transfer], connections: [app], evidence: [docImageTransfer] }
   "0x9050": { name: FujiImageImportBegin,              owner: fuji-vendor, modes: [image-transfer], connections: [app], evidence: [docImageTransfer] }
@@ -1190,18 +1253,25 @@ operations:
   "0x9052": { name: FujiGalleryFilterAxes,     owner: fuji-vendor, modes: [image-transfer], connections: [app], evidence: [docFujiPtpPropReference] }
   # Fires once at Get-phase end (vendor finalize). Pairs with the import flow.
   "0x9060": { name: FujiImportFinalize,        owner: fuji-vendor, modes: [image-transfer], connections: [app], evidence: [docFujiPtpPropReference, docImageTransfer] }
-  # The camera acknowledged 0x9020(0, 0) and 0x9021(<0x9020 txid>) once each
-  # with 0xD246=1 (wireAppVideoSelectorOps20260518); the observedScopes entries
-  # record that tuple. The shooting/stills scope is kept from current behavior,
-  # not observed. Both names remain hypotheses. The simulator does not check the
-  # 0x9021 parameter against the 0x9020 txid and emits none of the 0xC004 and
-  # 0x400D events seen in the capture.
+  # Video recording start/stop on app in shooting/video (0xD246=1). Confirmed
+  # on firmware 2.51 (docAppFw251, #605): 0x9020(0, 0) returns 0x2001 and emits
+  # 0xC004 while live view on port 55742 continues uninterrupted and 0xD22A
+  # switches to elapsed seconds; 0x9021(tx_9020) returns 0x2001 and emits
+  # 0x400D (924 ms after 0x9021) while 0xD22A returns to remaining seconds. A
+  # mismatched 0x9021(156) still returned 0x2001 without emitting 0x400D in the
+  # 500 ms wait (shorter than the 924 ms matched 0x400D latency; 0xD22A staying
+  # 0x1 is the supporting indicator). Repeated-run 0xC004/0x400D timing
+  # stability and 0x9021 in shooting/stills were not probed. In shooting/stills
+  # (0xD246=0), 0x9020(0, 0) did not return 0x2005: it emitted 0xC004 and
+  # 0xC001 and left the command transaction unacknowledged past 4 s. The
+  # simulator does not check the 0x9021 parameter against the 0x9020 txid and
+  # emits none of the 0xC004 and 0x400D events seen in the captures.
   "0x9020":
     name: FujiVideoPreviewOpenHypothesis
     owner: fuji-vendor
     modes: [shooting/stills, shooting/video]
     connections: [app]
-    evidence: [docFujiPtpPropReference, wireAppVideoSelectorOps20260518]
+    evidence: [docFujiPtpPropReference, wireAppVideoSelectorOps20260518, docAppFw251]
     observedScopes:
     - { connection: app, mode: shooting/video, state: open-capture }
   "0x9021":
@@ -1209,7 +1279,7 @@ operations:
     owner: fuji-vendor
     modes: [shooting/stills, shooting/video]
     connections: [app]
-    evidence: [docFujiPtpPropReference, wireAppVideoSelectorOps20260518]
+    evidence: [docFujiPtpPropReference, wireAppVideoSelectorOps20260518, docAppFw251]
     observedScopes:
     - { connection: app, mode: shooting/video, state: open-capture }
   # HYPOTHESIS — reference-app→camera, 875B data-out blob carrying a settings-backup `.DAT`
@@ -1228,6 +1298,17 @@ properties:
   # Live-status snapshot (app connection). A self-describing record stream with
   # a u16 count and u16 member codes. Numeric members default to u32; D22F is a
   # payload-local PTP string and does not define that code's global datatype.
+  # Firmware 2.51 app findings (docAppFw251): 0x5010 is omitted in Manual
+  # (0x500E=1, no lens, no card, 18 members) and present in Shutter Priority
+  # (0x500E=4, lens attached, SD card inserted, 21 members; #670), with
+  # negative 0x5010 values zero-extended from 16-bit two's complement (e.g.
+  # -333 as 0x0000FEB3; tracked in #722). Lens/card differences confound the
+  # M vs S split, A/P and M-with-lens/Auto-ISO were not tested, and
+  # recordStream.members does not yet support conditional member predicates (so
+  # 0x5010 stays unconditional below). Entering shooting/video (0xD246=1)
+  # shrinks 0xD212 to 19 members omitting 0x5007 and 0xD17C (#605); polling
+  # 0xD212 refreshes cached direct 0xD209 reads (#723);
+  # SetDevicePropValue(0xD212) returns 0x2001 as a silent refusal (#229).
   # On wireless-tether (#672, docPcssFw251), GetDevicePropDesc(0xD212) returns
   # UNDEF (0x0000, RO, empty) and GetDevicePropValue(0xD212) returns 0x0000
   # (0 records) at baseline, immediately after a confirmed
@@ -1268,15 +1349,20 @@ properties:
                 { code: "0xdf00", encoding: { kind: fixed, width: 4 } },
                 { code: "0xd22f", encoding: { kind: ptpString }, simulatorValue: "" },
                 "0xdf41"]
-    evidence: [docImageTransfer, docD212TightFormat, wireD212Heterogeneous20260719, docPcssFw251]
+    evidence: [docImageTransfer, docD212TightFormat, wireD212Heterogeneous20260719, docPcssFw251, docAppFw251]
   # AF area state, carried as a sub-property in the 0xd212 poll bundle. Per
   # PTP_PROPERTIES_REFERENCE.md §5.1/§3.4 the u32 also encodes aspect ratio: high
   # bytes (3,2) = (aspect_w, aspect_h), low bytes (1,0) = (col, row) of the last AF
   # tap. (asp_w, asp_h) feed the 0x9026 LockS1Lock packed-param high bytes.
   "0xd17c": { name: s1Lock,            type: u32, access: readOnly,  evidence: [docLiveControls] }  # sub-property carried in 0xd212
   # Keep the global display-color name for other connections. The PCSS profile
-  # uses SDK result labels; only operating=1 and failure=3 were wire-captured in
-  # the five autofocus attempts.
+  # uses SDK result labels (1=operating, 2=success, 3=failure, 4=noOperation).
+  # The camera-AP (app) profile (#673, docAppFw251) uses 0=idle, 1=success,
+  # 2=failure across shooting modes (2=failure was captured in shooting/stills;
+  # 0 -> 1 -> 0 was captured in shooting/video); direct
+  # GetDevicePropDesc(0xD209) returns 0x2001 with a 0-byte payload (#499),
+  # direct GetDevicePropValue(0xD209) stays cached until 0xD212 is read (#723),
+  # and SetDevicePropValue(0xD209) returns 0x2001 as a silent refusal (#229).
   "0xd209":
     name: s1LockColor
     type: u16
@@ -1290,11 +1376,25 @@ properties:
           - { label: failure, raw: 3 }
           - { label: noOperation, raw: 4 }
         evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718]
-    evidence: [docLiveControls]
+      - connection: app
+        mode: shooting
+        rows:
+          - { label: idle, raw: 0 }
+          - { label: success, raw: 1 }
+          - { label: failure, raw: 2 }
+        evidence: [docAppFw251]
+    dispositions:
+      - disposition: descriptorEmptyPayload
+        connections: [app]
+        evidence: [docAppFw251]
+    evidence: [docLiveControls, docAppFw251]
   "0xd226": { name: imageImportFilter, type: u16, access: readWrite, evidence: [docImageTransfer] }
   "0xd227": { name: imageImportSort,   type: u16, access: readWrite, evidence: [docImageTransfer] }
   "0xdf29": { name: reservedPhotoReceiveVersion, type: u32, access: readWrite, evidence: [wireAutoImageTransfer] }
-  "0xdf41": { name: reservedPhotoObjectCount, type: u32, access: readOnly, evidence: [wireAutoImageTransfer] }
+  # Firmware 2.51 app (docAppFw251, #229): SetDevicePropValue(0xDF41) returned
+  # 0x200A (DevicePropNotSupported) across reserved-photo-receive,
+  # image-transfer, and shooting/stills.
+  "0xdf41": { name: reservedPhotoObjectCount, type: u32, access: readOnly, evidence: [wireAutoImageTransfer, docAppFw251] }
   "0xd244": { name: imageImportD244,   type: u8a, access: readOnly,  evidence: [docImageTransfer] }
   "0xd620": { name: imageImportObjectCount,   type: u32, access: readOnly,
               computed: objectCount,
@@ -1317,20 +1417,34 @@ properties:
     access: readWrite
     # Neutral simulator startup state. The observed descriptor is lens-state
     # specific and must not choose the review camera's initial live value.
+    # Firmware 2.51 app (docAppFw251, #671): direct SetDevicePropValue(0x5007)
+    # returns 0x2001 as a silent refusal, and 0x902D is a silent no-op while
+    # aperture is camera-controlled in S mode (0x500E=4).
     initialValue: 400
     controls: { app: { setMethod: vendorStep, operation: "0x902d", readback: "0xd212" }, wireless-tether: { setMethod: absolute, operation: "0x1016" } }
     valueEncoding: { decoder: { kind: fNumber, scale: 100 } }
-    evidence: [docLiveControls, wireTether]
+    evidence: [docLiveControls, wireTether, docAppFw251]
   "0x500a": { name: focusMode, ptpName: FocusMode, type: u16, access: readWrite, evidence: [docLiveControls] }
   "0x500c": { name: flashMode, ptpName: FlashMode, type: u16, access: readWrite,
               controls: { app: { setMethod: absolute, operation: "0x1016" } }, evidence: [docLiveControls] }
   # Exposure bias is SIGNED: probe GetDevicePropDesc declares i16, descriptor enum
   # runs -5000..5000 milliEV (negative EV writes two's-complement, e.g. -0.3 -> 0xFEB3) (#88).
-  # On `app`, firmware 2.30 was observed emitting a 4-byte `0x5010` member with
-  # value 0 in `0xd212` (wireD212Heterogeneous20260719); a negative value in
-  # `0xd212` has not been observed. On `wireless-tether` (docPcssFw251), direct
-  # writes and exact readback (0 -> -1000 -> 0) succeeded in Shutter Priority
-  # (0x500E = 4).
+  # On `app` (docAppFw251, #670, #671, #722): in Manual (0x500E=1, no lens, no
+  # card), 0x5010 is omitted from 0xD212 (18 members) and 0x902B (10
+  # descriptors) and GetDevicePropDesc(0x5010) returns a 0-entry empty enum
+  # (direct 0x1015 still returns 0); in Shutter Priority (0x500E=4, lens
+  # attached, SD card inserted), 0x5010 is present in 0xD212 (21 members) and
+  # 0x902B (11 descriptors) with a 31-value enum (-3000..+3000 in 1/3 EV steps)
+  # and steps live via 0x902E (0 -> 333 -> 0 -> -333). Lens and card
+  # differences confound the M vs S comparison, A/P and M-with-lens/Auto-ISO
+  # were not tested, and recordStream.members does not yet support conditional
+  # member predicates (so 0x5010 remains unconditional in 0xD212.payload).
+  # Stepping to -333 produces 0x0000FEB3 (zero-extended 16-bit two's
+  # complement) in the 4-byte 0xD212 slot while direct 0x1015 returns 2-byte
+  # i16 b3fe (tracked in #722). Direct SetDevicePropValue(0x5010) on `app`
+  # returns 0x2001 as a silent refusal. On `wireless-tether` (docPcssFw251),
+  # direct writes and exact readback (0 -> -1000 -> 0) succeeded in Shutter
+  # Priority (0x500E = 4).
   "0x5010":
     name: exposureBias
     ptpName: ExposureBiasCompensation
@@ -1338,15 +1452,18 @@ properties:
     access: readWrite
     initialValue: 0
     controls: { app: { setMethod: vendorStep, operation: "0x902e", readback: "0xd212" }, wireless-tether: { setMethod: absolute, operation: "0x1016" } }
-    evidence: [docLiveControls, wireTether, wireD212Heterogeneous20260719, docPcssFw251]
+    evidence: [docLiveControls, wireTether, wireD212Heterogeneous20260719, docPcssFw251, docAppFw251]
   "0x5012": { name: selfTimer, ptpName: SelfTimer, type: u16, access: readWrite,
               controls: { app: { setMethod: absolute, operation: "0x1016" } }, evidence: [docLiveControls] }
   "0xd001": { name: filmSimulation, type: u16, access: readWrite,
               controls: { app: { setMethod: absolute, operation: "0x1016" } }, evidence: [docLiveControls] }
   # 0xD212 live-status member; wire-decoded label DepthOfField, probe type u16 (#50).
   "0xd028": { name: depthOfField, type: u16, access: readWrite, evidence: [docD212TightFormat] }
-  # Live-view still ISO is u32, NOT the u16 GetDevicePropDesc returns — fw2.30
-  # hands back a degenerate single-value stub descriptor (probe enum = {0x8001}).
+  # Live-view still ISO is u32, NOT the u16 stub fw2.30 PCSS probes returned
+  # (probe enum = {0x8001}). On firmware 2.51 `app` (docAppFw251, #499), both
+  # direct GetDevicePropDesc(0xD02A) (0x1014) and 0x902B returned a 152-byte
+  # UINT32 descriptor with a 34-value (0x0022) enum in both M/no-lens and
+  # S/with-lens.
   # Real live-control encoding: native manual literal (6400 = 0x1900),
   # 0x80000000|ceiling for AUTO ceiling, or 0x40000000|iso for expanded sensitivity.
   # This path is separate from PCSS still ISO 0x500F and movie-mode ISO 0xD242.
@@ -1361,15 +1478,18 @@ properties:
               valueEncoding: { sentinel: { mask: 2147483648, meaning: autoCeiling, labelPrefix: AUTO },
                                masks: [{ mask: 1073741824, meaning: extendedSensitivity, labelPrefix: EXT }],
                                decoder: { kind: integer, min: 40, max: 102400 } },
-              evidence: [docLiveControls, docIsoModel20260707] }
+              evidence: [docLiveControls, docIsoModel20260707, docAppFw251] }
   # Shutter readback is u32, NOT the u16 stub the degenerate descriptor reports.
   # Encoding: 0x80000000|(denom*1000) for fractions (1/60 = 0x8000EA60), or
   # seconds*1000 for slow speeds: confirmed by client application's UINT32
   # DevicePropDesc parser plus the [live] 0xD212 readback. Set via the 0x902c
-  # step (not a value write). Width override documented in the #53
+  # step (direct SetDevicePropValue(0xD240) returns 0x2001 as a silent refusal
+  # on `app`; docAppFw251, #671). Width override documented in the #53
   # property-width-audit OVERRIDES. On `app`, real hardware returns 0x2001 with
-  # a 0-byte payload to direct GetDevicePropDesc(0xd240) (#654, #656);
-  # descriptors arrive via 0x902B and live readback arrives via 0xd212.
+  # a 0-byte payload to direct GetDevicePropDesc(0xd240) (#499, #654, #656;
+  # reproduced on firmware 2.51 in both M/no-lens and S/with-lens in
+  # docAppFw251); descriptors arrive via 0x902B (24-byte UINT32 descriptor with
+  # enum [0x00000000, 0xFFFFFFFF]) and live readback arrives via 0xd212.
   "0xd240":
     name: shutterSpeedEx
     ptpName: ShutterSpeedEx
@@ -1381,8 +1501,8 @@ properties:
     dispositions:
       - disposition: descriptorEmptyPayload
         connections: [app]
-        evidence: [fieldAppShutterDescriptorEmpty20261216]
-    evidence: [docLiveControls]
+        evidence: [fieldAppShutterDescriptorEmpty20261216, docAppFw251]
+    evidence: [docLiveControls, docAppFw251]
   # PCSS ISO is the standard PTP ExposureIndex, NOT the reference-app 0xD02A path. Encoding is
   # SIGNED: positive = literal ISO; `-1`/`-2`/`-3` map to the camera AUTO1/AUTO2/AUTO3 slots and
   # `-10` is generic AUTO (SDK header definitions; the Hyper-Utility wire trace shows -1/-2 live).
@@ -1499,6 +1619,8 @@ properties:
       "64000150": "30m"
       "64000180": "60m"
     evidence: [wireTether]
+  # On `app` (docAppFw251, #671), direct SetDevicePropValue(0x500E, 1) returns
+  # 0x2001 as a silent refusal.
   "0x500e":
     name: exposureProgram
     ptpName: ExposureProgram
@@ -1510,7 +1632,7 @@ properties:
       - { label: P, raw: 2, evidence: [wireTether] }
       - { label: A, raw: 3, evidence: [wireTether] }
       - { label: S, raw: 4, evidence: [wireTether] }
-    evidence: [wireTether]
+    evidence: [wireTether, docAppFw251]
   # Camera-side simultaneous card recording policy. Rows 1/2 are controlled
   # capture results; rows 3/4 retain their vendor-definition provenance.
   # Firmware 2.51 PCSS (docPcssFw251) confirmed 0xD20C = 2 (rawOnly) writes the
@@ -1622,12 +1744,18 @@ properties:
   # Scaffold-classified so a generic settings-by-name path does not reach it.
   "0xd037": { name: pcssStillsVideoToggleHypothesis, kind: scaffold,
               evidence: [docFujiPtpPropReference, docPcssFw251] }
-  # 0xD246 — reference-app Take in-screen toggle (`0`=stills, `1`=video). PCSS equivalent
-  # is 0xD037 above. DevicePropDesc enum reports `[0x00, 0x00]` (Fuji bool quirk).
+  # 0xD246: reference-app Take in-screen toggle (`0`=stills, `1`=video). PCSS
+  # equivalent is 0xD037 above. DevicePropDesc enum reports `[0x00, 0x00]`
+  # (Fuji bool quirk). Firmware 2.51 (docAppFw251, #605): setting 0xD246=1
+  # shrinks 0x902B from 11 to 7 descriptors (replacing 0xD02A with 0xD02B) and
+  # 0xD212 from 21 to 19 members (omitting 0x5007 and 0xD17C); inside 0xD212,
+  # member 0xD246 stays 11 (0x0B), distinct from the u8 selector; closing the
+  # session while 0xD246=1 and reconnecting resets 0xD246 back to 0 (stills).
+  # The simulator still persists 0xD246 across OpenSession.
   "0xd246": { name: appInShooterStillsVideo, type: u8, access: readWrite, initialValue: 0,
               descriptor: { form: enum, values: [0, 1], source: manifest },
               labels: { "0": stills, "1": video },
-              evidence: [docFujiPtpPropReference, wireAppVideoSelectorOps20260518] }
+              evidence: [docFujiPtpPropReference, wireAppVideoSelectorOps20260518, docAppFw251] }
   # 0xD22B — read during Get-mode bootstrap, between 0x9050 and 0x9053
   # (see image-transfer entry sequence). Purpose unknown; treat as part of the
   # bootstrap ritual until a wire trace shows the value used.

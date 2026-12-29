@@ -1810,6 +1810,34 @@ fn property_value_codec_crosses_the_ffi_seam() {
         }),
         "0xd240 must surface DescriptorEmptyPayload on app across FFI"
     );
+
+    let s1_lock_color = s
+        .properties()
+        .into_iter()
+        .find(|p| p.code == 0xd209)
+        .expect("s1LockColor in catalog");
+    assert!(
+        s1_lock_color.dispositions.iter().any(|d| {
+            d.disposition == PropertyDispositionKind::DescriptorEmptyPayload
+                && d.response_code.is_none()
+                && d.connections == ["app"]
+        }),
+        "0xd209 must surface DescriptorEmptyPayload on app across FFI"
+    );
+    let app_d209_profile = s1_lock_color
+        .value_profiles
+        .iter()
+        .find(|profile| profile.connection.as_deref() == Some("app"))
+        .expect("0xd209 app value profile crosses the seam");
+    assert_eq!(app_d209_profile.mode.as_deref(), Some("shooting"));
+    assert_eq!(
+        app_d209_profile
+            .rows
+            .iter()
+            .map(|row| (row.raw, row.label.as_str()))
+            .collect::<Vec<_>>(),
+        [(0, "idle"), (1, "success"), (2, "failure")]
+    );
 }
 
 #[test]
@@ -2833,15 +2861,18 @@ fn detect_mode_uses_the_connection_for_the_app_video_selector() {
         "an unobserved selector falls back to stills"
     );
 
-    // Consumer-visible consequences. Rows carried into video are available
-    // there; stills-only rows are not.
+    // Consumer-visible consequences. Observed app video ops (including AF
+    // lock/release 0x9026/0x9027) are available; stills-only 0x100e is not.
     let in_video =
         |op| s.operation_available("app".into(), "shooting/video".into(), op, observe(Some(1)));
     assert!(matches!(in_video(0x902c), Availability::Available));
     assert!(matches!(in_video(0x9020), Availability::Available));
-    assert!(matches!(in_video(0x9026), Availability::WrongMode));
-    // No entry leaves video for image transfer directly; a client returns to
-    // stills first.
+    assert!(matches!(in_video(0x9026), Availability::Available));
+    assert!(matches!(in_video(0x9027), Availability::Available));
+    assert!(matches!(in_video(0x100e), Availability::WrongMode));
+    // No direct in-session entry leaves video for image transfer; leaving
+    // shooting/video for image-transfer requires BLE AP re-establishment
+    // (matching shooting/stills -> image-transfer; docAppFw251, #605).
     assert!(s
         .mode_entry(
             "app".into(),
@@ -3834,14 +3865,33 @@ properties:
 #[test]
 fn gfx100ii_descriptor_empty_payload_reports_descriptor_unsupported() {
     let s = store();
-    assert!(s.descriptor_unsupported("app".into(), None, 0xd240, vec![]));
-    assert!(s.descriptor_unsupported("app".into(), Some("shooting/stills".into()), 0xd240, vec![]));
-    assert!(!s.descriptor_unsupported(
-        "usb".into(),
-        Some("shooting/stills".into()),
-        0xd240,
-        vec![]
-    ));
+    for code in [0xd240u16, 0xd209] {
+        assert!(s.descriptor_unsupported("app".into(), None, code, vec![]));
+        assert!(s.descriptor_unsupported(
+            "app".into(),
+            Some("shooting/stills".into()),
+            code,
+            vec![]
+        ));
+        assert!(s.descriptor_unsupported(
+            "app".into(),
+            Some("shooting/video".into()),
+            code,
+            vec![]
+        ));
+        assert!(!s.descriptor_unsupported(
+            "usb".into(),
+            Some("shooting/stills".into()),
+            code,
+            vec![]
+        ));
+        assert!(!s.descriptor_unsupported(
+            "wireless-tether".into(),
+            Some("shooting/stills".into()),
+            code,
+            vec![]
+        ));
+    }
     assert!(!s.descriptor_unsupported(
         "app".into(),
         Some("shooting/stills".into()),

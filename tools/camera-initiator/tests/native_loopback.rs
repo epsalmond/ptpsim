@@ -3622,11 +3622,12 @@ fn replay_steps_from_bundle() -> (Vec<serde_yaml::Value>, usize) {
     (steps, count)
 }
 
-/// #570: over real TCP on the shipped consolidated manifest, the app video
-/// selector moves the simulator into `shooting/video` with live view intact.
-/// The captured `0x9020`/`0x9021` pair replays with bare OK replies, a
-/// stills-only operation is refused in video, and stills works again after
-/// the selector returns. The `0x9027` refusal is the wire-visible
+/// #570 / #605: over real TCP on the shipped consolidated manifest, the app
+/// video selector moves the simulator into `shooting/video` with live view
+/// intact. The captured `0x9020`/`0x9021` pair and `0x9027` replay with OK
+/// replies, stills-only `0x100E` is refused in video (simulator-side refusal;
+/// real fw 2.51 leaves `0x100E` unacknowledged), and stills works again after
+/// the selector returns. The `0x100E` refusal is the wire-visible
 /// discriminator: before #570 the simulator stayed in stills and accepted it.
 #[tokio::test]
 async fn app_video_selector_replays_the_captured_pair_over_tcp() {
@@ -3661,8 +3662,9 @@ async fn app_video_selector_replays_the_captured_pair_over_tcp() {
 
     // Client-side test actions only; the simulator runs the shipped manifest.
     // `keepalive` is unused on the app connection, so it carries the replay.
-    // `autofocusRelease` is re-scoped to video so the client sends the
-    // stills-only 0x9027 while the simulator is in video.
+    // `autofocusRelease` is re-scoped to video to verify 0x9027 is accepted in
+    // shooting/video (#605). `stopLiveView` is unused on app and carries a
+    // single 0x100E(0, 0) probe to verify the stills-only refusal discriminator.
     let command = server.command_addr();
     let event = server.event_addr_opt().expect("app event listener");
     let live_view = server.liveview_addr_opt().expect("app live-view listener");
@@ -3671,6 +3673,7 @@ async fn app_video_selector_replays_the_captured_pair_over_tcp() {
     let (replay_steps, replay_count) = replay_steps_from_bundle();
     let actions = &mut client["connections"]["app"]["actions"];
     assert!(actions.get("keepalive").is_none());
+    assert!(actions.get("stopLiveView").is_none());
     let mut initiator = serde_yaml::Mapping::new();
     initiator.insert("steps".into(), replay_steps.into());
     let mut replay = serde_yaml::Mapping::new();
@@ -3678,6 +3681,21 @@ async fn app_video_selector_replays_the_captured_pair_over_tcp() {
     replay.insert("initiator".into(), initiator.into());
     actions["keepalive"] = replay.into();
     actions["autofocusRelease"]["mode"] = "shooting/video".into();
+    let mut stills_probe_step = serde_yaml::Mapping::new();
+    stills_probe_step.insert("sendOp".into(), "0x100e".into());
+    stills_probe_step.insert(
+        "params".into(),
+        serde_yaml::Value::Sequence(vec![0.into(), 0.into()]),
+    );
+    let mut stills_probe_initiator = serde_yaml::Mapping::new();
+    stills_probe_initiator.insert(
+        "steps".into(),
+        serde_yaml::Value::Sequence(vec![stills_probe_step.into()]),
+    );
+    let mut stills_probe = serde_yaml::Mapping::new();
+    stills_probe.insert("mode".into(), "shooting/video".into());
+    stills_probe.insert("initiator".into(), stills_probe_initiator.into());
+    actions["stopLiveView"] = stills_probe.into();
     let client = serde_yaml::to_string(&client).expect("serialize client manifest");
     let store = ConfigStore::from_tiers(client, Some(data("fuji/fuji.yaml")), Vec::new())
         .expect("load client manifest tiers");
@@ -3758,13 +3776,17 @@ async fn app_video_selector_replays_the_captured_pair_over_tcp() {
         .all(|output| output.payload.is_empty()));
     assert!(replayed.scope.iter().any(|value| value.key == "tx58"));
 
-    let refused = action("autofocusRelease", "shooting/video")
+    action("autofocusRelease", "shooting/video")
         .await
-        .expect_err("app video refuses the stills-only 0x9027");
+        .expect("app video accepts 0x9027 (#605)");
+
+    let refused = action("stopLiveView", "shooting/video")
+        .await
+        .expect_err("app video refuses the stills-only 0x100E");
     let camera_protocol_ffi::PtpExecutorError::StepFailed { detail, .. } = &refused else {
         panic!("expected StepFailed, got {refused:?}");
     };
-    assert_eq!(detail, "operation 0x9027 returned 0x2005");
+    assert_eq!(detail, "operation 0x100e returned 0x2005");
 
     entry(Some("shooting/video"), "shooting/stills")
         .await

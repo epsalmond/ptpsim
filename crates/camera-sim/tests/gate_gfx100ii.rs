@@ -958,6 +958,22 @@ fn app_shutter_speed_ex_descriptor_returns_empty_ok_while_readback_works() {
         other => panic!("expected OK Reply::Data with empty payload, got {other:?}"),
     }
 
+    match e.on_operation(&req(0x1014, 6, vec![0xd209]), None) {
+        Reply::Data { data, response } => {
+            assert_eq!(
+                response.code,
+                ptp_core::codes::resp::OK,
+                "0xd209 GetDevicePropDesc must return OK (0x2001) on app"
+            );
+            assert!(
+                data.is_empty(),
+                "0xd209 GetDevicePropDesc must return a 0-byte payload on app, got {} bytes",
+                data.len()
+            );
+        }
+        other => panic!("expected OK Reply::Data with empty payload, got {other:?}"),
+    }
+
     let shutter_desc = data_of(e.on_operation(&req(0x1014, 3, vec![0x500d]), None));
     let mut shutter_reader = Reader::new(&shutter_desc);
     assert_eq!(
@@ -984,6 +1000,13 @@ fn app_shutter_speed_ex_descriptor_returns_empty_ok_while_readback_works() {
         r.u16().unwrap(),
         0xd240,
         "GetDevicePropDesc(0xd240) remains available on wireless-tether"
+    );
+    let d209_desc = data_of(tether.on_operation(&req(0x1014, 3, vec![0xd209]), None));
+    let mut d209_r = Reader::new(&d209_desc);
+    assert_eq!(
+        d209_r.u16().unwrap(),
+        0xd209,
+        "GetDevicePropDesc(0xd209) remains available on wireless-tether"
     );
 }
 
@@ -1860,7 +1883,7 @@ fn app_video_answers_carried_rows_and_refuses_stills_only_rows() {
     write_d246(&mut e, 10, 1);
     assert_eq!(e.state().active_mode.as_deref(), Some("shooting/video"));
 
-    // Rows carried into video from current behavior, without observation.
+    // Rows observed returning 0x2001 in app shooting/video (docAppFw251, #605).
     let mut tid = 20;
     for (code, params) in [
         (0x9022u16, vec![]),
@@ -1872,27 +1895,54 @@ fn app_video_answers_carried_rows_and_refuses_stills_only_rows() {
         assert_eq!(
             response_code(&e.on_operation(&req(code, tid, params), None)),
             0x2001,
-            "{code:#06x} is carried into app video"
+            "{code:#06x} is accepted in app video"
         );
     }
 
-    // Stills-only rows. The video descriptor snapshot omits 0xD17C, which
-    // 0x9026 writes, so the AF pair stays out of video. The shared 0x100E row
-    // also stays stills-only, so app video refuses it. That refusal is an
-    // unevidenced consequence of the row being shared with wireless-tether,
-    // not an observed camera refusal.
-    for (code, params) in [
-        (0x9026u16, vec![0x0403_0102]),
-        (0x9027, vec![]),
-        (0x100e, vec![0, 0]),
-    ] {
-        tid += 1;
-        assert_eq!(
-            response_code(&e.on_operation(&req(code, tid, params), None)),
-            0x2005,
-            "{code:#06x} is stills-only in app video"
-        );
-    }
+    // AF lock/release (0x9026/0x9027) is accepted and functional in app video:
+    // 0xD209 settles 0 -> 1 after 2 polls and resets 1 -> 0 on 0x9027.
+    tid += 1;
+    assert_eq!(read_u16(&mut e, tid, 0xd209), 0);
+    tid += 1;
+    assert_eq!(
+        response_code(&e.on_operation(&req(0x9026, tid, vec![0x0403_0504]), None)),
+        0x2001,
+        "0x9026 is accepted in app video"
+    );
+    tid += 1;
+    assert_eq!(
+        read_u16(&mut e, tid, 0xd209),
+        0,
+        "first 0xd209 poll is pre-settle in app video"
+    );
+    tid += 1;
+    assert_eq!(
+        read_u16(&mut e, tid, 0xd209),
+        1,
+        "second 0xd209 poll settles to locked (1) in app video"
+    );
+    tid += 1;
+    assert_eq!(
+        response_code(&e.on_operation(&req(0x9027, tid, vec![]), None)),
+        0x2001,
+        "0x9027 is accepted in app video"
+    );
+    tid += 1;
+    assert_eq!(
+        read_u16(&mut e, tid, 0xd209),
+        0,
+        "0x9027 resets 0xd209 back to idle (0) in app video"
+    );
+
+    // The shared 0x100E row stays stills-only so app video refuses it with
+    // 0x2005 in the simulator. On firmware 2.51 hardware (docAppFw251, #605),
+    // 0x100E(0, 0) in video left the command transaction unacknowledged.
+    tid += 1;
+    assert_eq!(
+        response_code(&e.on_operation(&req(0x100e, tid, vec![0, 0]), None)),
+        0x2005,
+        "0x100e is stills-only in app video"
+    );
 }
 
 #[test]
