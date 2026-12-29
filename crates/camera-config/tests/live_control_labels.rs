@@ -60,15 +60,43 @@ fn algorithmic_aperture_decode_matches_all_static_labels_and_covers_unlisted_sto
             (900, "F9.0"),
             (1000, "F10"),
             (1050, "F10.5"),
+            (1200, "F12"),
             (3200, "F32"),
+            (4500, "F45"),
         ] {
             assert_eq!(
                 manifest.decode_property_label(0x5007, raw).as_deref(),
                 Some(expected),
                 "raw {raw}"
             );
+            assert_eq!(
+                manifest.encode_property_raw(0x5007, expected),
+                Some(raw),
+                "label {expected}"
+            );
         }
         assert_eq!(manifest.decode_property_label(0x5007, 0), None);
+        for invalid in ["F0", "F-2.8", "F3.655", "f3.6", "not-an-fnumber"] {
+            assert_eq!(
+                manifest.encode_property_raw(0x5007, invalid),
+                None,
+                "invalid {invalid:?}"
+            );
+        }
+    }
+
+    for (raw_str, label) in static_labels {
+        let raw: i64 = raw_str.parse().expect("numeric f-number raw key");
+        assert_eq!(
+            authored.encode_property_raw(0x5007, label),
+            Some(raw),
+            "authored FNumber encoder must invert static label {label}"
+        );
+        assert_eq!(
+            consolidated.encode_property_raw(0x5007, label),
+            Some(raw),
+            "consolidated FNumber encoder must invert static label {label}"
+        );
     }
 }
 

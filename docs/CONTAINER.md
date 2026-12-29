@@ -10,8 +10,11 @@ read-when: Building, publishing, or running the simulator container, or wiring i
 supports `linux/amd64` and `linux/arm64`; the arm64 binary is cross-compiled,
 not compiled under CPU emulation.
 
-The repository does not designate a registry or publication policy. Image
-publishers should build an exact source revision, preserve its full commit in
+The repository does not designate a registry or publish images. GitHub Actions
+validates the `Dockerfile` with a two-platform dry run in
+[`.github/workflows/oci-image.yml`](../.github/workflows/oci-image.yml) (see
+[CI.md](CI.md)). Downstream automation owns building and publishing images.
+Publishers should build an exact source revision, preserve its full commit in
 the `org.opencontainers.image.revision` label, and give consumers an immutable
 reference such as a digest.
 

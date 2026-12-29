@@ -141,4 +141,5 @@ cargo test --workspace
 
 For doc or public-content edits, run `scripts/lint-docs.sh` and
 `scripts/lint-public.sh`. See [`docs/CI.md`](docs/CI.md) for Actions, `[ALL]`,
-`actionlint`, `.woodpecker/oci-image.yml`, failure diagnosis, and wait helpers.
+`actionlint`, `.github/workflows/oci-image.yml`, failure diagnosis, and wait
+helpers.

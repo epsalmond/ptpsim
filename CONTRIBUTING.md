@@ -62,8 +62,10 @@ when `sccache` is unavailable.
 - Run `cargo fmt --all --check`.
 - Run `cargo clippy --workspace --all-targets`.
 - Run `cargo test --workspace` and make sure it passes.
-- If CI is red, diagnose it with [`docs/CI.md`](docs/CI.md): an `error`
-  status means the pipeline never ran your code.
+- If CI is red, inspect the failing GitHub Actions job with
+  [`docs/CI.md`](docs/CI.md). Container changes run a two-platform dry run in
+  [`.github/workflows/oci-image.yml`](.github/workflows/oci-image.yml);
+  downstream automation owns image publication.
 - Workspace warnings are denied through `.cargo/config.toml`.
 - Keep commits focused. A bug fix doesn't need surrounding cleanup; a one-shot
   doesn't need a helper. Three similar lines is better than a premature
