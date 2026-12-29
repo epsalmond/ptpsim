@@ -47,11 +47,9 @@ Public authored sources used by the specification pass:
   session expansion was not used as a compatibility source; the native oracle
   established that the payload cipher is standard Blowfish.
 
-
-
-output, native context blob, raw cipher schedule, or per-session key belongs in
-this repository. Black-box native-oracle checks may retain only explicit test
-inputs, outputs, and status codes.
+No proprietary binary output, native context blob, raw cipher schedule, or
+per-session key belongs in this repository. Black-box native-oracle checks may
+retain only explicit test inputs, outputs, and status codes.
 
 ## Authentication records
 

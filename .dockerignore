@@ -24,6 +24,5 @@ LICENSE*
 # Integration tests stay in the context because ci-rust cooks all targets.
 
 # CI lives outside the build context
-.woodpecker.yml
 .dockerignore
 Dockerfile

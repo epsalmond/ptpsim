@@ -21,16 +21,23 @@ the simulator. The service sends the current snapshot immediately and then
 pushes later changes. The TUI fetches the manifest action catalog from the
 simulator and also serves:
 
+- `GET /healthz`: JSON status reporting `ok`, `surface`, and loaded `actions`
+  and `plugins` counts.
 - `GET /actions`: the fetched manifest action catalog, byte-for-byte in the
   same JSON shape as the simulator service.
 - `POST /actions/<id>`: proxy a responder-role manifest action after exact
   revision/mode/parameter validation.
 - `GET /operator/actions` and `POST /operator/actions/<id>`: inspect or invoke
   process-local phase and quit controls; these are not camera actions.
-- `GET /state`: last state snapshot received by the TUI.
+- `GET /plugins` and `GET /plugins/{id}`: list loaded plugin summaries or
+  inspect one plugin by id.
+- `GET /state`: last state snapshot received by the TUI, together with plugin
+  summaries and priority-sorted plugin panels.
+- `POST /state`: receive pushed camera state snapshots from the simulator
+  service.
 
 The default visual style is `--theme cyberpunk --glyphs unicode`: black
-operator-console background, client application fixture TUI-inspired ice-cyan text,
+operator-console background, ice-cyan text,
 green/yellow/red state color, reverse-video hotkeys, broken Unicode section
 lines, and compact operator markers. Use `--glyphs ascii` for terminals that
 do not render box drawing or symbols cleanly; `--theme neon` and `--theme mono`

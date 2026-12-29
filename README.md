@@ -11,10 +11,14 @@ testing and development.
 ptpsim is the camera-behavior driver for https://fujikage.io. Anyone can add
 new camera support or fix camera behavior bugs.
 
-[`DESIGN.md`](DESIGN.md) describes the full architecture.
-[`docs/CONTAINER.md`](docs/CONTAINER.md) covers the simulator service and its
-container image. [`docs/REAL_CAMERA_PTPIP.md`](docs/REAL_CAMERA_PTPIP.md)
-covers driving a real camera from the same manifests.
+Browse [`docs/README.md`](docs/README.md) for the full documentation index.
+Key guides: [`DESIGN.md`](DESIGN.md) (architecture),
+[`docs/INTEGRATION.md`](docs/INTEGRATION.md) (FFI and verb grammar),
+[`docs/MANIFEST_SCHEMA.md`](docs/MANIFEST_SCHEMA.md) (manifest schema),
+[`docs/TRANSPORTS.md`](docs/TRANSPORTS.md) (transports and BLE socket),
+[`docs/CONTAINER.md`](docs/CONTAINER.md) (service and container runtime),
+[`docs/REAL_CAMERA_PTPIP.md`](docs/REAL_CAMERA_PTPIP.md) (driving a real
+camera), and [`docs/CI.md`](docs/CI.md) (CI workflows and release assets).
 
 <p>
 <img src="docs/assets/ptpsim-tui.svg" width="800" alt="ptpsim operator TUI running in a terminal: a simulated GFX100 II in live view, with camera state, exposure properties, telemetry, and hotkey controls">
@@ -125,7 +129,9 @@ with a cursor, shutdown, and occurrence-scoped command-channel fault injection
 patches the simulated camera state, lists and runs manifest-backed actions,
 advances a property to its next enumerated value, reads canonical observation
 records with a cursor, reads connection lifecycles, and registers state-change
-callbacks. State overlays and action requests are given inline (`--overlay`,
+callbacks. The service also exposes `GET /state-overlays` (with optional
+`?after=<cursor>`) to export recorded state-overlay history for replay. State
+overlays and action requests are given inline (`--overlay`,
 `--request`) or from a file (`--overlay-file`, `--request-file`). It prints the
 response body and exits 3 when the control server returns a non-2xx status
 (`--help` lists every exit status).
@@ -178,6 +184,12 @@ a `results.json` summary after the run.
 example. `packages/fixtures/startup-state/gfx100ii-memory-card-slot1-empty.yaml`
 starts the GFX100 II in its manifest-declared `memoryCardSlot1Empty` state, in
 which App image import answers `0x2019`.
+
+To emulate BLE discovery, pairing, and Wi-Fi AP handoff without a Bluetooth
+radio, pass both `--ble-bind` and `--ble-scenario` (or `PTPSIM_BLE_BIND` and
+`PTPSIM_BLE_SCENARIO` via `./run`). See
+[`docs/TRANSPORTS.md`](docs/TRANSPORTS.md#4-ble-socket-implemented-opt-in) for
+the loopback protocol and scenario fixtures.
 
 To select live-view JPEGs from a state file, configure fixture directories at
 launch with repeatable `--liveview-fixture ID=DIR` options. The selector is an
@@ -243,7 +255,9 @@ cargo run -p camera-initiator -- \
   entry --to shooting/stills
 ```
 
-It supports `entry`, `action`, and `switch` commands, PCSS wireless-tether
+It supports `entry`, `action`, `switch`, `probe`, `session`,
+[`verify-capabilities`](docs/CAPABILITY_VERIFICATION.md), and
+[`experiment`](docs/CAMERA_EXPERIMENTS.md) commands, PCSS wireless-tether
 discovery, `--then` action chaining, and bounded probe plans. It writes
 traces plus `camera-observation/v1` JSONL bundles.
 The restricted [`usb-inventory` command](docs/USB_INVENTORY.md) retains the
@@ -258,21 +272,24 @@ More: [docs/REAL_CAMERA_PTPIP.md](docs/REAL_CAMERA_PTPIP.md).
 
 ```
 crates/
-  ptp-core              PTP/IP packet codecs, containers, object/property encoders
-  camera-config         manifest schema, validation, queries, bundle->proposal generator
-  camera-media-store    camera SDcard model, object handles, thumbnails
-  camera-sim            generic responder engine + scripting runtime
-  protocol-primitives   concern-organized framing/quirk/establishment primitives
-  camera-protocol-ffi   optional Swift/Ruby FFI boundary
+  ptp-core                PTP/IP packet codecs, containers, object/property encoders
+  camera-config           manifest schema, validation, queries, bundle->proposal generator
+  camera-media-store      camera SDcard model, object handles, thumbnails
+  camera-sim              generic responder engine + scripting runtime
+  protocol-primitives     concern-organized framing/quirk/establishment primitives
+  camera-protocol-ffi     UniFFI bindings (Swift, Kotlin, Python)
 services/
-  camera-sim-service    tokio service: PTP listeners + control HTTP
+  camera-sim-service      tokio service: PTP listeners + control HTTP
 tools/
-  camera-initiator      headless real-camera PTP/IP probe over the shipping engine
-  camera-simctl         CLI over the control API
-  camera-sim-tui        TUI for local app testing
+  camera-initiator        headless real-camera PTP/IP probe over the shipping engine
+  camera-simctl           CLI over the control API
+  camera-sim-tui          TUI for local app testing
+  golden                  golden-packet capture fixtures for codec tests
+  uniffi-bindgen          host-only UniFFI binding generator CLI
 packages/
-  camera-config-data    manifest schema, golden packets, captured camera manifests
-  fixtures              small redistributable media fixtures
+  camera-config-data      manifest schema, golden packets, captured camera manifests
+  camera-protocol-python  Python bindings for camera-protocol-ffi
+  fixtures                small redistributable media fixtures
 ```
 
 ## Build and test
