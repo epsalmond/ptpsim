@@ -378,7 +378,7 @@ async fn run_pcss_auto_establishment_with_framing(
                     Ok(outcome) => return Ok(outcome),
                     Err(first)
                         if first.recovery_eligible
-                            && plan.knock.discovery_targets.retry_discovered_unicast =>
+                            && plan.knock.discovery_targets.recover_endpoint_by_unicast =>
                     {
                         framing.require_recovery_compatibility(&policy, &plan.knock)?;
                         let recovery_progress =
@@ -482,7 +482,7 @@ pub async fn run_pcss_known_address_establishment_observed(
         observer,
     )
     .await?;
-    let permit_recovery = plan.knock.discovery_targets.retry_discovered_unicast;
+    let permit_recovery = plan.knock.discovery_targets.recover_endpoint_by_unicast;
     match establish_endpoint(
         model.clone(),
         connection.clone(),

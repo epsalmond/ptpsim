@@ -700,7 +700,7 @@ connections:
       discoveryTargets:
         default: subnetBroadcast
         supported: [subnetBroadcast, explicitUnicast]
-        retryDiscoveredUnicast: true
+        recoverEndpointByUnicast: true
       retryIntervalMs: 1000
       maxAttempts: 15
       connectTimeoutMs: 5000
