@@ -68,6 +68,7 @@ fn legacy_facts(ble: &FamilyBleBlock) -> BleAdvertFacts {
             ble.advert.manufacturer_company_id.expect("company id"),
             vec![0x02, 0x44, 0x73, 0x2a, 0x80],
         )),
+        local_name: Some("GFX100 II".to_string()),
         ..Default::default()
     }
 }
@@ -81,6 +82,7 @@ fn red_facts(ble: &FamilyBleBlock) -> BleAdvertFacts {
             ble.advert.manufacturer_company_id.expect("company id"),
             vec![0x01, b'A', b'B', b'C', b'D', b'E'],
         )),
+        local_name: Some("GFX100 II".to_string()),
         ..Default::default()
     }
 }

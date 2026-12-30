@@ -1569,7 +1569,7 @@ fn pcss_autofocus_initiator_times_out_while_d209_remains_operating() {
         Some("wireless-tether"),
     )
     .expect_err("D209=1 never satisfies the success/failure predicate");
-    assert_eq!(error.step, "steps[4].awaitUntil");
+    assert_eq!(error.step, "steps[5].awaitUntil");
     assert!(
         error.message.contains("not satisfied polling 0xd209"),
         "{error:?}"

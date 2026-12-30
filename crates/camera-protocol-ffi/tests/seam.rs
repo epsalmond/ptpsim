@@ -3291,7 +3291,7 @@ fn autofocus_actions_cross_the_hand_written_ffi_seam() {
         } if slot == "focusArea"
     ));
     assert!(matches!(
-        &pcss_initiator.steps[4],
+        &pcss_initiator.steps[5],
         EntryStep::AwaitUntil {
             source: FfiAwaitSource::Poll { prop: 0xd209 },
             captures,
@@ -3339,6 +3339,14 @@ fn autofocus_actions_cross_the_hand_written_ffi_seam() {
         .value_rows
         .iter()
         .any(|row| row.raw == 0xa000 && row.label == "instantAf"));
+    assert!(d208
+        .value_rows
+        .iter()
+        .any(|row| row.raw == 0x0200 && row.label == "s1On"));
+    assert!(d208
+        .value_rows
+        .iter()
+        .any(|row| row.raw == 0x0004 && row.label == "s1Off"));
     let d230 = properties
         .iter()
         .find(|property| property.code == 0xd230)

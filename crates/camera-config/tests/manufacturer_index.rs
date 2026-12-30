@@ -544,12 +544,12 @@ fn static_path_refs_substitute_in_signatures() {
     let Signature::BleAdvert(sig) = sig else {
         panic!("expected BLE signature");
     };
-    // The legacy require is all-of [manufacturerData, serviceUuids] with
-    // both template refs resolved to literals.
+    // The legacy require is all-of [manufacturerData, serviceUuids, localName guard]
+    // with template refs resolved to literals.
     let AdvertPredicate::All(children) = &sig.require else {
         panic!("expected all-of predicate, got {:?}", sig.require);
     };
-    assert_eq!(children.len(), 2);
+    assert_eq!(children.len(), 3);
     // "{ble.advert.manufacturerCompanyId}" resolved to 0x04D8 = 1240.
     let AdvertPredicate::ManufacturerData(m) = &children[0] else {
         panic!("expected manufacturerData first, got {:?}", children[0]);
@@ -561,6 +561,10 @@ fn static_path_refs_substitute_in_signatures() {
         panic!("expected serviceUuids second, got {:?}", children[1]);
     };
     assert_eq!(contains, "AF854C2E-B214-458E-97E2-912C4ECF2CB8");
+    let AdvertPredicate::Any(names) = &children[2] else {
+        panic!("expected localName any-guard third, got {:?}", children[2]);
+    };
+    assert_eq!(names.len(), 2);
 }
 
 #[test]

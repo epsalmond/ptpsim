@@ -668,6 +668,59 @@ fn bundled_pcss_autofocus_release_tolerates_d230_cleanup_response() {
     }));
 }
 
+#[test]
+fn bundled_pcss_autofocus_branches_d208_by_focus_mode() {
+    let store = store();
+    for (focus_mode, expected_lock, expected_release) in [
+        (0x0001u16, 0xa000u16, 0x0006u16), // MF -> instantAf / aeOffS1Off
+        (0x8001u16, 0x0200u16, 0x0004u16), // AF-S -> s1On / s1Off
+        (0x8002u16, 0x0200u16, 0x0004u16), // AF-C -> s1On / s1Off
+    ] {
+        let transport = Arc::new(EngineTransport::new(
+            "wireless-tether",
+            PtpFraming::Compressed,
+            PtpFraming::Usb,
+        ));
+        transport
+            .state
+            .lock()
+            .expect("state")
+            .engine
+            .apply_state_overlay(
+                &serde_json::from_value(serde_json::json!({
+                    "props": { "0x500a": focus_mode }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        transport.invoke_pcss_autofocus_responder(Some(2));
+        block_on(execute_initiator_action(
+            store.clone(),
+            pcss_autofocus_request(&store, "autofocusLock", Vec::new()),
+            transport.clone(),
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+        ))
+        .expect("autofocusLock executes");
+        block_on(execute_initiator_action(
+            store.clone(),
+            pcss_autofocus_request(&store, "autofocusRelease", Vec::new()),
+            transport.clone(),
+            Arc::new(Reports::default()),
+            Arc::new(Activities::default()),
+        ))
+        .expect("autofocusRelease executes");
+        assert_eq!(
+            transport.data_writes(0x1016, &[0xd208]),
+            vec![
+                expected_lock.to_le_bytes().to_vec(),
+                expected_release.to_le_bytes().to_vec(),
+            ],
+            "focusMode=0x{focus_mode:04x}"
+        );
+    }
+}
+
 fn engine(connection: &str) -> (Engine, u32) {
     let manifest = CameraManifest::from_yaml(&data("fuji/gfx100ii/gfx100ii.consolidated.yaml"))
         .expect("consolidated manifest loads");

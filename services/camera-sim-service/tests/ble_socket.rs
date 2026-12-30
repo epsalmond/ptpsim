@@ -226,6 +226,7 @@ fn scenario_advert_is_the_first_manifest_signature_match() {
             u16::from_le_bytes([company[0], company[1]]),
             payload.to_vec(),
         )),
+        local_name: advert.local_name.clone(),
         ..Default::default()
     };
     assert_eq!(
@@ -526,7 +527,7 @@ async fn scan_and_connect(client: &mut Client) {
             "peripheral": PERIPHERAL,
             "service_uuids": ["AF854C2E-B214-458E-97E2-912C4ECF2CB8"],
             "manufacturer_data": "d8040244732a80",
-            "local_name": null,
+            "local_name": "GFX100 II",
             "service_data": {},
             "tx_power": null,
         })
@@ -656,6 +657,7 @@ fn legacy_scope(
             u16::from_le_bytes([advert.manufacturer_data[0], advert.manufacturer_data[1]]),
             advert.manufacturer_data[2..].to_vec(),
         )),
+        local_name: advert.local_name.clone(),
         ..Default::default()
     };
     for (_, sig) in &view.signatures {

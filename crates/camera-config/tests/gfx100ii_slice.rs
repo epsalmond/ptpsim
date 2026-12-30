@@ -888,7 +888,7 @@ fn wireless_tether_pcss_autofocus_actions_and_curation_are_exact() {
     assert_eq!(focus_area.name, "focusArea");
     assert_eq!(focus_area.kind, ActionInitiatorParameterKind::String);
     assert!(!focus_area.required);
-    assert_eq!(initiator.steps.len(), 5);
+    assert_eq!(initiator.steps.len(), 6);
 
     assert_eq!(initiator.steps[0].set_prop.as_deref(), Some("0xd395"));
     assert!(matches!(
@@ -896,18 +896,35 @@ fn wireless_tether_pcss_autofocus_actions_and_curation_are_exact() {
         Some(SetPropValue::Runtime(value))
             if value.runtime == "focusArea" && value.if_missing == MissingRuntimeValue::Skip
     ));
-    for (index, prop, value) in [(1, "0xd230", 1), (2, "0xd208", 0xa000)] {
-        assert_eq!(initiator.steps[index].set_prop.as_deref(), Some(prop));
-        assert_eq!(initiator.steps[index].value, Some(value.into()));
-        assert!(!initiator.steps[index].tolerant);
-    }
-    assert_eq!(initiator.steps[3].send_op.as_deref(), Some("0x100e"));
+    assert_eq!(initiator.steps[1].get_prop.as_deref(), Some("0x500a"));
+    assert_eq!(initiator.steps[1].captures.len(), 1);
+    assert_eq!(initiator.steps[1].captures[0].bind, "focusMode");
     assert_eq!(
-        initiator.steps[3].params,
+        initiator.steps[1].captures[0].source,
+        CaptureSource::PropValue
+    );
+    assert_eq!(initiator.steps[2].set_prop.as_deref(), Some("0xd230"));
+    assert_eq!(initiator.steps[2].value, Some(1.into()));
+    assert!(!initiator.steps[2].tolerant);
+    let branch = initiator.steps[3]
+        .if_step
+        .as_ref()
+        .expect("focusMode branch for 0xD208");
+    assert_eq!(branch.slot, "focusMode");
+    assert_eq!(branch.equals, 1);
+    assert_eq!(branch.then_steps.len(), 1);
+    assert_eq!(branch.then_steps[0].set_prop.as_deref(), Some("0xd208"));
+    assert_eq!(branch.then_steps[0].value, Some(0xa000.into()));
+    assert_eq!(branch.else_steps.len(), 1);
+    assert_eq!(branch.else_steps[0].set_prop.as_deref(), Some("0xd208"));
+    assert_eq!(branch.else_steps[0].value, Some(0x0200.into()));
+    assert_eq!(initiator.steps[4].send_op.as_deref(), Some("0x100e"));
+    assert_eq!(
+        initiator.steps[4].params,
         [StepParam::Literal(0), StepParam::Literal(0)]
     );
 
-    let await_step = &initiator.steps[4];
+    let await_step = &initiator.steps[5];
     let await_until = await_step.await_until.as_ref().expect("D209 poll");
     assert!(matches!(
         &await_until.source,
@@ -951,19 +968,34 @@ fn wireless_tether_pcss_autofocus_actions_and_curation_are_exact() {
         .action("wireless-tether", ActionVerb::AutofocusRelease)
         .expect("wireless-tether autofocusRelease action");
     let release_steps = &release.initiator().expect("release initiator").steps;
-    assert_eq!(release_steps.len(), 4);
-    for (index, prop, value, tolerant) in [
-        (0, "0xd230", 1, true),
-        (1, "0xd21c", 0, false),
-        (2, "0xd208", 6, false),
-    ] {
+    assert_eq!(release_steps.len(), 5);
+    assert_eq!(release_steps[0].get_prop.as_deref(), Some("0x500a"));
+    assert_eq!(release_steps[0].captures.len(), 1);
+    assert_eq!(release_steps[0].captures[0].bind, "focusMode");
+    for (index, prop, value, tolerant) in [(1, "0xd230", 1, true), (2, "0xd21c", 0, false)] {
         assert_eq!(release_steps[index].set_prop.as_deref(), Some(prop));
         assert_eq!(release_steps[index].value, Some(value.into()));
         assert_eq!(release_steps[index].tolerant, tolerant);
     }
-    assert_eq!(release_steps[3].send_op.as_deref(), Some("0x100e"));
+    let release_branch = release_steps[3]
+        .if_step
+        .as_ref()
+        .expect("focusMode branch for 0xD208 release");
+    assert_eq!(release_branch.slot, "focusMode");
+    assert_eq!(release_branch.equals, 1);
     assert_eq!(
-        release_steps[3].params,
+        release_branch.then_steps[0].set_prop.as_deref(),
+        Some("0xd208")
+    );
+    assert_eq!(release_branch.then_steps[0].value, Some(6.into()));
+    assert_eq!(
+        release_branch.else_steps[0].set_prop.as_deref(),
+        Some("0xd208")
+    );
+    assert_eq!(release_branch.else_steps[0].value, Some(4.into()));
+    assert_eq!(release_steps[4].send_op.as_deref(), Some("0x100e"));
+    assert_eq!(
+        release_steps[4].params,
         [StepParam::Literal(0), StepParam::Literal(0)]
     );
     let release_responder = release.responder.as_ref().expect("release responder");
@@ -1018,10 +1050,12 @@ fn wireless_tether_pcss_autofocus_actions_and_curation_are_exact() {
             .map(|row| (row.raw, row.label.as_str()))
             .collect::<Vec<_>>(),
         [
-            (0xa000, "instantAf"),
+            (4, "s1Off"),
             (6, "aeOffS1Off"),
-            (0x0804, "movieRecordStart"),
             (0x0080, "movieRecordStop"),
+            (0x0200, "s1On"),
+            (0x0804, "movieRecordStart"),
+            (0xa000, "instantAf"),
         ]
     );
     let d230 = &m.properties["0xd230"];

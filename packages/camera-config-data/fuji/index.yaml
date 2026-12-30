@@ -961,7 +961,9 @@ models:
       bleLegacyAdvert:
         kind: bleAdvert
         # Pairing-mode legacy advert: Fuji company ID in mfg-data plus
-        # SERVICE_FF_FILE_TRANSFER. Mfg-data payload (post-company-id,
+        # SERVICE_FF_FILE_TRANSFER and a GFX100 II localName guard (#314,
+        # gfx100ii/evidence/FW251_SITTING_20261229.md). Non-GFX100 II legacy
+        # bodies fall through to fuji-generic. Mfg-data payload (post-company-id,
         # §11.14) is 5 bytes = type byte 0x02 + 4-byte LE pairing key.
         require:
           all:
@@ -970,6 +972,9 @@ models:
                 minLength: 5
                 assertByte: { index: 0, equals: 0x02 }
             - serviceUuids: { contains: "{ble.advert.serviceUuids.fileTransfer}" }
+            - any:
+                - localName: { contains: "GFX100 II" }
+                - localName: { contains: "GFX100II" }
         capture:
           - { source: manufacturerData, at: 1, length: 4, encoding: bytes-le, name: pairingKeyBytes }
         scope:
@@ -979,14 +984,19 @@ models:
       bleRedAdvert:
         kind: bleAdvert
         # Detector: Fuji company ID + 6-byte mfg-data payload with type byte
-        # 0x01. Absence of the legacy service UUID is implicit — the legacy
-        # signature above is tried first (file-declaration order, §11.7) and
-        # would have matched if the service UUID were present.
+        # 0x01 and a GFX100 II localName guard (#314; live pairing capture in
+        # gfx100ii/evidence/FW251_SITTING_20261229.md carries Complete Local
+        # Name "GFX100 II" in SCAN_RSP). Non-GFX100 II or nameless passive RED
+        # adverts fall through to fuji-generic's bleRedPairingAdvert.
         require:
-          manufacturerData:
-            companyId: "{ble.advert.manufacturerCompanyId}"
-            length: 6
-            assertByte: { index: 0, equals: 0x01 }
+          all:
+            - manufacturerData:
+                companyId: "{ble.advert.manufacturerCompanyId}"
+                length: 6
+                assertByte: { index: 0, equals: 0x01 }
+            - any:
+                - localName: { contains: "GFX100 II" }
+                - localName: { contains: "GFX100II" }
         capture:
           # Kept in pairingKeyBytes for persisted-scope compatibility; RED
           # pairing and reconnect authenticate via deviceIdentificationNumber
