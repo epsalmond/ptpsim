@@ -988,6 +988,71 @@ class TestReviewRegressions(unittest.TestCase):
         with self.assertRaises(ValueError):
             kit.normalize_hex_code("42")
 
+    def test_10_usb_cli_and_trace_channels(self) -> None:
+        parser = kit.build_arg_parser()
+        args = parser.parse_args(
+            [
+                "capture-matrix",
+                "--connection",
+                "usb",
+                "--manufacturer-index",
+                "idx.yaml",
+                "--model",
+                "custom-body",
+                "--usb-bus",
+                "002",
+                "--usb-address",
+                "21",
+                "--output-dir",
+                "/tmp/out",
+                "--spec",
+                "spec.yaml",
+            ]
+        )
+        self.assertEqual(args.connection, "usb")
+        self.assertEqual(args.manufacturer_index, "idx.yaml")
+        self.assertEqual(args.model, "custom-body")
+        self.assertEqual(args.usb_bus, "002")
+        self.assertEqual(args.usb_address, 21)
+
+        # Ensure capture-matrix forEach step omits unsupported timeoutMs field
+        base = {
+            "schema": "camera-config/v1",
+            "camera": {"manufacturer": "TEST", "model": "BODY", "firmware": "1.0"},
+            "connections": {"usb": {"kind": "usb", "actions": {"shutter": {"mode": "", "initiator": {"steps": []}}}}},
+        }
+        manifest, _, _ = kit.build_capture_trial_manifest_and_plan(
+            base,
+            {"name": "t1", "fetch_object": True},
+            connection="usb",
+        )
+        drain_steps = manifest["connections"]["usb"]["actions"]["completeObjectTransfer"]["initiator"]["steps"]
+        loop_body = drain_steps[1]["loop"]["forEach"]["body"]
+        get_object_steps = [s for s in loop_body if s.get("sendOp") == "0x1009"]
+        self.assertEqual(len(get_object_steps), 1)
+        self.assertEqual(get_object_steps[0].get("timeoutMs"), 60000)
+
+        # Ensure parse_compressed_trace reassembles split USB bulk-in containers and coalesced frames
+        # even when camera-initiator emits integer frameIds on every wire record.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            trace_path = Path(tmpdir) / "usb.jsonl"
+            req = struct.pack("<IHHII", 16, 1, 0x1009, 7, 0x00000001)
+            payload = bytes(range(200))
+            data_container = struct.pack("<IHHI", 12 + len(payload), 2, 0x1009, 7) + payload
+            resp_container = struct.pack("<IHHI", 12, 3, 0x2001, 7)
+            records = [
+                {"kind": "wire", "channel": "usb-bulk-out", "direction": "tx", "frameId": 1, "elapsedMs": 10, "hex": req.hex()},
+                {"kind": "wire", "channel": "usb-bulk-in", "direction": "rx", "frameId": 2, "elapsedMs": 15, "hex": data_container[:64].hex()},
+                {"kind": "wire", "channel": "usb-bulk-in", "direction": "rx", "frameId": 3, "elapsedMs": 22, "hex": (data_container[64:] + resp_container).hex()},
+            ]
+            trace_path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+            txns = kit.parse_compressed_trace(trace_path)
+            self.assertEqual(len(txns), 1)
+            self.assertEqual(txns[0]["op"], 0x1009)
+            self.assertEqual(txns[0]["rx_data"], payload)
+            self.assertEqual(txns[0]["resp_code"], 0x2001)
+            self.assertEqual(txns[0]["dt_ms"], 12)
+
 
 if __name__ == "__main__":
     unittest.main()

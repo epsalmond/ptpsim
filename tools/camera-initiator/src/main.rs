@@ -189,12 +189,15 @@ async fn main() -> Result<()> {
     if matches!(cli.command, Command::UsbInventory { .. }) {
         return run_cli_usb_inventory(&cli).await;
     }
-    if cli.usb_bus.is_some()
+    let has_usb_cli = cli.usb_bus.is_some()
         || cli.usb_address.is_some()
         || cli.manufacturer_index.is_some()
-        || cli.model.is_some()
-    {
-        bail!("USB selection and manufacturer-index options require usb-inventory")
+        || cli.model.is_some();
+    if has_usb_cli {
+        if matches!(cli.command, Command::Session { .. }) {
+            return run_cli_usb_session(&cli).await;
+        }
+        bail!("USB selection and manufacturer-index options require usb-inventory or session")
     }
     let store = load_store(&cli)?;
     let params = RuntimeParams::parse(&cli.params)?;
@@ -485,6 +488,127 @@ async fn run_cli_usb_inventory(cli: &Cli) -> Result<()> {
     )?;
     let result = run_usb_inventory(plan, store, transport, Arc::clone(&trace), output_dir).await;
     match result {
+        Ok(report) => {
+            trace.outcome("succeeded", serde_json::to_value(report)?)?;
+            Ok(())
+        }
+        Err(error) => {
+            let error = normalize_cli_error(error);
+            let mut detail = serde_json::Map::new();
+            detail.insert("error".into(), Value::String(format!("{error:#}")));
+            if let Some(failure) = StepFailure::from_anyhow(&error) {
+                detail.insert(
+                    "failure".into(),
+                    serde_json::to_value(failure).expect("step failure serializes"),
+                );
+            }
+            let _ = trace.outcome("failed", Value::Object(detail));
+            Err(error)
+        }
+    }
+}
+
+async fn run_cli_usb_session(cli: &Cli) -> Result<()> {
+    use camera_initiator::usb::{
+        load_usb_session_store, select_usb_interface, validate_usb_artifact_paths, NativeUsbIo,
+        UsbInventoryIo, UsbSessionLifecycle, UsbSessionPlan, UsbSessionTransport,
+    };
+    let Command::Session {
+        plan: _,
+        output_dir,
+    } = &cli.command
+    else {
+        unreachable!("run_cli_usb_session called for non-session command")
+    };
+    if cli.camera.is_some() || cli.interface.is_some() {
+        bail!("USB session does not accept --camera or --interface network selectors")
+    }
+    if cli.connect_timeout_ms == 0 {
+        bail!("USB transfer timeout must be positive")
+    }
+    let index = cli
+        .manufacturer_index
+        .as_deref()
+        .context("USB session requires --manufacturer-index")?;
+    let model = cli
+        .model
+        .as_deref()
+        .context("USB session requires --model")?;
+    let bus = cli
+        .usb_bus
+        .as_deref()
+        .context("USB session requires --usb-bus")?;
+    let address = cli
+        .usb_address
+        .context("USB session requires --usb-address")?;
+    let manifest = cli
+        .manifest
+        .as_deref()
+        .context("USB session requires --manifest")?;
+    let store = load_usb_session_store(
+        manifest,
+        index,
+        model,
+        cli.manufacturer.as_deref(),
+        &cli.overlay,
+    )?;
+    let params = RuntimeParams::parse(&cli.params)?;
+    let prepared = prepare_cli_session(cli, &store)?.context("session plan was not prepared")?;
+    let usb_plan = UsbSessionPlan::prepare(&store, model, &cli.connection, cli.max_frame_bytes)?;
+    let mut inputs = vec![manifest.to_path_buf(), index.to_path_buf()];
+    inputs.extend(cli.manufacturer.iter().cloned());
+    inputs.extend(cli.overlay.iter().cloned());
+    validate_usb_artifact_paths(&inputs, output_dir, &cli.trace, &cli.observation)?;
+    let timeout = Duration::from_millis(cli.connect_timeout_ms);
+    let io = tokio::time::timeout(timeout, NativeUsbIo::open_selected(bus, address))
+        .await
+        .context("USB device selection and open timed out")??;
+    // Descriptor selection precedes artifact creation and interface claiming.
+    select_usb_interface(io.descriptors(), usb_plan.interface_triple())?;
+    let trace = Arc::new(
+        TraceWriter::with_observations(
+            cli.trace_format,
+            trace_output(&cli.trace)?,
+            initiator_observation_recorder(cli, &store)?,
+            cli.connection.clone(),
+            "session".into(),
+        )
+        .with_ptp_transport(camera_config::PtpTransport::Usb),
+    );
+    let transport = UsbSessionTransport::new(
+        Box::new(io),
+        &usb_plan,
+        timeout,
+        cli.max_frame_bytes,
+        Arc::clone(&trace),
+    )?;
+    let lifecycle = UsbSessionLifecycle::new(
+        Arc::clone(&store),
+        usb_plan,
+        Arc::clone(&transport),
+        Arc::clone(&trace),
+    );
+    let report = run_session_plan(
+        &prepared,
+        Arc::clone(&store),
+        lifecycle,
+        Arc::clone(&trace),
+        SessionRunOptions {
+            output_dir: output_dir.clone(),
+            run_id: cli.run_id.clone(),
+            connection: cli.connection.clone(),
+            trace_path: cli.trace.clone(),
+            observation_path: cli.observation.clone(),
+            runtime_params: params.numeric_values(),
+            handoff_timeout: Duration::from_millis(cli.handoff_timeout_ms),
+        },
+    )
+    .await;
+    // Safety net: release the interface even if run_session_plan returned early
+    // before invoking close_session_if_open(). Cleanup is idempotent and any
+    // cleanup warning during a succeeded run is already captured in session-report.json.
+    let _ = transport.cleanup().await;
+    match report {
         Ok(report) => {
             trace.outcome("succeeded", serde_json::to_value(report)?)?;
             Ok(())
@@ -1081,7 +1205,12 @@ fn load_store(cli: &Cli) -> Result<Arc<ConfigStore>> {
 
 fn initiator_observation_recorder(cli: &Cli, store: &ConfigStore) -> Result<ObservationRecorder> {
     let identity = store.camera_identity();
-    let is_usb = matches!(cli.command, Command::UsbInventory { .. });
+    let is_usb_session = matches!(cli.command, Command::Session { .. })
+        && (cli.usb_bus.is_some()
+            || cli.usb_address.is_some()
+            || cli.manufacturer_index.is_some()
+            || cli.model.is_some());
+    let is_usb = matches!(cli.command, Command::UsbInventory { .. }) || is_usb_session;
     let firmware = if is_usb || matches!(cli.command, Command::VerifyCapabilities { .. }) {
         "unknown".into()
     } else {
