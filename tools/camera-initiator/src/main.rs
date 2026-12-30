@@ -510,12 +510,22 @@ async fn run_cli_usb_inventory(cli: &Cli) -> Result<()> {
 
 async fn run_cli_usb_session(cli: &Cli) -> Result<()> {
     use camera_initiator::usb::{
-        load_usb_session_store, NativeUsbIo, UsbSessionLifecycle, UsbSessionPlan,
-        UsbSessionTransport,
+        load_usb_session_store, select_usb_interface, validate_usb_artifact_paths, NativeUsbIo,
+        UsbInventoryIo, UsbSessionLifecycle, UsbSessionPlan, UsbSessionTransport,
     };
-    let Command::Session { plan: _, output_dir } = &cli.command else {
+    let Command::Session {
+        plan: _,
+        output_dir,
+    } = &cli.command
+    else {
         unreachable!("run_cli_usb_session called for non-session command")
     };
+    if cli.camera.is_some() || cli.interface.is_some() {
+        bail!("USB session does not accept --camera or --interface network selectors")
+    }
+    if cli.connect_timeout_ms == 0 {
+        bail!("USB transfer timeout must be positive")
+    }
     let index = cli
         .manufacturer_index
         .as_deref()
@@ -543,10 +553,18 @@ async fn run_cli_usb_session(cli: &Cli) -> Result<()> {
         &cli.overlay,
     )?;
     let params = RuntimeParams::parse(&cli.params)?;
-    let prepared = prepare_cli_session(cli, &store)?
-        .context("session plan was not prepared")?;
+    let prepared = prepare_cli_session(cli, &store)?.context("session plan was not prepared")?;
     let usb_plan = UsbSessionPlan::prepare(&store, model, &cli.connection, cli.max_frame_bytes)?;
-    let io = NativeUsbIo::open_selected(bus, address).await?;
+    let mut inputs = vec![manifest.to_path_buf(), index.to_path_buf()];
+    inputs.extend(cli.manufacturer.iter().cloned());
+    inputs.extend(cli.overlay.iter().cloned());
+    validate_usb_artifact_paths(&inputs, output_dir, &cli.trace, &cli.observation)?;
+    let timeout = Duration::from_millis(cli.connect_timeout_ms);
+    let io = tokio::time::timeout(timeout, NativeUsbIo::open_selected(bus, address))
+        .await
+        .context("USB device selection and open timed out")??;
+    // Descriptor selection precedes artifact creation and interface claiming.
+    select_usb_interface(io.descriptors(), usb_plan.interface_triple())?;
     let trace = Arc::new(
         TraceWriter::with_observations(
             cli.trace_format,
@@ -560,7 +578,7 @@ async fn run_cli_usb_session(cli: &Cli) -> Result<()> {
     let transport = UsbSessionTransport::new(
         Box::new(io),
         &usb_plan,
-        Duration::from_millis(cli.connect_timeout_ms),
+        timeout,
         cli.max_frame_bytes,
         Arc::clone(&trace),
     )?;
@@ -586,15 +604,10 @@ async fn run_cli_usb_session(cli: &Cli) -> Result<()> {
         },
     )
     .await;
-    let cleanup = transport.cleanup().await;
-    let report = match (report, cleanup) {
-        (Ok(report), Ok(())) => Ok(report),
-        (Ok(_), Err(cleanup_err)) => Err(cleanup_err.context("USB session cleanup failed")),
-        (Err(primary), Ok(())) => Err(primary),
-        (Err(primary), Err(cleanup_err)) => {
-            Err(primary.context(format!("USB session cleanup also failed: {cleanup_err:#}")))
-        }
-    };
+    // Safety net: release the interface even if run_session_plan returned early
+    // before invoking close_session_if_open(). Cleanup is idempotent and any
+    // cleanup warning during a succeeded run is already captured in session-report.json.
+    let _ = transport.cleanup().await;
     match report {
         Ok(report) => {
             trace.outcome("succeeded", serde_json::to_value(report)?)?;

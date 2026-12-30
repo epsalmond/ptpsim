@@ -846,7 +846,7 @@ def parse_compressed_trace(trace_path: str | Path) -> list[dict[str, Any]]:
     usb_rx_start_ms: Any = None
     usb_rx_end_ms: Any = None
 
-    def _flush_usb_rx_frames() -> None:
+    def _flush_usb_rx_frames(current_elapsed: Any) -> None:
         nonlocal usb_rx_start_ms
         while len(usb_rx_buf) >= 4:
             declared = struct.unpack_from("<I", usb_rx_buf, 0)[0]
@@ -870,8 +870,9 @@ def parse_compressed_trace(trace_path: str | Path) -> list[dict[str, Any]]:
                     },
                 )
             )
-            if not usb_rx_buf:
-                usb_rx_start_ms = None
+            # Any subsequent coalesced container in the same transfer starts at
+            # this transfer's timestamp rather than inheriting an earlier chunk.
+            usb_rx_start_ms = current_elapsed if usb_rx_buf else None
 
     with path.open("r", encoding="utf-8") as fh:
         for line_no, raw_line in enumerate(fh, start=1):
@@ -891,7 +892,7 @@ def parse_compressed_trace(trace_path: str | Path) -> list[dict[str, Any]]:
             elapsed = rec.get("elapsedMs")
             frame_id = rec.get("frameId")
 
-            if kind == "wire" and channel == "usb-bulk-in" and frame_id is None and int(rec.get("offset", 0)) == 0:
+            if kind == "wire" and channel == "usb-bulk-in" and int(rec.get("offset", 0)) == 0:
                 raw_bytes = bytes.fromhex(rec.get("hex", ""))
                 if not raw_bytes:
                     continue
@@ -899,7 +900,7 @@ def parse_compressed_trace(trace_path: str | Path) -> list[dict[str, Any]]:
                     usb_rx_start_ms = elapsed
                 usb_rx_end_ms = elapsed
                 usb_rx_buf.extend(raw_bytes)
-                _flush_usb_rx_frames()
+                _flush_usb_rx_frames(elapsed)
                 continue
 
             if kind == "wireStart":
@@ -2263,6 +2264,7 @@ def build_capture_trial_manifest_and_plan(
             {
                 "sendOp": "0x1009",
                 "params": [{"runtime": "handle"}],
+                "timeoutMs": 60000,
                 "tolerant": True,
             }
         )
@@ -2496,6 +2498,7 @@ def cmd_capture_matrix(args: argparse.Namespace) -> int:
                     interface=args.interface,
                     run_id=f"{args.run_id}-{tname}-restore",
                     max_frame_bytes=args.max_frame_bytes,
+                    **_usb_kwargs(args),
                 )
 
         if rc != 0 or trace_path is None or not trace_path.is_file():

@@ -214,8 +214,7 @@ fn make_trace(dir: &Path) -> (Arc<TraceWriter>, ObservationRecorder) {
         },
         epistemic: direct_epistemic(),
     };
-    let recorder =
-        ObservationRecorder::open(Some(dir.join("observation.jsonl")), header).unwrap();
+    let recorder = ObservationRecorder::open(Some(dir.join("observation.jsonl")), header).unwrap();
     (
         Arc::new(
             TraceWriter::with_observations(
@@ -316,15 +315,15 @@ async fn usb_session_runs_data_out_streaming_zlp_and_clean_close() {
 
     let script = Arc::new(Mutex::new(Script {
         reads: VecDeque::from([
-            response(0x2001, 0),            // OpenSession OK
-            devinfo_coalesced,              // Coalesced GetDeviceInfo Data + OK
-            response(0x2001, 2),            // SetDevicePropValue(0xd018) OK
-            vec![],                         // ZLP skipped cleanly
-            object_data[..1024].to_vec(),   // Chunk 1
-            vec![],                         // ZLP skipped cleanly
-            object_data[1024..].to_vec(),   // Chunk 2
-            response(0x2001, 3),            // GetObject OK
-            response(0x2001, 4),            // CloseSession OK
+            response(0x2001, 0),          // OpenSession OK
+            devinfo_coalesced,            // Coalesced GetDeviceInfo Data + OK
+            response(0x2001, 2),          // SetDevicePropValue(0xd018) OK
+            vec![],                       // ZLP skipped cleanly
+            object_data[..1024].to_vec(), // Chunk 1
+            vec![],                       // ZLP skipped cleanly
+            object_data[1024..].to_vec(), // Chunk 2
+            response(0x2001, 3),          // GetObject OK
+            response(0x2001, 4),          // CloseSession OK
         ]),
         ..Script::default()
     }));
@@ -395,9 +394,71 @@ steps:
 
     let retained = std::fs::read_to_string(temp.path().join("observation.jsonl")).unwrap();
     camera_config::validate_bundles(&[&retained]).unwrap();
+    assert!(retained.contains("\"interfaceType\":\"usb\""));
+}
+
+#[tokio::test]
+async fn usb_session_streaming_receive_bytes_and_invalidation() {
+    use camera_protocol_ffi::{PtpExecutorTransport, PtpStreamingTransport, UsbExecutorTransport};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (trace, _recorder) = make_trace(temp.path());
+    let store = session_store();
+    let usb_plan = UsbSessionPlan::prepare(&store, "tu1", "usb", 1024 * 1024).unwrap();
+
+    let script = Arc::new(Mutex::new(Script {
+        reads: VecDeque::from([response(0x2001, 0), vec![], b"hello-world".to_vec()]),
+        ..Script::default()
+    }));
+
+    let transport = UsbSessionTransport::new(
+        Box::new(ScriptedUsbIo {
+            script: Arc::clone(&script),
+            descriptors: descriptors(),
+        }),
+        &usb_plan,
+        Duration::from_secs(2),
+        1024 * 1024,
+        Arc::clone(&trace),
+    )
+    .unwrap();
+
+    transport.claim_interface(6, 1, 1).await.unwrap();
+    transport
+        .bulk_out(
+            protocol_primitives::usb_ptp::encode(&PtpIpPacket::OperationRequest(
+                ptp_core::OperationRequest {
+                    data_phase_info: 1,
+                    code: 0x1002,
+                    transaction_id: 0,
+                    params: vec![1],
+                },
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = transport.bulk_in(512).await.unwrap();
+
+    // Streaming read skips ZLP and returns raw bytes.
+    let bytes = transport.receive_command_bytes(64).await.unwrap();
+    assert_eq!(bytes, b"hello-world");
+
+    // Lock-free poisoning immediately rejects subsequent operations and skips CloseSession.
+    transport.invalidate_command_session("injected fault".into());
+    assert!(transport.receive_command_bytes(64).await.is_err());
+    assert!(transport.next_command_frame().await.is_err());
     assert!(
-        retained.contains("\"type\":\"usb\"") || retained.contains("\"interfaceType\":\"usb\"")
+        PtpExecutorTransport::send_command_frame(&*transport, vec![0; 12])
+            .await
+            .is_err()
     );
+    assert!(transport.bulk_out(vec![0; 12]).await.is_err());
+    transport.cleanup().await.unwrap();
+
+    let calls = script.lock().unwrap().calls.clone();
+    assert!(!calls.iter().any(|c| c.starts_with("cmd:1003:")));
+    assert_eq!(calls.last().unwrap(), "release");
 }
 
 #[tokio::test]

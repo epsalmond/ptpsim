@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,8 +13,8 @@ use camera_protocol_ffi::{
     run_initiator_action, run_usb_establishment, ActionInvocationRequest, ActionVerb, ConfigStore,
     ConnectionActivityEvent, ConnectionActivityObserver, EntryStep, EstablishmentPlan,
     FfiSessionOwnership, Platform, PtpExecutorTransport, PtpFraming, PtpSessionOpenResult,
-    PtpTransportError, SocketRole, Step, StepObserver, StepReport, StepValue, UsbExecutorTransport,
-    UsbTransportError,
+    PtpStreamingTransport, PtpTransportError, SocketRole, Step, StepObserver, StepReport,
+    StepValue, UsbExecutorTransport, UsbTransportError,
 };
 use nusb::transfer::{Buffer, Bulk, In, Out};
 use ptp_core::{DeviceInfo, OperationRequest, PtpIpPacket};
@@ -24,7 +25,6 @@ use tokio::sync::Mutex;
 use crate::idle::{IdleEnd, IdleObservation};
 use crate::session::SessionLifecycle;
 use crate::{prepare_action_request, TraceWriter};
-use camera_protocol_ffi::PtpStreamingTransport;
 
 const TRANSFER_LIMIT: usize = 64 * 1024;
 const HEADER_LENGTH: usize = 12;
@@ -403,13 +403,13 @@ impl UsbInventoryPlan {
     }
 }
 
-/// Load the index registry while retaining the explicit body/model selection.
-pub fn load_usb_store(
+fn load_usb_store_inner(
     manifest: &Path,
     index: &Path,
     model: &str,
     manufacturer: Option<&Path>,
     overlays: &[PathBuf],
+    require_canonical_match: bool,
 ) -> Result<Arc<ConfigStore>> {
     let index_yaml = std::fs::read_to_string(index).context("read manufacturer index")?;
     let refs = camera_protocol_ffi::index_model_refs(index_yaml.clone())?;
@@ -420,8 +420,9 @@ pub fn load_usb_store(
         .iter()
         .find(|entry| entry.id == model)
         .context("model is absent from manufacturer index")?;
-    if std::fs::canonicalize(root.join(&selected.manifest_path))?
-        != std::fs::canonicalize(manifest)?
+    if require_canonical_match
+        && std::fs::canonicalize(root.join(&selected.manifest_path))?
+            != std::fs::canonicalize(manifest)?
     {
         bail!("--manifest does not match the selected manufacturer-index model")
     }
@@ -431,58 +432,7 @@ pub fn load_usb_store(
         .collect::<std::io::Result<Vec<_>>>()?;
     let mut bodies = Vec::new();
     for entry in refs {
-        let mut body = std::fs::read_to_string(root.join(entry.manifest_path))?;
-        if entry.id == model && !overlay_yaml.is_empty() {
-            let overlay_refs = overlay_yaml.iter().map(String::as_str).collect::<Vec<_>>();
-            body = serde_yaml::to_string(&camera_config::CameraManifest::from_tiers(
-                &body,
-                &overlay_refs,
-            )?)?;
-        }
-        bodies.push(camera_protocol_ffi::KeyValue {
-            key: entry.id,
-            value: body,
-        });
-    }
-    let store = if let Some(manufacturer) = manufacturer {
-        ConfigStore::from_manufacturer_index_with_defaults(
-            index_yaml,
-            std::fs::read_to_string(manufacturer)?,
-            bodies,
-        )?
-    } else {
-        ConfigStore::from_manufacturer_index(index_yaml, bodies)?
-    };
-    store
-        .model_store(model.into())
-        .context("selected USB model store is unavailable")
-}
-
-/// Load a USB model store using an explicit caller-provided body manifest path
-/// (which may be a probe or custom mapping manifest outside the index tree)
-/// alongside the manufacturer index's family establishment contract.
-pub fn load_usb_session_store(
-    manifest: &Path,
-    index: &Path,
-    model: &str,
-    manufacturer: Option<&Path>,
-    overlays: &[PathBuf],
-) -> Result<Arc<ConfigStore>> {
-    let index_yaml = std::fs::read_to_string(index).context("read manufacturer index")?;
-    let refs = camera_protocol_ffi::index_model_refs(index_yaml.clone())?;
-    let root = index
-        .parent()
-        .context("manufacturer index has no parent directory")?;
-    if !refs.iter().any(|entry| entry.id == model) {
-        bail!("model is absent from manufacturer index")
-    }
-    let overlay_yaml = overlays
-        .iter()
-        .map(std::fs::read_to_string)
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let mut bodies = Vec::new();
-    for entry in refs {
-        let mut body = if entry.id == model {
+        let mut body = if entry.id == model && !require_canonical_match {
             std::fs::read_to_string(manifest)
                 .with_context(|| format!("read USB session manifest {}", manifest.display()))?
         } else {
@@ -512,6 +462,30 @@ pub fn load_usb_session_store(
     store
         .model_store(model.into())
         .context("selected USB model store is unavailable")
+}
+
+/// Load the index registry while retaining the explicit body/model selection.
+pub fn load_usb_store(
+    manifest: &Path,
+    index: &Path,
+    model: &str,
+    manufacturer: Option<&Path>,
+    overlays: &[PathBuf],
+) -> Result<Arc<ConfigStore>> {
+    load_usb_store_inner(manifest, index, model, manufacturer, overlays, true)
+}
+
+/// Load a USB model store using an explicit caller-provided body manifest path
+/// (which may be a probe or custom mapping manifest outside the index tree)
+/// alongside the manufacturer index's family establishment contract.
+pub fn load_usb_session_store(
+    manifest: &Path,
+    index: &Path,
+    model: &str,
+    manufacturer: Option<&Path>,
+    overlays: &[PathBuf],
+) -> Result<Arc<ConfigStore>> {
+    load_usb_store_inner(manifest, index, model, manufacturer, overlays, false)
 }
 
 /// Prepared manifest-driven plan for a general raw USB PTP session.
@@ -592,7 +566,6 @@ struct UsbSessionState {
     claimed: bool,
     session_open: bool,
     released: bool,
-    poisoned: bool,
     next_transaction: u32,
     pending_open_tid: Option<u32>,
     partial: Vec<u8>,
@@ -609,6 +582,8 @@ pub struct UsbSessionTransport {
     timeout: Duration,
     max_bytes: usize,
     trace: Arc<TraceWriter>,
+    poisoned: AtomicBool,
+    cleanup_lock: Mutex<()>,
     state: Mutex<UsbSessionState>,
 }
 
@@ -634,11 +609,12 @@ impl UsbSessionTransport {
             timeout,
             max_bytes,
             trace,
+            poisoned: AtomicBool::new(false),
+            cleanup_lock: Mutex::new(()),
             state: Mutex::new(UsbSessionState {
                 claimed: false,
                 session_open: false,
                 released: false,
-                poisoned: false,
                 next_transaction: 1,
                 pending_open_tid: None,
                 partial: Vec::new(),
@@ -648,13 +624,31 @@ impl UsbSessionTransport {
         }))
     }
 
+    fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::SeqCst)
+    }
+
+    fn mark_poisoned(&self) {
+        self.poisoned.store(true, Ordering::SeqCst);
+    }
+
     async fn write_bulk_out(&self, bytes: &[u8]) -> Result<()> {
         let mut io = self.io.lock().await;
         for chunk in bytes.chunks(TRANSFER_LIMIT) {
-            let count = tokio::time::timeout(self.timeout, io.write(self.selection.bulk_out, chunk))
-                .await
-                .context("USB bulk OUT timed out")??;
+            let result =
+                tokio::time::timeout(self.timeout, io.write(self.selection.bulk_out, chunk))
+                    .await
+                    .context("USB bulk OUT timed out")
+                    .and_then(|res| res);
+            let count = match result {
+                Ok(count) => count,
+                Err(error) => {
+                    self.mark_poisoned();
+                    return Err(error);
+                }
+            };
             if count != chunk.len() {
+                self.mark_poisoned();
                 bail!("USB bulk OUT was short ({count}/{})", chunk.len())
             }
         }
@@ -666,10 +660,19 @@ impl UsbSessionTransport {
     async fn read_bulk_in_once(&self, max_length: usize) -> Result<Vec<u8>> {
         let bound = max_length.clamp(1, TRANSFER_LIMIT);
         let mut io = self.io.lock().await;
-        let bytes = tokio::time::timeout(self.timeout, io.read(self.selection.bulk_in, bound))
+        let result = tokio::time::timeout(self.timeout, io.read(self.selection.bulk_in, bound))
             .await
-            .context("USB bulk IN timed out")??;
+            .context("USB bulk IN timed out")
+            .and_then(|res| res);
+        let bytes = match result {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.mark_poisoned();
+                return Err(error);
+            }
+        };
         if bytes.len() > bound {
+            self.mark_poisoned();
             bail!("USB adapter exceeded its read bound")
         }
         if !bytes.is_empty() {
@@ -681,8 +684,12 @@ impl UsbSessionTransport {
     async fn close_session_inner(&self) -> Result<()> {
         let tid = {
             let mut state = self.state.lock().await;
-            if !state.session_open || state.poisoned {
+            if !state.session_open || self.is_poisoned() {
                 return Ok(());
+            }
+            if !state.partial.is_empty() || !state.frames.is_empty() {
+                self.mark_poisoned();
+                bail!("USB session could not be closed because the command stream is not synchronized")
             }
             let tid = state.next_transaction;
             state.next_transaction = tid.checked_add(1).context("USB transaction ID exhausted")?;
@@ -690,9 +697,20 @@ impl UsbSessionTransport {
         };
         let frame = encode_command(0x1003, tid, vec![])?;
         self.write_bulk_out(&frame).await?;
-        let resp_frame = self.next_command_frame().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let resp_frame = self
+            .next_command_frame()
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         let packet = decode(&resp_frame)?;
         if let PtpIpPacket::OperationResponse(resp) = packet {
+            if resp.transaction_id != tid {
+                self.mark_poisoned();
+                bail!(
+                    "USB CloseSession response transaction ID {} did not match request {}",
+                    resp.transaction_id,
+                    tid
+                )
+            }
             if resp.code == 0x2001 {
                 let mut state = self.state.lock().await;
                 state.session_open = false;
@@ -706,6 +724,7 @@ impl UsbSessionTransport {
     }
 
     pub async fn cleanup(&self) -> Result<()> {
+        let _guard = self.cleanup_lock.lock().await;
         {
             let state = self.state.lock().await;
             if state.released {
@@ -719,7 +738,10 @@ impl UsbSessionTransport {
         let close = self.close_session_inner().await;
         let mut state = self.state.lock().await;
         let mut io = self.io.lock().await;
-        let release = io.release().await;
+        let release = tokio::time::timeout(self.timeout, io.release())
+            .await
+            .context("USB release timed out")
+            .and_then(|res| res);
         state.claimed = false;
         state.session_open = false;
         state.released = true;
@@ -738,8 +760,10 @@ impl UsbExecutorTransport for UsbSessionTransport {
         protocol: u8,
     ) -> Result<(), UsbTransportError> {
         let mut state = self.state.lock().await;
-        if state.claimed {
-            return Err(usb_error("USB interface already claimed"));
+        if state.claimed || state.released || self.is_poisoned() {
+            return Err(usb_error(
+                "USB interface cannot be claimed in current state",
+            ));
         }
         let mut io = self.io.lock().await;
         let selection = select_usb_interface(io.descriptors(), (class, subclass, protocol))
@@ -758,22 +782,33 @@ impl UsbExecutorTransport for UsbSessionTransport {
     }
 
     async fn bulk_out(&self, bytes: Vec<u8>) -> Result<(), UsbTransportError> {
-        {
+        let open_tid = {
             let mut state = self.state.lock().await;
-            if !state.claimed {
-                return Err(usb_error("USB interface is not claimed"));
+            if !state.claimed || self.is_poisoned() {
+                return Err(usb_error("USB session is not usable"));
             }
             if let Ok(PtpIpPacket::OperationRequest(cmd)) = decode(&bytes) {
-                let next = cmd.transaction_id.saturating_add(1);
+                let next = cmd
+                    .transaction_id
+                    .checked_add(1)
+                    .ok_or_else(|| usb_error("USB transaction ID exhausted"))?;
                 if next > state.next_transaction {
                     state.next_transaction = next;
                 }
                 if cmd.code == 0x1002 {
-                    state.pending_open_tid = Some(cmd.transaction_id);
+                    Some(cmd.transaction_id)
+                } else {
+                    None
                 }
+            } else {
+                None
             }
+        };
+        self.write_bulk_out(&bytes).await.map_err(usb_error)?;
+        if let Some(tid) = open_tid {
+            self.state.lock().await.pending_open_tid = Some(tid);
         }
-        self.write_bulk_out(&bytes).await.map_err(usb_error)
+        Ok(())
     }
 
     async fn bulk_in(&self, max_length: u32) -> Result<Vec<u8>, UsbTransportError> {
@@ -785,12 +820,12 @@ impl UsbExecutorTransport for UsbSessionTransport {
         loop {
             {
                 let mut state = self.state.lock().await;
-                if !state.claimed || state.poisoned {
+                if !state.claimed || self.is_poisoned() {
                     return Err(usb_error("USB session is not usable"));
                 }
                 if let Some(frame) = state.frames.pop_front() {
                     if frame.len() > max_length {
-                        state.poisoned = true;
+                        self.mark_poisoned();
                         return Err(usb_error(
                             "USB establishment container exceeds its read bound",
                         ));
@@ -800,10 +835,16 @@ impl UsbExecutorTransport for UsbSessionTransport {
             }
             let remaining = deadline
                 .checked_duration_since(tokio::time::Instant::now())
-                .ok_or_else(|| usb_error("USB establishment read timed out"))?;
+                .ok_or_else(|| {
+                    self.mark_poisoned();
+                    usb_error("USB establishment read timed out")
+                })?;
             let bytes = tokio::time::timeout(remaining, self.read_bulk_in_once(max_length))
                 .await
-                .map_err(|_| usb_error("USB establishment read timed out"))?
+                .map_err(|_| {
+                    self.mark_poisoned();
+                    usb_error("USB establishment read timed out")
+                })?
                 .map_err(usb_error)?;
             if bytes.is_empty() {
                 continue;
@@ -813,7 +854,7 @@ impl UsbExecutorTransport for UsbSessionTransport {
             while state.partial.len() >= 4 {
                 let length = u32::from_le_bytes(state.partial[..4].try_into().unwrap()) as usize;
                 if length < HEADER_LENGTH || length > self.max_bytes {
-                    state.poisoned = true;
+                    self.mark_poisoned();
                     return Err(usb_error(format!(
                         "USB establishment container length {length} outside bound"
                     )));
@@ -823,28 +864,34 @@ impl UsbExecutorTransport for UsbSessionTransport {
                 }
                 let frame = state.partial.drain(..length).collect::<Vec<_>>();
                 if let Ok(PtpIpPacket::OperationResponse(resp)) = decode(&frame) {
-                    if state.pending_open_tid == Some(resp.transaction_id)
-                        && matches!(resp.code, 0x2001 | 0x201e)
-                    {
-                        state.session_open = true;
+                    if state.pending_open_tid == Some(resp.transaction_id) {
                         state.pending_open_tid = None;
-                        let _ = self.trace.session(
-                            "opened",
-                            json!({
-                                "connection": self.connection,
-                                "reused": resp.code == 0x201e,
-                            }),
-                        );
+                        if matches!(resp.code, 0x2001 | 0x201e) {
+                            state.session_open = true;
+                            self.trace
+                                .session(
+                                    "opened",
+                                    json!({
+                                        "connection": self.connection,
+                                        "reused": resp.code == 0x201e,
+                                    }),
+                                )
+                                .map_err(usb_error)?;
+                        }
                     }
                 }
-                let _ = self.trace.ptp_frame("rx", PtpFraming::Usb, &frame);
+                self.trace
+                    .ptp_frame("rx", PtpFraming::Usb, &frame)
+                    .map_err(usb_error)?;
                 state.frames.push_back(frame);
             }
         }
     }
 
     async fn next_interrupt_event(&self) -> Result<Vec<u8>, UsbTransportError> {
-        Err(usb_error("USB interrupt event endpoint is not read during establishment"))
+        Err(usb_error(
+            "USB interrupt event endpoint is not read during establishment",
+        ))
     }
 
     async fn release_and_close(&self) -> Result<(), UsbTransportError> {
@@ -861,7 +908,7 @@ impl UsbExecutorTransport for UsbSessionTransport {
 impl PtpExecutorTransport for UsbSessionTransport {
     async fn reserve_transaction_id(&self) -> Result<u32, PtpTransportError> {
         let mut state = self.state.lock().await;
-        if state.poisoned || !state.session_open {
+        if self.is_poisoned() || !state.session_open {
             return Err(ptp_error("USB session is not open"));
         }
         let tid = state.next_transaction;
@@ -874,7 +921,7 @@ impl PtpExecutorTransport for UsbSessionTransport {
     async fn send_command_frame(&self, frame: Vec<u8>) -> Result<(), PtpTransportError> {
         {
             let state = self.state.lock().await;
-            if !state.claimed || state.poisoned {
+            if !state.claimed || self.is_poisoned() {
                 return Err(ptp_error("USB session is not usable"));
             }
         }
@@ -886,7 +933,7 @@ impl PtpExecutorTransport for UsbSessionTransport {
         loop {
             {
                 let mut state = self.state.lock().await;
-                if state.poisoned || !state.claimed {
+                if self.is_poisoned() || !state.claimed {
                     return Err(ptp_error("USB session is not usable"));
                 }
                 if let Some(frame) = state.frames.pop_front() {
@@ -896,7 +943,7 @@ impl PtpExecutorTransport for UsbSessionTransport {
                     let length =
                         u32::from_le_bytes(state.partial[..4].try_into().unwrap()) as usize;
                     if length < HEADER_LENGTH || length > self.max_bytes {
-                        state.poisoned = true;
+                        self.mark_poisoned();
                         return Err(ptp_error(format!(
                             "USB container length {length} outside bound {}",
                             self.max_bytes
@@ -913,10 +960,16 @@ impl PtpExecutorTransport for UsbSessionTransport {
             }
             let remaining = deadline
                 .checked_duration_since(tokio::time::Instant::now())
-                .ok_or_else(|| ptp_error("USB container read timed out"))?;
+                .ok_or_else(|| {
+                    self.mark_poisoned();
+                    ptp_error("USB container read timed out")
+                })?;
             let chunk = tokio::time::timeout(remaining, self.read_bulk_in_once(TRANSFER_LIMIT))
                 .await
-                .map_err(|_| ptp_error("USB container read timed out"))?
+                .map_err(|_| {
+                    self.mark_poisoned();
+                    ptp_error("USB container read timed out")
+                })?
                 .map_err(ptp_error)?;
             if chunk.is_empty() {
                 continue;
@@ -926,11 +979,15 @@ impl PtpExecutorTransport for UsbSessionTransport {
     }
 
     async fn next_event_frame(&self, _event_code: u16) -> Result<Vec<u8>, PtpTransportError> {
-        Err(ptp_error("USB session transport does not await auxiliary event sockets"))
+        Err(ptp_error(
+            "USB session transport does not await auxiliary event sockets",
+        ))
     }
 
     async fn open_channel(&self, _role: SocketRole) -> Result<(), PtpTransportError> {
-        Err(ptp_error("USB session transport has no auxiliary TCP channels"))
+        Err(ptp_error(
+            "USB session transport has no auxiliary TCP channels",
+        ))
     }
 
     async fn close_command_channel(
@@ -941,7 +998,9 @@ impl PtpExecutorTransport for UsbSessionTransport {
     }
 
     async fn reopen_command_session(&self) -> Result<PtpSessionOpenResult, PtpTransportError> {
-        Err(ptp_error("USB session transport does not reopen mid-session"))
+        Err(ptp_error(
+            "USB session transport does not reopen mid-session",
+        ))
     }
 
     async fn sleep(&self, ms: u32) -> Result<(), PtpTransportError> {
@@ -966,7 +1025,7 @@ impl PtpStreamingTransport for UsbSessionTransport {
         }
         {
             let mut state = self.state.lock().await;
-            if state.poisoned || !state.claimed {
+            if self.is_poisoned() || !state.claimed {
                 return Err(ptp_error("USB session is not usable"));
             }
             if let Some(mut frame) = state.frames.pop_front() {
@@ -986,13 +1045,19 @@ impl PtpStreamingTransport for UsbSessionTransport {
         loop {
             let remaining = deadline
                 .checked_duration_since(tokio::time::Instant::now())
-                .ok_or_else(|| ptp_error("USB streaming read timed out"))?;
+                .ok_or_else(|| {
+                    self.mark_poisoned();
+                    ptp_error("USB streaming read timed out")
+                })?;
             let chunk = tokio::time::timeout(
                 remaining,
                 self.read_bulk_in_once((max_bytes as usize).min(TRANSFER_LIMIT)),
             )
             .await
-            .map_err(|_| ptp_error("USB streaming read timed out"))?
+            .map_err(|_| {
+                self.mark_poisoned();
+                ptp_error("USB streaming read timed out")
+            })?
             .map_err(ptp_error)?;
             if chunk.is_empty() {
                 continue;
@@ -1006,9 +1071,7 @@ impl PtpStreamingTransport for UsbSessionTransport {
     }
 
     fn invalidate_command_session(&self, reason: String) {
-        if let Ok(mut state) = self.state.try_lock() {
-            state.poisoned = true;
-        }
+        self.mark_poisoned();
         let _ = self.trace.session("poisoned", json!({ "reason": reason }));
     }
 }
@@ -1109,7 +1172,9 @@ impl SessionLifecycle for UsbSessionLifecycle {
         &self,
         _deadline: std::time::Instant,
     ) -> Result<PtpSessionOpenResult, PtpTransportError> {
-        Err(ptp_error("USB session lifecycle does not support TCP handoff"))
+        Err(ptp_error(
+            "USB session lifecycle does not support TCP handoff",
+        ))
     }
 
     async fn close_session_if_open(&self) -> Result<(), PtpTransportError> {

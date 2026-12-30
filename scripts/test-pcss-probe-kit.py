@@ -1028,10 +1028,12 @@ class TestReviewRegressions(unittest.TestCase):
         )
         drain_steps = manifest["connections"]["usb"]["actions"]["completeObjectTransfer"]["initiator"]["steps"]
         loop_body = drain_steps[1]["loop"]["forEach"]["body"]
-        for step in loop_body:
-            self.assertNotIn("timeoutMs", step)
+        get_object_steps = [s for s in loop_body if s.get("sendOp") == "0x1009"]
+        self.assertEqual(len(get_object_steps), 1)
+        self.assertEqual(get_object_steps[0].get("timeoutMs"), 60000)
 
         # Ensure parse_compressed_trace reassembles split USB bulk-in containers and coalesced frames
+        # even when camera-initiator emits integer frameIds on every wire record.
         with tempfile.TemporaryDirectory() as tmpdir:
             trace_path = Path(tmpdir) / "usb.jsonl"
             req = struct.pack("<IHHII", 16, 1, 0x1009, 7, 0x00000001)
@@ -1039,9 +1041,9 @@ class TestReviewRegressions(unittest.TestCase):
             data_container = struct.pack("<IHHI", 12 + len(payload), 2, 0x1009, 7) + payload
             resp_container = struct.pack("<IHHI", 12, 3, 0x2001, 7)
             records = [
-                {"kind": "wire", "channel": "usb-bulk-out", "direction": "tx", "elapsedMs": 10, "hex": req.hex()},
-                {"kind": "wire", "channel": "usb-bulk-in", "direction": "rx", "elapsedMs": 15, "hex": data_container[:64].hex()},
-                {"kind": "wire", "channel": "usb-bulk-in", "direction": "rx", "elapsedMs": 22, "hex": (data_container[64:] + resp_container).hex()},
+                {"kind": "wire", "channel": "usb-bulk-out", "direction": "tx", "frameId": 1, "elapsedMs": 10, "hex": req.hex()},
+                {"kind": "wire", "channel": "usb-bulk-in", "direction": "rx", "frameId": 2, "elapsedMs": 15, "hex": data_container[:64].hex()},
+                {"kind": "wire", "channel": "usb-bulk-in", "direction": "rx", "frameId": 3, "elapsedMs": 22, "hex": (data_container[64:] + resp_container).hex()},
             ]
             trace_path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
             txns = kit.parse_compressed_trace(trace_path)
