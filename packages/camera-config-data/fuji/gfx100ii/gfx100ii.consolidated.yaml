@@ -49,6 +49,10 @@ evidence:
     kind: doc
     path: evidence/PCSS_FW251_20261229.md
     date: 2026-12-29
+  docSittingFw251:
+    kind: doc
+    path: evidence/FW251_SITTING_20261229.md
+    date: 2026-12-29
   docXlv:
     kind: doc
     path: docs/TRANSPORTS.md#xlv
@@ -4186,6 +4190,7 @@ properties:
     - wireD212Heterogeneous20260719
     - docPcssFw251
     - docAppFw251
+    - docSittingFw251
     observedScopes:
     - connection: app
       mode: shooting/stills
@@ -9399,24 +9404,34 @@ properties:
     controls: {}
     labels: {}
     valueRows:
-    - label: instantAf
-      raw: 40960
+    - label: s1Off
+      raw: 4
       evidence:
-      - wirePcssAutofocus20260718
-      - sdkPcssAutofocus20260718
+      - docPcssFw251
+      - docSittingFw251
     - label: aeOffS1Off
       raw: 6
       evidence:
       - wirePcssAutofocus20260718
       - sdkPcssAutofocus20260718
-    - label: movieRecordStart
-      raw: 2052
-      evidence:
-      - docPcssFw251
     - label: movieRecordStop
       raw: 128
       evidence:
       - docPcssFw251
+    - label: s1On
+      raw: 512
+      evidence:
+      - docPcssFw251
+      - docSittingFw251
+    - label: movieRecordStart
+      raw: 2052
+      evidence:
+      - docPcssFw251
+    - label: instantAf
+      raw: 40960
+      evidence:
+      - wirePcssAutofocus20260718
+      - sdkPcssAutofocus20260718
     valueProfiles:
     - connection: usb
       mode: shooting/stills
@@ -9701,6 +9716,7 @@ properties:
     evidence:
     - canonicalObservation
     - docPcssFw251
+    - docSittingFw251
     - sdkPcssAutofocus20260718
     - wirePcssAutofocus20260718
     observedScopes:
@@ -18960,6 +18976,20 @@ connections:
             tolerant: false
             repeat: 1
             awaitUntil: null
+          - setProp: null
+            getProp: '0x500a'
+            readEcho: null
+            sendOp: null
+            reopenSession: null
+            closeSession: null
+            value: null
+            params: []
+            captures:
+            - bind: focusMode
+              as: propValue
+            tolerant: false
+            repeat: 1
+            awaitUntil: null
           - setProp: '0xd230'
             getProp: null
             readEcho: null
@@ -18971,17 +19001,44 @@ connections:
             tolerant: false
             repeat: 1
             awaitUntil: null
-          - setProp: '0xd208'
+          - setProp: null
             getProp: null
             readEcho: null
             sendOp: null
             reopenSession: null
             closeSession: null
-            value: 40960
+            value: null
             params: []
             tolerant: false
             repeat: 1
             awaitUntil: null
+            if:
+              slot: focusMode
+              equals: 1
+              then:
+              - setProp: '0xd208'
+                getProp: null
+                readEcho: null
+                sendOp: null
+                reopenSession: null
+                closeSession: null
+                value: 40960
+                params: []
+                tolerant: false
+                repeat: 1
+                awaitUntil: null
+              else:
+              - setProp: '0xd208'
+                getProp: null
+                readEcho: null
+                sendOp: null
+                reopenSession: null
+                closeSession: null
+                value: 512
+                params: []
+                tolerant: false
+                repeat: 1
+                awaitUntil: null
           - setProp: null
             getProp: null
             readEcho: null
@@ -19040,11 +19097,27 @@ connections:
         evidence:
         - wirePcssAutofocus20260718
         - sdkPcssAutofocus20260718
+        - docPcssFw251
+        - docSittingFw251
       autofocusRelease:
         mode: shooting/stills
         initiator:
           params: []
           steps:
+          - setProp: null
+            getProp: '0x500a'
+            readEcho: null
+            sendOp: null
+            reopenSession: null
+            closeSession: null
+            value: null
+            params: []
+            captures:
+            - bind: focusMode
+              as: propValue
+            tolerant: false
+            repeat: 1
+            awaitUntil: null
           - setProp: '0xd230'
             getProp: null
             readEcho: null
@@ -19067,17 +19140,44 @@ connections:
             tolerant: false
             repeat: 1
             awaitUntil: null
-          - setProp: '0xd208'
+          - setProp: null
             getProp: null
             readEcho: null
             sendOp: null
             reopenSession: null
             closeSession: null
-            value: 6
+            value: null
             params: []
             tolerant: false
             repeat: 1
             awaitUntil: null
+            if:
+              slot: focusMode
+              equals: 1
+              then:
+              - setProp: '0xd208'
+                getProp: null
+                readEcho: null
+                sendOp: null
+                reopenSession: null
+                closeSession: null
+                value: 6
+                params: []
+                tolerant: false
+                repeat: 1
+                awaitUntil: null
+              else:
+              - setProp: '0xd208'
+                getProp: null
+                readEcho: null
+                sendOp: null
+                reopenSession: null
+                closeSession: null
+                value: 4
+                params: []
+                tolerant: false
+                repeat: 1
+                awaitUntil: null
           - setProp: null
             getProp: null
             readEcho: null
@@ -19105,6 +19205,8 @@ connections:
         evidence:
         - wirePcssAutofocus20260718
         - sdkPcssAutofocus20260718
+        - docPcssFw251
+        - docSittingFw251
       readDeviceInfo:
         mode: ''
         initiator:

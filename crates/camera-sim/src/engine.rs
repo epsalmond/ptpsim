@@ -914,16 +914,15 @@ impl Engine {
                 else {
                     continue;
                 };
-                let Some(steps) = wire_property_transition_steps(&initiator.steps) else {
-                    continue;
-                };
-                bindings.push(WirePropertyTransition {
-                    connection: connection.clone(),
-                    mode: action.mode.clone(),
-                    steps,
-                    progress: 0,
-                    transition,
-                });
+                for steps in wire_property_transition_steps(&initiator.steps) {
+                    bindings.push(WirePropertyTransition {
+                        connection: connection.clone(),
+                        mode: action.mode.clone(),
+                        steps,
+                        progress: 0,
+                        transition: transition.clone(),
+                    });
+                }
             }
         }
         bindings
@@ -3267,47 +3266,94 @@ fn matcher_for_step(step: &Step) -> Option<GateMatcher> {
     None
 }
 
-fn wire_property_transition_steps(steps: &[Step]) -> Option<Vec<GateMatcher>> {
+fn wire_property_transition_steps(steps: &[Step]) -> Vec<Vec<GateMatcher>> {
     // The simulator can infer a trigger from a deterministic write sequence
-    // followed by an operation. The initiator may perform optional setup first,
-    // or await the result after the mutation. Neither identifies the trigger.
+    // (including manifest-authored `if` branches that select between literal
+    // property writes) followed by an operation. Leading optional/tolerant
+    // setup writes, read-only property probes, and trailing awaits do not
+    // identify the trigger.
     let steps = if steps.last().is_some_and(|step| step.await_until.is_some()) {
         &steps[..steps.len() - 1]
     } else {
         steps
     };
-    let (trigger, setup) = steps.split_last()?;
-    let mut matchers = setup
-        .iter()
-        .skip_while(|step| {
-            step.set_prop.is_some()
-                && (step.tolerant
-                    || matches!(
-                        &step.value,
-                        Some(SetPropValue::Runtime(value))
-                            if value.if_missing == MissingRuntimeValue::Skip
-                    ))
-        })
-        .map(|step| {
-            if step.tolerant || step.repeat != 1 {
-                return None;
-            }
-            match matcher_for_step(step)? {
-                matcher @ GateMatcher::SetProp { value: Some(_), .. } => Some(matcher),
-                _ => None,
-            }
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let trigger_match = matcher_for_step(trigger)?;
-    if matchers.is_empty()
-        || trigger.tolerant
+    let Some((trigger, setup)) = steps.split_last() else {
+        return Vec::new();
+    };
+    let Some(trigger_match) = matcher_for_step(trigger) else {
+        return Vec::new();
+    };
+    if trigger.tolerant
         || trigger.repeat != 1
         || !matches!(trigger_match, GateMatcher::SendOp { .. })
     {
-        return None;
+        return Vec::new();
     }
-    matchers.push(trigger_match);
-    Some(matchers)
+    let relevant: Vec<&Step> = setup
+        .iter()
+        .skip_while(|step| {
+            step.get_prop.is_some()
+                || (step.set_prop.is_some()
+                    && (step.tolerant
+                        || matches!(
+                            &step.value,
+                            Some(SetPropValue::Runtime(value))
+                                if value.if_missing == MissingRuntimeValue::Skip
+                        )))
+        })
+        .collect();
+    let Some(mut branches) = expand_deterministic_set_prop_branches(&relevant) else {
+        return Vec::new();
+    };
+    branches.retain(|branch| !branch.is_empty());
+    let mut deduped = Vec::new();
+    for mut branch in branches {
+        branch.push(trigger_match.clone());
+        if !deduped.contains(&branch) {
+            deduped.push(branch);
+        }
+    }
+    deduped
+}
+
+const MAX_WIRE_TRANSITION_BRANCHES: usize = 16;
+
+fn expand_deterministic_set_prop_branches(steps: &[&Step]) -> Option<Vec<Vec<GateMatcher>>> {
+    let mut branches = vec![Vec::new()];
+    for step in steps {
+        if step.tolerant || step.repeat != 1 {
+            return None;
+        }
+        if let Some(cond) = &step.if_step {
+            let then_refs: Vec<&Step> = cond.then_steps.iter().collect();
+            let else_refs: Vec<&Step> = cond.else_steps.iter().collect();
+            let then_branches = expand_deterministic_set_prop_branches(&then_refs)?;
+            let else_branches = expand_deterministic_set_prop_branches(&else_refs)?;
+            let mut next = Vec::new();
+            for prefix in &branches {
+                for suffix in then_branches.iter().chain(else_branches.iter()) {
+                    let mut combined = prefix.clone();
+                    combined.extend(suffix.iter().cloned());
+                    if !next.contains(&combined) {
+                        if next.len() >= MAX_WIRE_TRANSITION_BRANCHES {
+                            return None;
+                        }
+                        next.push(combined);
+                    }
+                }
+            }
+            branches = next;
+        } else {
+            let matcher = match matcher_for_step(step)? {
+                matcher @ GateMatcher::SetProp { value: Some(_), .. } => matcher,
+                _ => return None,
+            };
+            for branch in &mut branches {
+                branch.push(matcher.clone());
+            }
+        }
+    }
+    Some(branches)
 }
 
 fn matcher_sequence_for_steps(steps: &[Step]) -> Option<Vec<GateMatcher>> {

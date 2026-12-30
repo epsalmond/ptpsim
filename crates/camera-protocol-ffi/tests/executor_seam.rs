@@ -675,7 +675,7 @@ fn legacy_advert(ble: &FamilyBleBlock) -> ScanObservation {
             payload: vec![0x02, 0x44, 0x73, 0x2a, 0x80],
         }),
         service_data: vec![],
-        local_name: None,
+        local_name: Some("GFX100 II".into()),
         tx_power: None,
         ad_records: vec![],
     }
@@ -693,7 +693,7 @@ fn red_advert(ble: &FamilyBleBlock) -> ScanObservation {
             payload: vec![0x01, b'A', b'B', b'C', b'D', b'E'],
         }),
         service_data: vec![],
-        local_name: None,
+        local_name: Some("GFX100 II".into()),
         tx_power: None,
         ad_records: vec![],
     }
@@ -1191,7 +1191,7 @@ fn red_reconnect_runs_id_number_echo_without_pairing_key() {
             payload: vec![0x01, b'A', b'B', b'C', b'D', b'E'],
         }),
         service_data: vec![],
-        local_name: None,
+        local_name: Some("GFX100 II".into()),
         tx_power: None,
         ad_records: vec![],
     };
@@ -1324,7 +1324,7 @@ fn red_reconnect_matches_using_only_ble_pair_persisted_keys() {
             payload: vec![0x01, b'A', b'B', b'C', b'D', b'E'],
         }),
         service_data: vec![],
-        local_name: None,
+        local_name: Some("GFX100 II".into()),
         tx_power: None,
         ad_records: vec![],
     };

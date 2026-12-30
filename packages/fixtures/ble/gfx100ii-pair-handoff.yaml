@@ -30,6 +30,8 @@ peripherals:
       # 44732a80 are test-scripted, from legacy_facts in
       # crates/camera-sim/tests/ble_pair_roundtrip.rs.
       manufacturerData: "d8040244732a80"
+      # Live pairing-mode Complete Local Name (#314, FW251_SITTING_20261229.md).
+      localName: "GFX100 II"
 reads:
   # The consolidated manifest's synthetic DeviceInfo serialNumber, so the BLE
   # and PTP/IP serials agree.

@@ -44,6 +44,7 @@ evidence:
   fieldAppShutterDescriptorEmpty20261216: { kind: doc, path: "evidence/APP_SHUTTER_DESCRIPTOR_EMPTY_20261216.md", date: "2026-12-16" }
   docPcssFw251: { kind: doc, path: "evidence/PCSS_FW251_20261229.md", date: "2026-12-29" }
   docAppFw251: { kind: doc, path: "evidence/APP_FW251_20261229.md", date: "2026-12-29" }
+  docSittingFw251: { kind: doc, path: "evidence/FW251_SITTING_20261229.md", date: "2026-12-29" }
   docXlv: { kind: doc, path: "docs/TRANSPORTS.md#xlv" }
   captureXlv: { kind: wire-capture, path: "docs/TRANSPORTS.md#xlv" }
 
@@ -938,9 +939,12 @@ connections:
         triggers:
           - objectsAvailable: { min: 1, max: 3 }
         evidence: [wirePCSSShootDownload20260523]
-      # PCSS focus placement is an optional exact PTP string write. The lock
-      # result is captured from the satisfying poll so consumers do not read
-      # D209 again. Only success/failure are terminal; D209=4 is not.
+      # PCSS focus placement is an optional exact PTP string write. Focus mode
+      # (0x500A) selects the 0xD208 capture function (#715, docPcssFw251,
+      # docSittingFw251): MF (1) uses 0xA000 (instantAf), while AF-S (0x8001)
+      # and AF-C (0x8002) reject 0xA000 with 0x2002 and require 0x0200 (s1On).
+      # The lock result is captured from the satisfying poll so consumers do
+      # not read D209 again. Only success/failure are terminal; D209=4 is not.
       autofocusLock:
         mode: shooting/stills
         initiator:
@@ -949,8 +953,17 @@ connections:
           steps:
             - setProp: "0xd395"
               value: { runtime: focusArea, ifMissing: skip }
+            - getProp: "0x500a"
+              captures:
+                - { bind: focusMode, as: propValue }
             - { setProp: "0xd230", value: 1 }
-            - { setProp: "0xd208", value: 0xa000 }
+            - if:
+                slot: focusMode
+                equals: 1
+                then:
+                  - { setProp: "0xd208", value: 0xa000 }
+                else:
+                  - { setProp: "0xd208", value: 0x0200 }
             - { sendOp: "0x100e", params: [0, 0] }
             - awaitUntil:
                 source: { poll: "0xd209" }
@@ -963,10 +976,6 @@ connections:
                 # (failed) in 1676-1754 ms (30-39 polls), confirming 3000 ms
                 # covers full hunt-to-failure with ~1.25 s margin (earlier
                 # 177-210 poll counts reflect ~9 ms back-to-back polling).
-                # Focus-mode split (#715, docPcssFw251): 0xD208 = 0xA000
-                # (INSTANTAF) / 0x0006 (AEOFF|S1OFF) succeeds in MF (0x500A = 1),
-                # whereas AF-S (0x500A = 0x8001) rejects 0xA000 with 0x2002 and
-                # requires 0x0200 (S1ON) / 0x0004 (S1OFF); tracked in #715.
                 intervalMs: 25
                 timeoutMs: 3000
               captures:
@@ -980,16 +989,27 @@ connections:
             initial: 1
             terminal: { kind: parameter, parameter: result }
             settleAfterPolls: 2
-        evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718]
+        evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718, docPcssFw251, docSittingFw251]
       # Always invoke this cleanup in a finally-style path after either lock
-      # outcome. D21C remains opaque cleanup/keepalive, not an AF-release label.
+      # outcome. Focus mode (0x500A) mirrors autofocusLock (#715): MF (1)
+      # writes 0x0006 (aeOffS1Off), while AF-S and AF-C write 0x0004 (s1Off).
+      # D21C remains opaque cleanup/keepalive, not an AF-release label.
       autofocusRelease:
         mode: shooting/stills
         initiator:
           steps:
+            - getProp: "0x500a"
+              captures:
+                - { bind: focusMode, as: propValue }
             - { setProp: "0xd230", value: 1, tolerant: true }
             - { setProp: "0xd21c", value: 0 }
-            - { setProp: "0xd208", value: 0x0006 }
+            - if:
+                slot: focusMode
+                equals: 1
+                then:
+                  - { setProp: "0xd208", value: 0x0006 }
+                else:
+                  - { setProp: "0xd208", value: 0x0004 }
             - { sendOp: "0x100e", params: [0, 0] }
         responder:
           params: []
@@ -998,7 +1018,7 @@ connections:
             target: "0xd209"
             terminal: { kind: fixed, value: 4 }
             settleAfterPolls: 0
-        evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718]
+        evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718, docPcssFw251, docSittingFw251]
       # Standard PTP enumeration. Returns a u32 count + u32 handle list. Client
       # iterates the result and calls getObjectInfo / getThumb / getObject /
       # deleteObject per handle. Mode-neutral because the live PCSS acceptance
@@ -1499,16 +1519,14 @@ properties:
               controls: { app: { setMethod: absolute, operation: "0x1016" } }, evidence: [docLiveControls] }
   # Exposure bias is SIGNED: probe GetDevicePropDesc declares i16, descriptor enum
   # runs -5000..5000 milliEV (negative EV writes two's-complement, e.g. -0.3 -> 0xFEB3) (#88).
-  # On `app` (docAppFw251, #670, #671, #722): in Manual (0x500E=1, no lens, no
-  # card), 0x5010 is omitted from 0xD212 (18 members) and 0x902B (10
-  # descriptors) and GetDevicePropDesc(0x5010) returns a 0-entry empty enum
-  # (direct 0x1015 still returns 0); in Shutter Priority (0x500E=4, lens
-  # attached, SD card inserted), 0x5010 is present in 0xD212 (21 members) and
-  # 0x902B (11 descriptors) with a 31-value enum (-3000..+3000 in 1/3 EV steps)
-  # and steps live via 0x902E (0 -> 333 -> 0 -> -333). Lens and card
-  # differences confound the M vs S comparison, A/P and M-with-lens/Auto-ISO
-  # were not tested, and recordStream.members does not yet support conditional
-  # member predicates (so 0x5010 remains unconditional in 0xD212.payload).
+  # On `app` (docAppFw251, docSittingFw251, #670, #671, #722): across all four
+  # exposure modes on one body with lens attached and dual SD cards inserted,
+  # Manual (0x500E=1, both marked stop and Bulb+Auto ISO) always omits 0x5010
+  # from 0xD212 and 0x902B (enumCount=0; direct 0x1015 still returns 0), while
+  # P (2), A (3), and S (4) always include 0x5010 in 0xD212 and 0x902B with a
+  # 31-value enum (-3000..+3000 in 1/3 EV steps). recordStream.members does not
+  # yet support conditional member predicates, so 0x5010 remains unconditional
+  # in 0xD212.payload.
   # Stepping to -333 produces 0x0000FEB3 (zero-extended 16-bit two's
   # complement) in the 4-byte 0xD212 slot (modeled via signedZeroExtended in
   # 0xD212.payload) while direct 0x1015 returns 2-byte i16 b3fe. Direct
@@ -1523,7 +1541,7 @@ properties:
     access: readWrite
     initialValue: 0
     controls: { app: { setMethod: vendorStep, operation: "0x902e", readback: "0xd212" }, wireless-tether: { setMethod: absolute, operation: "0x1016" } }
-    evidence: [docLiveControls, wireTether, wireD212Heterogeneous20260719, docPcssFw251, docAppFw251]
+    evidence: [docLiveControls, wireTether, wireD212Heterogeneous20260719, docPcssFw251, docAppFw251, docSittingFw251]
   "0x5012": { name: selfTimer, ptpName: SelfTimer, type: u16, access: readWrite,
               controls: { app: { setMethod: absolute, operation: "0x1016" } }, evidence: [docLiveControls] }
   "0xd001": { name: filmSimulation, type: u16, access: readWrite,
@@ -1850,11 +1868,13 @@ properties:
     access: readWrite
     kind: scaffold
     valueRows:
-      - { label: instantAf, raw: 0xa000, evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718] }
+      - { label: s1Off, raw: 0x0004, evidence: [docPcssFw251, docSittingFw251] }
       - { label: aeOffS1Off, raw: 0x0006, evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718] }
-      - { label: movieRecordStart, raw: 0x0804, evidence: [docPcssFw251] }
       - { label: movieRecordStop, raw: 0x0080, evidence: [docPcssFw251] }
-    evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718, docPcssFw251]
+      - { label: s1On, raw: 0x0200, evidence: [docPcssFw251, docSittingFw251] }
+      - { label: movieRecordStart, raw: 0x0804, evidence: [docPcssFw251] }
+      - { label: instantAf, raw: 0xa000, evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718] }
+    evidence: [wirePcssAutofocus20260718, sdkPcssAutofocus20260718, docPcssFw251, docSittingFw251]
   # The captured descriptor also advertises raw value 2, whose meaning remains
   # unlabeled. Only raw 1 is curated from the static SDK label.
   "0xd230":

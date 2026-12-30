@@ -1062,12 +1062,11 @@ fn unknown_camera_information_body_still_uses_the_generic_fallback() {
 }
 
 #[test]
-fn unknown_legacy_body_with_file_transfer_service_stays_a_single_candidate() {
+fn unknown_legacy_body_with_file_transfer_service_falls_through_to_baseline() {
     let s = store();
-    // A never-seen legacy body advertising SERVICE_FF_FILE_TRANSFER matches
-    // gfx100ii's name-guard-free legacy pairing signature and the baseline's.
-    // Closest-match ranking suppresses the baseline, so the result is a single
-    // Candidate rather than a disambiguation.
+    // With gfx100ii's localName guard (#314), a non-GFX100 II legacy body
+    // advertising SERVICE_FF_FILE_TRANSFER falls through to fuji-generic
+    // instead of being claimed as gfx100ii.
     let obs = ble_advert(
         &["AF854C2E-B214-458E-97E2-912C4ECF2CB8"], // SERVICE_FF_FILE_TRANSFER
         0x04D8,
@@ -1075,8 +1074,29 @@ fn unknown_legacy_body_with_file_transfer_service_stays_a_single_candidate() {
         Some("1234GFX100S-1234"),
     );
     match s.recognize(obs) {
+        Recognition::Candidate { model, .. } => assert_eq!(model, "fuji-generic"),
+        other => panic!("expected Candidate{{fuji-generic}}, got {other:?}"),
+    }
+
+    // Same for a non-GFX100 II or nameless passive RED pairing advert.
+    for name in [Some("GFX100S II"), None] {
+        let red_other = ble_advert(&[], 0x04D8, &[0x01, b'A', b'B', b'C', b'D', b'E'], name);
+        match s.recognize(red_other) {
+            Recognition::Candidate { model, .. } => assert_eq!(model, "fuji-generic"),
+            other => panic!("expected Candidate{{fuji-generic}} for {name:?}, got {other:?}"),
+        }
+    }
+
+    // Both "GFX100 II" and no-space "GFX100II" forms match gfx100ii.
+    let nospace = ble_advert(
+        &[],
+        0x04D8,
+        &[0x01, b'A', b'B', b'C', b'D', b'E'],
+        Some("GFX100II-1234"),
+    );
+    match s.recognize(nospace) {
         Recognition::Candidate { model, .. } => assert_eq!(model, "gfx100ii"),
-        other => panic!("expected a single Candidate, got {other:?}"),
+        other => panic!("expected Candidate{{gfx100ii}}, got {other:?}"),
     }
 }
 
@@ -1097,9 +1117,9 @@ fn specific_model_suppresses_the_baseline_on_a_legacy_pairing_advert() {
 #[test]
 fn specific_model_suppresses_the_baseline_on_a_red_pairing_advert() {
     let s = store();
-    // A RED pairing advert (no service uuids, mfg 0x01 + 5 ASCII) matches
-    // gfx100ii's bleRedAdvert AND the baseline's bleRedPairingAdvert (both
-    // deliberately service/name-free). Suppression keeps it a single
+    // A GFX100 II RED pairing advert (mfg 0x01 + 5 ASCII, localName "GFX100 II")
+    // matches gfx100ii's name-guarded bleRedAdvert AND the baseline's
+    // name-free bleRedPairingAdvert. Suppression keeps it a single
     // Candidate{gfx100ii}, not a Disambiguate.
     match s.recognize(synthetic_red_pairing_advert()) {
         Recognition::Candidate { model, .. } => assert_eq!(model, "gfx100ii"),
