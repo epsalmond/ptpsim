@@ -3306,11 +3306,17 @@ fn wire_property_transition_steps(steps: &[Step]) -> Vec<Vec<GateMatcher>> {
         return Vec::new();
     };
     branches.retain(|branch| !branch.is_empty());
-    for branch in &mut branches {
+    let mut deduped = Vec::new();
+    for mut branch in branches {
         branch.push(trigger_match.clone());
+        if !deduped.contains(&branch) {
+            deduped.push(branch);
+        }
     }
-    branches
+    deduped
 }
+
+const MAX_WIRE_TRANSITION_BRANCHES: usize = 16;
 
 fn expand_deterministic_set_prop_branches(steps: &[&Step]) -> Option<Vec<Vec<GateMatcher>>> {
     let mut branches = vec![Vec::new()];
@@ -3328,7 +3334,12 @@ fn expand_deterministic_set_prop_branches(steps: &[&Step]) -> Option<Vec<Vec<Gat
                 for suffix in then_branches.iter().chain(else_branches.iter()) {
                     let mut combined = prefix.clone();
                     combined.extend(suffix.iter().cloned());
-                    next.push(combined);
+                    if !next.contains(&combined) {
+                        if next.len() >= MAX_WIRE_TRANSITION_BRANCHES {
+                            return None;
+                        }
+                        next.push(combined);
+                    }
                 }
             }
             branches = next;

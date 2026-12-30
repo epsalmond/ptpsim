@@ -922,6 +922,22 @@ async fn pcss_autofocus_settles_over_the_command_socket() {
         read_ok(&mut cmd);
         assert_eq!(read_u16_prop(&mut cmd, 41, 0xd209), 1, "probe during lock");
         assert_eq!(read_u16_prop(&mut cmd, 42, 0xd209), 3);
+
+        // AF-S / AF-C branch (0x0200 s1On lock + 0x0004 s1Off release) triggers
+        // the same simulator responder transitions over the wire (#715).
+        set_prop(&mut cmd, 43, 0xd230, &1u16.to_le_bytes());
+        set_prop(&mut cmd, 44, 0xd208, &0x0200u16.to_le_bytes());
+        write_frame(&mut cmd, &op(0x100e, 45, vec![0, 0]));
+        read_ok(&mut cmd);
+        assert_eq!(read_u16_prop(&mut cmd, 46, 0xd209), 1, "s1On operating");
+        assert_eq!(read_u16_prop(&mut cmd, 47, 0xd209), 3, "s1On settled");
+
+        set_prop(&mut cmd, 48, 0xd230, &1u16.to_le_bytes());
+        set_prop(&mut cmd, 49, 0xd21c, &0u16.to_le_bytes());
+        set_prop(&mut cmd, 50, 0xd208, &0x0004u16.to_le_bytes());
+        write_frame(&mut cmd, &op(0x100e, 51, vec![0, 0]));
+        read_ok(&mut cmd);
+        assert_eq!(read_u16_prop(&mut cmd, 52, 0xd209), 4, "s1Off released");
     })
     .await
     .unwrap();

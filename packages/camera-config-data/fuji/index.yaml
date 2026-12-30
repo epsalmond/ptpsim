@@ -1227,9 +1227,9 @@ models:
 
       # RED pairing: Fuji company ID + 6-byte mfg-data payload, type byte 0x01,
       # 5 ASCII bytes as the pairing key / short serial. Mirrors gfx100ii's
-      # bleRedAdvert WITHOUT any name/service requirement — so a real RED advert
-      # ties gfx100ii and the baseline; the closest-match ranking then drops the
-      # baseline and the specific model wins (proved in the seam tests).
+      # bleRedAdvert WITHOUT a localName guard — so a GFX100 II RED advert ties
+      # gfx100ii and the baseline (closest-match ranking drops the baseline),
+      # while non-GFX100 II or nameless passive RED adverts fall through here.
       bleRedPairingAdvert:
         kind: bleAdvert
         require:

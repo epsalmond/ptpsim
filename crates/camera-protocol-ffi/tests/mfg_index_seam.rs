@@ -1078,16 +1078,25 @@ fn unknown_legacy_body_with_file_transfer_service_falls_through_to_baseline() {
         other => panic!("expected Candidate{{fuji-generic}}, got {other:?}"),
     }
 
-    // Same for a non-GFX100 II RED pairing advert.
-    let red_other = ble_advert(
+    // Same for a non-GFX100 II or nameless passive RED pairing advert.
+    for name in [Some("GFX100S II"), None] {
+        let red_other = ble_advert(&[], 0x04D8, &[0x01, b'A', b'B', b'C', b'D', b'E'], name);
+        match s.recognize(red_other) {
+            Recognition::Candidate { model, .. } => assert_eq!(model, "fuji-generic"),
+            other => panic!("expected Candidate{{fuji-generic}} for {name:?}, got {other:?}"),
+        }
+    }
+
+    // Both "GFX100 II" and no-space "GFX100II" forms match gfx100ii.
+    let nospace = ble_advert(
         &[],
         0x04D8,
         &[0x01, b'A', b'B', b'C', b'D', b'E'],
-        Some("GFX100S II"),
+        Some("GFX100II-1234"),
     );
-    match s.recognize(red_other) {
-        Recognition::Candidate { model, .. } => assert_eq!(model, "fuji-generic"),
-        other => panic!("expected Candidate{{fuji-generic}}, got {other:?}"),
+    match s.recognize(nospace) {
+        Recognition::Candidate { model, .. } => assert_eq!(model, "gfx100ii"),
+        other => panic!("expected Candidate{{gfx100ii}}, got {other:?}"),
     }
 }
 
@@ -1108,9 +1117,9 @@ fn specific_model_suppresses_the_baseline_on_a_legacy_pairing_advert() {
 #[test]
 fn specific_model_suppresses_the_baseline_on_a_red_pairing_advert() {
     let s = store();
-    // A RED pairing advert (no service uuids, mfg 0x01 + 5 ASCII) matches
-    // gfx100ii's bleRedAdvert AND the baseline's bleRedPairingAdvert (both
-    // deliberately service/name-free). Suppression keeps it a single
+    // A GFX100 II RED pairing advert (mfg 0x01 + 5 ASCII, localName "GFX100 II")
+    // matches gfx100ii's name-guarded bleRedAdvert AND the baseline's
+    // name-free bleRedPairingAdvert. Suppression keeps it a single
     // Candidate{gfx100ii}, not a Disambiguate.
     match s.recognize(synthetic_red_pairing_advert()) {
         Recognition::Candidate { model, .. } => assert_eq!(model, "gfx100ii"),
