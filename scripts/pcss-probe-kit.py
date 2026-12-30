@@ -839,6 +839,39 @@ def parse_compressed_trace(trace_path: str | Path) -> list[dict[str, Any]]:
     in_flight: dict[int, dict[str, Any]] = {}
     # Ordered list of frameIds for deterministic flushing
     frame_order: list[tuple[str, Any]] = []
+    # Raw stream buffer for USB bulk-in transfers (which emit unchunked `wire` records
+    # without frameId and may split large containers across multiple 64 KiB reads or
+    # coalesce adjacent containers into one transfer).
+    usb_rx_buf = bytearray()
+    usb_rx_start_ms: Any = None
+    usb_rx_end_ms: Any = None
+
+    def _flush_usb_rx_frames() -> None:
+        nonlocal usb_rx_start_ms
+        while len(usb_rx_buf) >= 4:
+            declared = struct.unpack_from("<I", usb_rx_buf, 0)[0]
+            if declared < 12:
+                usb_rx_buf.clear()
+                usb_rx_start_ms = None
+                break
+            if len(usb_rx_buf) < declared:
+                break
+            frame_bytes = bytes(usb_rx_buf[:declared])
+            del usb_rx_buf[:declared]
+            frame_order.append(
+                (
+                    "single",
+                    {
+                        "frame_id": None,
+                        "direction": "rx",
+                        "start_ms": usb_rx_start_ms,
+                        "end_ms": usb_rx_end_ms,
+                        "bytes": frame_bytes,
+                    },
+                )
+            )
+            if not usb_rx_buf:
+                usb_rx_start_ms = None
 
     with path.open("r", encoding="utf-8") as fh:
         for line_no, raw_line in enumerate(fh, start=1):
@@ -852,11 +885,22 @@ def parse_compressed_trace(trace_path: str | Path) -> list[dict[str, Any]]:
 
             kind = rec.get("kind")
             channel = rec.get("channel")
-            if channel != "command":
+            if channel not in ("command", "usb-bulk-out", "usb-bulk-in"):
                 continue
             direction = rec.get("direction")
             elapsed = rec.get("elapsedMs")
             frame_id = rec.get("frameId")
+
+            if kind == "wire" and channel == "usb-bulk-in" and frame_id is None and int(rec.get("offset", 0)) == 0:
+                raw_bytes = bytes.fromhex(rec.get("hex", ""))
+                if not raw_bytes:
+                    continue
+                if not usb_rx_buf:
+                    usb_rx_start_ms = elapsed
+                usb_rx_end_ms = elapsed
+                usb_rx_buf.extend(raw_bytes)
+                _flush_usb_rx_frames()
+                continue
 
             if kind == "wireStart":
                 if frame_id is None:
@@ -1555,6 +1599,10 @@ def run_initiator_session(
     interface: str | None = None,
     run_id: str | None = None,
     max_frame_bytes: int | None = None,
+    manufacturer_index: str | None = None,
+    model: str | None = None,
+    usb_bus: str | None = None,
+    usb_address: int | None = None,
 ) -> tuple[int, Path, Path, Path, str, str]:
     """Write temp manifest and plan, invoke camera-initiator session, and return artifact paths."""
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1588,6 +1636,14 @@ def run_initiator_session(
         "--observation",
         str(obs_path),
     ]
+    if manufacturer_index:
+        cmd.extend(["--manufacturer-index", str(manufacturer_index)])
+    if model:
+        cmd.extend(["--model", str(model)])
+    if usb_bus:
+        cmd.extend(["--usb-bus", str(usb_bus)])
+    if usb_address is not None:
+        cmd.extend(["--usb-address", str(usb_address)])
     if camera:
         cmd.extend(["--camera", camera])
     if interface:
@@ -1787,6 +1843,7 @@ def cmd_census(args: argparse.Namespace) -> int:
             interface=args.interface,
             run_id=f"{args.run_id}-devinfo",
             max_frame_bytes=args.max_frame_bytes,
+            **_usb_kwargs(args),
         )
         if rc != 0:
             print(f"census phase 1 (GetDeviceInfo) failed (rc={rc}):\n{stderr1}", file=sys.stderr)
@@ -1828,6 +1885,7 @@ def cmd_census(args: argparse.Namespace) -> int:
         interface=args.interface,
         run_id=args.run_id,
         max_frame_bytes=args.max_frame_bytes,
+        **_usb_kwargs(args),
     )
     if rc != 0:
         print(f"census sweep failed (rc={rc}):\n{stderr2}", file=sys.stderr)
@@ -2076,6 +2134,7 @@ def cmd_write_sweep(args: argparse.Namespace) -> int:
             interface=args.interface,
             run_id=args.run_id,
             max_frame_bytes=args.max_frame_bytes,
+            **_usb_kwargs(args),
         )
     finally:
         # Guaranteed restore fallback if the primary session aborted before completing restore.
@@ -2105,6 +2164,7 @@ def cmd_write_sweep(args: argparse.Namespace) -> int:
                 interface=args.interface,
                 run_id=f"{args.run_id}-restore",
                 max_frame_bytes=args.max_frame_bytes,
+                **_usb_kwargs(args),
             )
 
     if rc != 0 or trace_path is None or not trace_path.is_file():
@@ -2203,7 +2263,6 @@ def build_capture_trial_manifest_and_plan(
             {
                 "sendOp": "0x1009",
                 "params": [{"runtime": "handle"}],
-                "timeoutMs": 60000,
                 "tolerant": True,
             }
         )
@@ -2408,6 +2467,7 @@ def cmd_capture_matrix(args: argparse.Namespace) -> int:
                 interface=args.interface,
                 run_id=f"{args.run_id}-{tname}",
                 max_frame_bytes=args.max_frame_bytes,
+                **_usb_kwargs(args),
             )
         finally:
             if rc != 0:
@@ -2958,6 +3018,7 @@ def cmd_visual_sheet(args: argparse.Namespace) -> int:
             interface=args.interface,
             run_id=args.run_id,
             max_frame_bytes=args.max_frame_bytes,
+            **_usb_kwargs(args),
         )
     finally:
         if rc != 0:
@@ -2976,6 +3037,7 @@ def cmd_visual_sheet(args: argparse.Namespace) -> int:
                 interface=args.interface,
                 run_id=f"{args.run_id}-restore",
                 max_frame_bytes=args.max_frame_bytes,
+                **_usb_kwargs(args),
             )
 
     if rc != 0 or trace_path is None or not trace_path.is_file():
@@ -3178,11 +3240,24 @@ def cmd_parse_trace(args: argparse.Namespace) -> int:
     return 2
 
 
+def _usb_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "manufacturer_index": getattr(args, "manufacturer_index", None),
+        "model": getattr(args, "model", None),
+        "usb_bus": getattr(args, "usb_bus", None),
+        "usb_address": getattr(args, "usb_address", None),
+    }
+
+
 def _add_common_camera_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--camera", default=None, help="Camera IPv4/IPv6 address (omit for subnet broadcast)")
     parser.add_argument("--interface", default=None, help="IPv4 interface name for broadcast discovery")
     parser.add_argument("--manifest", default=DEFAULT_MANIFEST, help="Base body manifest YAML path")
     parser.add_argument("--manufacturer", default=DEFAULT_MANUFACTURER, help="Manufacturer YAML path")
+    parser.add_argument("--manufacturer-index", default=None, help="Manufacturer index YAML path (for raw USB sessions)")
+    parser.add_argument("--model", default=None, help="Model id inside --manufacturer-index (for raw USB sessions)")
+    parser.add_argument("--usb-bus", default=None, help="Explicit OS USB bus identifier (for raw USB sessions)")
+    parser.add_argument("--usb-address", type=int, default=None, help="Explicit OS USB device address 1..127")
     parser.add_argument("--connection", default=DEFAULT_CONNECTION, help="Manifest connection id")
     parser.add_argument("--terminal-name", default=DEFAULT_TERMINAL_NAME, help="PCSS terminalName parameter")
     parser.add_argument("--initiator-bin", default=None, help="Path to camera-initiator binary")
