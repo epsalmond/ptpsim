@@ -77,11 +77,13 @@ fn entry_steps(entry: &ModeEntry) -> &[Step] {
     entry.ptp_steps().expect("PTP mode entry")
 }
 
+const FIXTURE_JPEG: &[u8] = b"\xFF\xD8HELLOJPEG\xFF\xD9";
+
 fn engine_with_manifest(manifest: CameraManifest) -> Engine {
     let root = unique_temp_root("ptpsim-gate");
     let dir = root.join("DCIM/100_FUJI");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("DSCF0001.JPG"), b"\xFF\xD8HELLOJPEG\xFF\xD9").unwrap();
+    std::fs::write(dir.join("DSCF0001.JPG"), FIXTURE_JPEG).unwrap();
     let mut store = MediaStore::open(&root).unwrap();
     store.scan().unwrap();
     Engine::new(manifest, store)
@@ -274,9 +276,12 @@ fn drain_standard_object_queue(e: &mut Engine, first_tid: u32) -> Vec<u32> {
     let handles = standard_object_handles(e, first_tid);
     for (index, handle) in handles.iter().copied().enumerate() {
         let tid = first_tid + 1 + (index as u32 * 4);
-        assert_ok(&e.on_operation(&req(0x1008, tid, vec![handle]), None));
+        let metadata = data_of(e.on_operation(&req(0x1008, tid, vec![handle]), None));
+        let info = ObjectInfo::decode(&metadata).expect("queued object metadata");
         assert!(!data_of(e.on_operation(&req(0x100a, tid + 1, vec![handle]), None)).is_empty());
-        assert!(!data_of(e.on_operation(&req(0x1009, tid + 2, vec![handle]), None)).is_empty());
+        let object = data_of(e.on_operation(&req(0x1009, tid + 2, vec![handle]), None));
+        assert_eq!(object.len(), info.object_compressed_size as usize);
+        assert_eq!(object, FIXTURE_JPEG);
         assert_ok(&e.on_operation(&req(0x100b, tid + 3, vec![handle]), None));
     }
     assert!(standard_object_handles(e, first_tid + 100).is_empty());
