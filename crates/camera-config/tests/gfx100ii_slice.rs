@@ -2995,7 +2995,11 @@ fn bundled_manifests_classify_media_format_categories_cleanly() {
         ("fuji/gfx100ii/fw0230.yaml", vec![]),
         (
             "fuji/xa7/xa7.yaml",
-            vec![("0x3801", MediaFormatCategory::Jpeg)],
+            vec![
+                ("0x3801", MediaFormatCategory::Jpeg),
+                ("0xb103", MediaFormatCategory::Raw),
+                ("0xb982", MediaFormatCategory::Movie),
+            ],
         ),
         ("fuji/fuji-generic/fuji-generic.yaml", vec![]),
     ];
