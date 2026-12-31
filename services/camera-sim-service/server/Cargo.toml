@@ -1,0 +1,28 @@
+[package]
+name = "camera-sim-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "camera_sim_service"
+
+[dependencies]
+ptp-core = { workspace = true }
+camera-config = { workspace = true }
+camera-media-store = { workspace = true }
+camera-sim = { workspace = true }
+protocol-primitives = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+socket2 = "0.6"
+uuid = { version = "1", features = ["v4"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = "3"

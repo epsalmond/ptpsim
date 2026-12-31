@@ -1,5 +1,6 @@
 //! Entry point: parse config, bind, install a SIGTERM handler, and serve until
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -8,6 +9,9 @@ use camera_sim_service::{Config, Server, MAX_LIVEVIEW_FPS};
 use clap::Parser;
 
 mod logging;
+mod reporting;
+#[cfg(test)]
+mod reporting_tests;
 
 #[derive(Parser)]
 #[command(name = "camera-sim-service", about = "ptpsim camera simulator service")]
@@ -109,10 +113,29 @@ struct Args {
     color: logging::ColorChoice,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    logging::init(args.log_format, args.color);
+    run_with_reporting(args.log_format, args.color, serve(args))
+}
+
+fn run_with_reporting(
+    format: logging::LogFormat,
+    color: logging::ColorChoice,
+    service: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let reporting = reporting::Reporting::init();
+    logging::init(format, color, matches!(&reporting, Ok(Some(_))));
+    let _reporting = reporting.unwrap_or_else(|_| {
+        tracing::warn!("SENTRY_DSN is invalid. Sentry reporting is off.");
+        None
+    });
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(service)
+}
+
+async fn serve(args: Args) -> anyhow::Result<()> {
     let manifest_yaml = std::fs::read_to_string(&args.manifest)?;
     let startup_state = match args.startup_state.as_deref() {
         Some(path) => Some(load_startup_state(path)?),

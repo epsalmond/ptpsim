@@ -112,6 +112,15 @@ between runs with `POST /control/dated-card/reset` or restore the static
 `--media-root` scan with `DELETE /control/dated-card`. Ordinary file-backed
 cards and PCSS queue behavior stay unchanged when the fixture is not enabled.
 
+## Sentry error reporting
+
+Set `SENTRY_DSN` to report panics and error-level tracing events to Sentry.
+`SENTRY_ENVIRONMENT` and `SENTRY_RELEASE` label the events. An unset, empty,
+or invalid DSN disables reporting. Reports include stack frames and omit
+messages, payloads, tracing fields, and request data. Reports are rate-limited
+per process. Shutdown allows up to two seconds for pending reports.
+The image keeps function names and source line tables for stack traces.
+
 ## Startup state
 
 `--startup-state` accepts a read-only bind-mounted YAML or JSON state overlay.
