@@ -586,12 +586,15 @@ families:
             - bleSubscribe: { gatt: locationSyncCycle,     timeoutMs: 3000, tolerant: true }
 
         # X-A7 registration. Mirrors the wire behavior of the legacy vendor
-        # mobile app 4.10.2 as recorded in xa7/evidence/LEGACY_APP_4_10_2.md.
-        # Which event ends the camera's pairing screen is unknown (#355), so no
-        # step is marked `confirms: registration` and a completed walk does not
-        # show that the camera accepted the registration. A read or CCCD error
-        # callback does not stop the app's registration, so those steps are
-        # tolerant unless a comment gives the reason they are strict.
+        # mobile app 4.10.2 as recorded in xa7/evidence/LEGACY_APP_4_10_2.md
+        # and verified on fw 1.32 in xa7/evidence/XA7_FW132_SITTING_20261230.md.
+        # Controlled fresh-pair A/B runs (#606, #355) proved the camera leaves
+        # keyed pairing mode only after receiving the 7-byte 1-based-month
+        # localDateTime write in response to dateSyncState (01 00), which runs
+        # via notificationResponses rather than an inline step; accordingly no
+        # inline step is marked `confirms: registration` yet (#355). A read or
+        # CCCD error callback does not stop the app's registration, so those
+        # steps are tolerant unless a comment gives the reason they are strict.
         legacy-app-pair:
           mechanism: legacy-app-pair
           persist: [pairingKeyBytes, style, shortSerial, cameraSerial, ssid]
@@ -662,8 +665,9 @@ families:
 
         # X-A7 saved-key reconnect. The legacy vendor mobile app replays the
         # same registration queue with the saved key, so this plan shares the
-        # registration steps above. Which event ends the camera's pairing
-        # screen is unknown (#355); no step is marked `confirms: registration`.
+        # registration steps above. Fresh registration confirmation lives on
+        # the async localDateTime notification response rather than an inline
+        # step (#355); no inline step is marked `confirms: registration`.
         legacy-app-reconnect:
           mechanism: legacy-app-reconnect
           persist: [pairingKeyBytes, style, shortSerial, cameraSerial, ssid]
@@ -708,16 +712,17 @@ families:
             # 0x2902 CCCD (#621). The app reads it as 0 not launched or failed,
             # 1 launched and connectable, 2 launching, and 3 reserved or
             # automatic transfer (the launch ends as not connectable).
-            # Hardware runs on a paired X-A7 in shooting mode confirmed that
-            # both indication waits (01 00 in about 0.44 s to 1.2 s) and read
-            # polling (00 00 then 01 00 from about 1.1 s) observe 01 00 after
-            # function launch 04 00, while enabling indications sometimes
-            # immediately indicates 00 00. This plan keeps read polling so an
-            # immediate 00 00 on subscribe or pre-launch reads do not fail the
-            # launch: 0 and 2 keep polling, and 3 ends with ConditionRejected.
-            # The 1000 ms interval and 45000 ms timeout are client policy.
-            # Launch values 01 00, 02 00, and 03 00 and AP-state values other
-            # than 00 00 and 01 00 remain unverified on hardware.
+            # Hardware runs on a paired X-A7 (fw 1.32,
+            # xa7/evidence/XA7_FW132_SITTING_20261230.md) verified all five
+            # launch values (01 00 through 05 00) reach apState 01 00 in about
+            # 0.45 s to 1.29 s (01 00..04 00 proceed to legacyApp82 Init; 05 00
+            # launches the AP then rejects legacyApp82 Init), while enabling
+            # indications sometimes immediately indicates 00 00. This plan keeps
+            # read polling so an immediate 00 00 on subscribe or pre-launch
+            # reads do not fail the launch: 0 and 2 keep polling, and 3 ends
+            # with ConditionRejected. The 1000 ms interval and 45000 ms timeout
+            # are client policy. AP-state values other than 00 00 and 01 00
+            # remain unverified on hardware.
             - bleAwaitUntil:
                 source: { read: apState }
                 capture: { at: 0, length: 2, encoding: u16-le, name: apState }
@@ -731,10 +736,11 @@ families:
                 intervalMs: 1000
             - bleRead: { gatt: cameraSSIDNameString, encoding: utf8-cstring, captureAs: ssid }
           # The same Wi-Fi handoff policy as ble-establish-wifi-ap (schema
-          # §11.31). Hardware runs on a paired X-A7 saw the open AP become
-          # visible within about 16 s of launch (#621), which fits inside
-          # settleMs (4000) plus associationTimeoutMs (20000). Wi-Fi client
-          # join and PTP/IP session-open timing remain unverified for this body.
+          # §11.31). Hardware runs on a paired X-A7 (fw 1.32) saw the open AP
+          # beacon appear in 5.9 s to 6.4 s, association in 2.0 s to 2.3 s,
+          # DHCP in 0.1 s to 1.2 s, and legacyApp82 Init + OpenSession in <5 ms
+          # (xa7/evidence/XA7_FW132_SITTING_20261230.md), fitting cleanly
+          # inside settleMs (4000) plus associationTimeoutMs (20000).
           wifiHandoff:
             maxAttempts: 2
             retryDelayMs: 2000
@@ -838,8 +844,12 @@ families:
                 timeoutMs: 30000
 
 
-  # Observed on the X-A7. The queue above provides the CCCD, while the
-  # response remains available for later requests on the same BLE link (#606).
+  # Observed and causally proven on X-A7 fw 1.32 (#606,
+  # xa7/evidence/XA7_FW132_SITTING_20261230.md): controlled fresh-pair A/B runs
+  # showed the camera stays keyed if this 7-byte 1-based-month localDateTime
+  # write is withheld and transitions to keyless pairing-complete immediately
+  # after the write is acknowledged. The queue above provides the CCCD, while
+  # the response remains available for later requests on the same BLE link.
   legacy-app-date-sync:
     ble:
       gatt:

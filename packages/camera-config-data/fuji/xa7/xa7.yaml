@@ -12,6 +12,9 @@ evidence:
   legacyApp4102:
     kind: doc
     path: "evidence/LEGACY_APP_4_10_2.md"
+  fw132Sitting20261230:
+    kind: doc
+    path: "evidence/XA7_FW132_SITTING_20261230.md"
 
 values:
   legacyAppClientIpv4:
@@ -85,11 +88,18 @@ connections:
       whenReasons: ["0x2019"]
     commandFraming: usb
     eventFraming: usb
+    # Hardware runs on fw 1.32 (fw132Sitting20261230) confirmed GetPartialObject
+    # (0x101b) returns byte-exact slices on both JPEG (0x3801) and MP4 (0xb982)
+    # over Wi-Fi photo-viewer and USB Card Reader (plus 0xb103 RAF over USB).
+    # Keep wholeObject declared here until a chunked photo-viewer readAction is
+    # wired and tested end-to-end; note also that in Wi-Fi photo-viewer, 0x1007
+    # and 0x1006 return 0 and handles are 1-based sequential 1..=0xD222
+    # newest-first.
     objectTransfer:
       strategy: wholeObject
       resumePolicy: restartFromZero
       readAction: getObject
-      formats: { "0x3801": experimental }
+      formats: { "0x3801": confirmed, "0xb982": confirmed }
     liveViewDelivery: { kind: stream }
     commandListenerVolatile: true
     discovery: { mechanism: ble, announces: camera }
@@ -98,6 +108,10 @@ connections:
       command: 55740
       event: 55741
       liveView: 55742
+    # Sending legacyAppClose (08000000ffffffff) after CloseSession powers off
+    # the X-A7 rear LCD and stops BLE advertising; closing after CloseSession
+    # without the sentinel returns the body to live shooting with BLE keyless
+    # advertising still active (fw132Sitting20261230).
     transportClose: { sentinel: legacyAppClose, when: feature-exit }
     init:
       identity:
@@ -277,22 +291,38 @@ modes:
     detect: { prop: "0xdf01", eq: 7 }
 
 operations:
-  "0x1001": { name: GetDeviceInfo, owner: standard-ptp, connections: [legacy-app], evidence: [legacyApp4102] }
-  "0x1002": { name: OpenSession, owner: standard-ptp, connections: [legacy-app], evidence: [legacyApp4102] }
-  "0x1003": { name: CloseSession, owner: standard-ptp, connections: [legacy-app], evidence: [legacyApp4102] }
-  "0x1007": { name: GetObjectHandles, owner: standard-ptp, modes: [photo-viewer], connections: [legacy-app], evidence: [legacyApp4102] }
-  "0x1008": { name: GetObjectInfo, owner: standard-ptp, modes: [photo-viewer], connections: [legacy-app], evidence: [legacyApp4102] }
-  "0x1009": { name: GetObject, owner: standard-ptp, modes: [photo-viewer], connections: [legacy-app], evidence: [legacyApp4102] }
-  "0x100a": { name: GetThumb, owner: standard-ptp, modes: [photo-viewer], connections: [legacy-app], evidence: [legacyApp4102] }
-  "0x1014": { name: GetDevicePropDesc, owner: standard-ptp, connections: [legacy-app], evidence: [legacyApp4102] }
-  "0x1015": { name: GetDevicePropValue, owner: standard-ptp, connections: [legacy-app], evidence: [legacyApp4102] }
-  "0x1016": { name: SetDevicePropValue, owner: standard-ptp, connections: [legacy-app], evidence: [legacyApp4102] }
-  "0x1018": { name: TerminateOpenCapture, owner: standard-ptp, modes: [remote-shooting], connections: [legacy-app], evidence: [legacyApp4102] }
-  "0x101c": { name: InitiateOpenCapture, owner: standard-ptp, modes: [remote-shooting], connections: [legacy-app], evidence: [legacyApp4102] }
+  "0x1001": { name: GetDeviceInfo, owner: standard-ptp, connections: [legacy-app], evidence: [legacyApp4102, fw132Sitting20261230] }
+  "0x1002": { name: OpenSession, owner: standard-ptp, connections: [legacy-app], evidence: [legacyApp4102, fw132Sitting20261230] }
+  "0x1003": { name: CloseSession, owner: standard-ptp, connections: [legacy-app], evidence: [legacyApp4102, fw132Sitting20261230] }
+  "0x1004": { name: GetStorageIDs, owner: standard-ptp, modes: [photo-viewer], connections: [legacy-app], evidence: [fw132Sitting20261230] }
+  "0x1005": { name: GetStorageInfo, owner: standard-ptp, modes: [photo-viewer], connections: [legacy-app], evidence: [fw132Sitting20261230] }
+  "0x1006": { name: GetNumObjects, owner: standard-ptp, modes: [photo-viewer], connections: [legacy-app], evidence: [fw132Sitting20261230] }
+  "0x1007": { name: GetObjectHandles, owner: standard-ptp, modes: [photo-viewer], connections: [legacy-app], evidence: [legacyApp4102, fw132Sitting20261230] }
+  "0x1008": { name: GetObjectInfo, owner: standard-ptp, modes: [photo-viewer], connections: [legacy-app], evidence: [legacyApp4102, fw132Sitting20261230] }
+  "0x1009": { name: GetObject, owner: standard-ptp, modes: [photo-viewer], connections: [legacy-app], evidence: [legacyApp4102, fw132Sitting20261230] }
+  "0x100a": { name: GetThumb, owner: standard-ptp, modes: [photo-viewer], connections: [legacy-app], evidence: [legacyApp4102, fw132Sitting20261230] }
+  "0x100e": { name: InitiateCapture, owner: standard-ptp, modes: [remote-shooting], connections: [legacy-app], evidence: [fw132Sitting20261230] }
+  "0x1014": { name: GetDevicePropDesc, owner: standard-ptp, connections: [legacy-app], evidence: [legacyApp4102, fw132Sitting20261230] }
+  "0x1015": { name: GetDevicePropValue, owner: standard-ptp, connections: [legacy-app], evidence: [legacyApp4102, fw132Sitting20261230] }
+  "0x1016": { name: SetDevicePropValue, owner: standard-ptp, connections: [legacy-app], evidence: [legacyApp4102, fw132Sitting20261230] }
+  "0x1018": { name: TerminateOpenCapture, owner: standard-ptp, modes: [remote-shooting], connections: [legacy-app], evidence: [legacyApp4102, fw132Sitting20261230] }
+  "0x101b": { name: GetPartialObject, owner: standard-ptp, modes: [photo-viewer], connections: [legacy-app], evidence: [fw132Sitting20261230] }
+  "0x101c": { name: InitiateOpenCapture, owner: standard-ptp, modes: [remote-shooting], connections: [legacy-app], evidence: [legacyApp4102, fw132Sitting20261230] }
+  "0x9020": { name: StartMovieRecord, owner: fuji, modes: [remote-shooting], connections: [legacy-app], evidence: [fw132Sitting20261230] }
+  "0x9021": { name: StopMovieRecord, owner: fuji, modes: [remote-shooting], connections: [legacy-app], evidence: [fw132Sitting20261230] }
+  "0x9022": { name: GetCapturePostview, owner: fuji, modes: [remote-shooting], connections: [legacy-app], evidence: [fw132Sitting20261230] }
+  "0x9026": { name: StartAutofocus, owner: fuji, modes: [remote-shooting], connections: [legacy-app], evidence: [fw132Sitting20261230] }
+  "0x9027": { name: CancelAutofocus, owner: fuji, modes: [remote-shooting], connections: [legacy-app], evidence: [fw132Sitting20261230] }
+  "0x902b": { name: GetDevicePropDescList, owner: fuji, modes: [remote-shooting], connections: [legacy-app], evidence: [fw132Sitting20261230] }
+  "0x902c": { name: StepShutterSpeed, owner: fuji, modes: [remote-shooting], connections: [legacy-app], evidence: [fw132Sitting20261230] }
+  "0x902d": { name: StepAperture, owner: fuji, modes: [remote-shooting], connections: [legacy-app], evidence: [fw132Sitting20261230] }
+  "0x902e": { name: StepExposureBias, owner: fuji, modes: [remote-shooting], connections: [legacy-app], evidence: [fw132Sitting20261230] }
 
 media:
   formats:
     "0x3801": { name: exifJpeg, vendor: standard, category: jpeg, isPhotosCompatible: true }
+    "0xb982": { name: mp4, vendor: standard, category: movie, isPhotosCompatible: true }
+    "0xb103": { name: fujiRaw, vendor: fuji, category: raw, isPhotosCompatible: false }
 
 properties:
   "0xd212":
