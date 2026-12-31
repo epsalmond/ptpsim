@@ -8,10 +8,19 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{logging, run_with_reporting, Config, Server};
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::{Layer, Registry};
+
+use super::{logging, reporting, run_with_reporting, Config, Server};
 
 const FIXTURE_MODE: &str = "PTPSIM_REPORTING_TEST_CHILD";
 const PRIVATE_DATA: &str = "private-fixture-data";
+
+#[test]
+fn error_layer_leaves_lower_levels_disabled() {
+    let layer = reporting::error_layer::<Registry>();
+    assert_eq!(layer.max_level_hint(), Some(LevelFilter::ERROR));
+}
 
 #[tokio::test]
 async fn reports_errors_and_task_panics_without_application_data() {

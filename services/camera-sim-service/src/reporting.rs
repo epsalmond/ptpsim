@@ -11,6 +11,7 @@ use sentry::integrations::{
 use sentry::protocol::{Context as EventContext, Event, Exception, Frame, Mechanism, TemplateInfo};
 use sentry::transports::UreqHttpTransportOptions;
 use sentry::{Client, ClientOptions, Hub, Level, Transport, TransportFactory, TransportOptions};
+use tracing::level_filters::LevelFilter;
 use tracing::{Metadata, Subscriber};
 use tracing_subscriber::layer::{Context, Filter, Layer};
 use tracing_subscriber::registry::LookupSpan;
@@ -146,6 +147,11 @@ impl ReportLimit {
 impl<S: Subscriber> Filter<S> for ReportLimit {
     fn enabled(&self, metadata: &Metadata<'_>, _: &Context<'_, S>) -> bool {
         metadata.is_event() && *metadata.level() == tracing::Level::ERROR
+    }
+
+    // Without a hint, tracing enables every TRACE and DEBUG call site process-wide.
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(LevelFilter::ERROR)
     }
 
     fn event_enabled(&self, event: &tracing::Event<'_>, _: &Context<'_, S>) -> bool {
