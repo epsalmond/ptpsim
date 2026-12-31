@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,10 +22,18 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(60);
 const SITES_PER_INTERVAL: usize = 4;
 
 pub struct Reporting(Arc<Client>);
+pub struct InvalidDsn;
 
 impl Reporting {
-    pub fn init() -> Option<Self> {
-        let dsn = std::env::var("SENTRY_DSN").ok()?.trim().parse().ok()?;
+    pub fn init() -> Result<Option<Self>, InvalidDsn> {
+        let Some(value) = std::env::var_os("SENTRY_DSN") else {
+            return Ok(None);
+        };
+        let value = value.to_str().ok_or(InvalidDsn)?.trim();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        let dsn = value.parse().map_err(|_| InvalidDsn)?;
         let mut options = ClientOptions::new()
             .default_integrations(false)
             .add_integration(AttachStacktraceIntegration)
@@ -42,7 +51,7 @@ impl Reporting {
         let client = Arc::new(Client::from(sentry::apply_defaults(options)));
         Hub::main().bind_client(Some(client.clone()));
         install_panic_hook();
-        Some(Self(client))
+        Ok(Some(Self(client)))
     }
 }
 
@@ -93,7 +102,7 @@ fn install_panic_hook() {
         if limit.allow(site) {
             let mut event = integration.event_from_panic_info(info);
             event.template = site.map(|(file, line)| TemplateInfo {
-                filename: basename(file),
+                abs_path: Some(file.to_owned()),
                 lineno: Some(u64::from(line)),
                 ..Default::default()
             });
@@ -161,12 +170,12 @@ impl<S: Subscriber> Filter<S> for ReportLimit {
 }
 
 fn sanitize_event(mut event: Event<'static>) -> Option<Event<'static>> {
-    let (kind, description) = match event.level {
-        Level::Fatal => ("panic", "Rust panic"),
-        Level::Error => ("tracing", "Rust error event"),
+    let (kind, label) = match event.level {
+        Level::Fatal => ("panic", "panic"),
+        Level::Error => ("tracing", "error"),
         _ => return None,
     };
-    let stacktrace = event
+    let mut stacktrace = event
         .exception
         .iter_mut()
         .rev()
@@ -176,39 +185,52 @@ fn sanitize_event(mut event: Event<'static>) -> Option<Event<'static>> {
                 .threads
                 .iter_mut()
                 .find_map(|thread| thread.stacktrace.take())
-        })
-        .map(|mut trace| {
-            for frame in &mut trace.frames {
-                *frame = Frame {
-                    function: frame.function.take(),
-                    module: frame.module.take(),
-                    filename: frame.filename.as_deref().and_then(basename),
-                    lineno: frame.lineno,
-                    colno: frame.colno,
-                    in_app: frame.in_app,
-                    ..Default::default()
-                };
-            }
-            trace.registers.clear();
-            trace
         });
-    // The tracing integration derives this context from call-site metadata.
-    let template = event.template.take().or_else(|| {
-        let EventContext::Other(location) = event.contexts.get("Rust Tracing Location")? else {
-            return None;
-        };
-        Some(TemplateInfo {
-            filename: location
-                .get("file")
-                .and_then(|file| file.as_str())
-                .and_then(basename),
-            lineno: location.get("line").and_then(|line| line.as_u64()),
-            ..Default::default()
-        })
-    });
+    let mut description = format!("Rust {label}");
+    let mut fingerprint = None;
+    let mut template = None;
+    if let Some(source) = SourceLocation::from_event(&event) {
+        let frames = stacktrace.as_ref().map_or(&[][..], |trace| &trace.frames);
+        let function = source.function(frames);
+        let module = source
+            .module
+            .or_else(|| function.and_then(module_from_function));
+        if let Some(filename) = basename(source.file) {
+            description = match module {
+                Some(module) => format!("{label} in {module} ({filename})"),
+                None => format!("{label} in {filename}"),
+            };
+            template = Some(TemplateInfo {
+                filename: Some(filename),
+                lineno: source.line,
+                ..Default::default()
+            });
+        }
+        if let (Some(module), Some(function)) = (module, function) {
+            fingerprint = Some(Cow::Owned(vec![
+                Cow::Borrowed(kind),
+                Cow::Owned(module.to_owned()),
+                Cow::Owned(function.to_owned()),
+            ]));
+        }
+    }
+    if let Some(trace) = &mut stacktrace {
+        for frame in &mut trace.frames {
+            *frame = Frame {
+                function: frame.function.take(),
+                module: frame.module.take(),
+                filename: frame.filename.as_deref().and_then(basename),
+                lineno: frame.lineno,
+                colno: frame.colno,
+                in_app: frame.in_app,
+                ..Default::default()
+            };
+        }
+        trace.registers.clear();
+    }
     // Only copy diagnostic metadata. Messages, fields and panic values can contain payloads.
     event.contexts.retain(|key, _| key == "rust");
-    Some(Event {
+    let mut sanitized = Event {
         event_id: event.event_id,
         timestamp: event.timestamp,
         level: event.level,
@@ -220,7 +242,7 @@ fn sanitize_event(mut event: Event<'static>) -> Option<Event<'static>> {
         template,
         exception: vec![Exception {
             ty: kind.into(),
-            value: Some(description.into()),
+            value: Some(description),
             stacktrace,
             mechanism: Some(Mechanism {
                 ty: kind.into(),
@@ -231,7 +253,80 @@ fn sanitize_event(mut event: Event<'static>) -> Option<Event<'static>> {
         }]
         .into(),
         ..Default::default()
-    })
+    };
+    if let Some(fingerprint) = fingerprint {
+        sanitized.fingerprint = fingerprint;
+    }
+    Some(sanitized)
+}
+
+struct SourceLocation<'a> {
+    module: Option<&'a str>,
+    file: &'a str,
+    line: Option<u64>,
+}
+
+impl<'a> SourceLocation<'a> {
+    fn from_event(event: &'a Event<'_>) -> Option<Self> {
+        if let Some(template) = &event.template {
+            return Some(Self {
+                module: None,
+                file: template.abs_path.as_deref()?,
+                line: template.lineno,
+            });
+        }
+        // This SDK context comes from tracing call-site metadata.
+        let EventContext::Other(location) = event.contexts.get("Rust Tracing Location")? else {
+            return None;
+        };
+        Some(Self {
+            module: location
+                .get("module_path")
+                .and_then(|module| module.as_str()),
+            file: location.get("file")?.as_str()?,
+            line: location.get("line").and_then(|line| line.as_u64()),
+        })
+    }
+
+    fn function<'frame>(&self, frames: &'frame [Frame]) -> Option<&'frame str> {
+        let line = self.line?;
+        frames.iter().rev().find_map(|frame| {
+            let file = frame.abs_path.as_deref()?;
+            let source = Path::new(self.file);
+            if frame.lineno != Some(line)
+                || !(Path::new(file).ends_with(source) || source.ends_with(file))
+            {
+                return None;
+            }
+            let function = frame
+                .function
+                .as_deref()?
+                .split("::{closure")
+                .next()?
+                .split("::{{closure")
+                .next()?;
+            (!function.starts_with('{') && function != "<unknown>").then_some(function)
+        })
+    }
+}
+
+fn module_from_function(function: &str) -> Option<&str> {
+    let (module, _) = function.split("::<").next()?.rsplit_once("::")?;
+    // Rust symbols for methods can use the `<module::Type>::method` form.
+    let module = match module.strip_prefix('<') {
+        Some(implementation) => {
+            implementation
+                .split(['<', ' ', '>'])
+                .next()?
+                .rsplit_once("::")?
+                .0
+        }
+        None => module,
+    };
+    module
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b':' | b'_'))
+        .then_some(module)
 }
 
 fn basename(file: &str) -> Option<String> {

@@ -124,7 +124,11 @@ fn run_with_reporting(
     service: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
     let reporting = reporting::Reporting::init();
-    logging::init(format, color, reporting.is_some());
+    logging::init(format, color, matches!(&reporting, Ok(Some(_))));
+    let _reporting = reporting.unwrap_or_else(|_| {
+        tracing::warn!("SENTRY_DSN is invalid. Sentry reporting is off.");
+        None
+    });
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

@@ -15,6 +15,8 @@ use super::{logging, reporting, run_with_reporting, Config, Server};
 
 const FIXTURE_MODE: &str = "PTPSIM_REPORTING_TEST_CHILD";
 const PRIVATE_DATA: &str = "private-fixture-data";
+const INVALID_DSN: &str = "invalid-dsn-fixture-value";
+const INVALID_DSN_WARNING: &str = "SENTRY_DSN is invalid. Sentry reporting is off.";
 
 #[test]
 fn error_layer_leaves_lower_levels_disabled() {
@@ -24,7 +26,7 @@ fn error_layer_leaves_lower_levels_disabled() {
 
 #[tokio::test]
 async fn reports_errors_and_task_panics_without_application_data() {
-    let (envelopes, _) = run_fixture(Some("valid"), false).await;
+    let (envelopes, _, _) = run_fixture(Some("valid"), false).await;
     let mut events = envelopes
         .iter()
         .flat_map(|body| {
@@ -45,14 +47,16 @@ async fn reports_errors_and_task_panics_without_application_data() {
     events.sort_by_key(|event| event["level"].as_str() == Some("fatal"));
     assert_eq!(
         events.len(),
-        2,
-        "one event each for the repeated error and the panic"
+        4,
+        "three error sites and one panic, with repeats suppressed"
     );
 
-    for (event, (kind, function)) in events
-        .iter()
-        .zip([("tracing", "emit_test_errors"), ("panic", "panic_in_task")])
-    {
+    for (event, (kind, label, function)) in events.iter().zip([
+        ("tracing", "error", "emit_test_errors"),
+        ("tracing", "error", "emit_test_errors"),
+        ("tracing", "error", "emit_other_error"),
+        ("panic", "panic", "panic_in_task"),
+    ]) {
         assert_eq!(event["release"], "test-release");
         assert_eq!(event["environment"], "test-environment");
         for key in [
@@ -68,6 +72,10 @@ async fn reports_errors_and_task_panics_without_application_data() {
         assert!(event["contexts"].get("trace").is_none());
         let exception = &event["exception"]["values"][0];
         assert_eq!(exception["mechanism"]["type"], kind);
+        assert_eq!(
+            exception["value"].as_str().unwrap(),
+            format!("{label} in camera_sim_service::reporting_tests (reporting_tests.rs)")
+        );
         let frames = exception["stacktrace"]["frames"].as_array().unwrap();
         assert!(
             frames.iter().any(|frame| {
@@ -81,20 +89,44 @@ async fn reports_errors_and_task_panics_without_application_data() {
         );
         assert!(frames.iter().all(|frame| frame.get("abs_path").is_none()));
     }
+    assert_ne!(
+        events[0]["template"]["lineno"],
+        events[1]["template"]["lineno"]
+    );
+    assert!(events.iter().all(|event| event["fingerprint"].is_array()));
+    assert_eq!(events[0]["fingerprint"], events[1]["fingerprint"]);
+    assert_ne!(events[0]["fingerprint"], events[2]["fingerprint"]);
     assert!(envelopes.iter().all(|body| !body.contains(PRIVATE_DATA)));
 }
 
 #[tokio::test]
 async fn missing_empty_and_invalid_dsn_disable_reporting() {
-    for dsn in [None, Some(""), Some("invalid")] {
-        let (envelopes, _) = run_fixture(dsn, false).await;
+    for dsn in [None, Some(""), Some(INVALID_DSN)] {
+        let (envelopes, _, stdout) = run_fixture(dsn, false).await;
         assert!(envelopes.is_empty());
+        assert!(!stdout.contains(INVALID_DSN));
+        let warnings: Vec<Value> = stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|entry| entry["level"] == "WARN")
+            .collect();
+        if dsn == Some(INVALID_DSN) {
+            let invalid_dsn_warnings: Vec<_> = warnings
+                .iter()
+                .filter(|entry| entry["fields"]["message"] == INVALID_DSN_WARNING)
+                .collect();
+            assert_eq!(invalid_dsn_warnings.len(), 1);
+        } else {
+            assert!(warnings
+                .iter()
+                .all(|entry| entry["fields"]["message"] != INVALID_DSN_WARNING));
+        }
     }
 }
 
 #[tokio::test]
 async fn unresponsive_intake_does_not_block_tasks_or_shutdown() {
-    let (envelopes, elapsed) = run_fixture(Some("valid"), true).await;
+    let (envelopes, elapsed, _) = run_fixture(Some("valid"), true).await;
     assert_eq!(
         envelopes.len(),
         1,
@@ -106,7 +138,7 @@ async fn unresponsive_intake_does_not_block_tasks_or_shutdown() {
     );
 }
 
-async fn run_fixture(dsn: Option<&str>, silent: bool) -> (Vec<String>, Duration) {
+async fn run_fixture(dsn: Option<&str>, silent: bool) -> (Vec<String>, Duration, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -135,7 +167,10 @@ async fn run_fixture(dsn: Option<&str>, silent: bool) -> (Vec<String>, Duration)
         .env(FIXTURE_MODE, if silent { "silent" } else { "normal" })
         .env("SENTRY_RELEASE", "test-release")
         .env("SENTRY_ENVIRONMENT", "test-environment")
-        .env("RUST_LOG", "off")
+        .env(
+            "RUST_LOG",
+            if dsn == Some("valid") { "off" } else { "warn" },
+        )
         .env("TOKIO_WORKER_THREADS", "2")
         .kill_on_drop(true)
         .stdout(Stdio::piped())
@@ -173,7 +208,11 @@ async fn run_fixture(dsn: Option<&str>, silent: bool) -> (Vec<String>, Duration)
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    (std::iter::from_fn(|| rx.try_recv().ok()).collect(), elapsed)
+    (
+        std::iter::from_fn(|| rx.try_recv().ok()).collect(),
+        elapsed,
+        String::from_utf8(output.stdout).unwrap(),
+    )
 }
 
 async fn read_intake_request(stream: &mut BufReader<TcpStream>) -> String {
@@ -257,7 +296,8 @@ fn reporting_fixture() {
 
 async fn emit_failures() {
     emit_test_errors();
-    let panic = tokio::spawn(async { panic_in_task() });
+    emit_other_error();
+    let panic = tokio::spawn(async { PanicFixture::panic_in_task() });
     assert!(tokio::time::timeout(Duration::from_secs(1), panic)
         .await
         .expect("panic reporting must not wait for the intake")
@@ -275,9 +315,19 @@ fn emit_test_errors() {
             "error: {PRIVATE_DATA}"
         );
     }
+    tracing::error!("shifted error: {PRIVATE_DATA}");
 }
 
 #[inline(never)]
-fn panic_in_task() {
-    panic!("task panic: {PRIVATE_DATA}");
+fn emit_other_error() {
+    tracing::error!("other error: {PRIVATE_DATA}");
+}
+
+struct PanicFixture;
+
+impl PanicFixture {
+    #[inline(never)]
+    fn panic_in_task() {
+        panic!("task panic: {PRIVATE_DATA}");
+    }
 }
