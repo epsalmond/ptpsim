@@ -200,10 +200,38 @@ fn xa7_init_contract_fails_closed_on_shape_drift() {
 fn xa7_manifest_contains_only_public_relative_evidence_paths() {
     let yaml = body_text();
     let manifest = CameraManifest::from_yaml(&yaml).expect("X-A7 manifest loads");
-    let evidence_path = &manifest.evidence["legacyApp4102"].path;
-    assert_eq!(evidence_path, "evidence/LEGACY_APP_4_10_2.md");
-    assert!(PathBuf::from(evidence_path).is_relative());
-    assert!(!evidence_path.starts_with('~'));
+    assert_eq!(
+        manifest.evidence["legacyApp4102"].path,
+        "evidence/LEGACY_APP_4_10_2.md"
+    );
+    assert_eq!(
+        manifest.evidence["fw132Sitting20261230"].path,
+        "evidence/XA7_FW132_SITTING_20261230.md"
+    );
+    for (key, entry) in &manifest.evidence {
+        let path = PathBuf::from(&entry.path);
+        assert!(path.is_relative(), "evidence {key} path must be relative");
+        assert!(
+            !entry.path.starts_with('~'),
+            "evidence {key} uses home path"
+        );
+    }
+    for code in [
+        "0x1004", "0x1006", "0x100e", "0x101b", "0x9020", "0x9021", "0x9022", "0x9026", "0x9027",
+        "0x902b", "0x902c", "0x902d", "0x902e",
+    ] {
+        assert!(
+            manifest.operations.contains_key(code),
+            "missing fw 1.32 verified operation {code}"
+        );
+    }
+    let media = manifest.media.as_ref().expect("X-A7 media table");
+    for code in ["0x3801", "0xb982", "0xb103"] {
+        assert!(
+            media.formats.contains_key(code),
+            "missing verified media format {code}"
+        );
+    }
 }
 
 /// The legacy vendor mobile app continues past read and CCCD error callbacks,
