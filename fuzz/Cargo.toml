@@ -14,7 +14,7 @@ camera-config = { path = "../crates/camera-config" }
 ptp-core = { path = "../crates/ptp-core" }
 protocol-primitives = { path = "../crates/protocol-primitives" }
 camera-protocol-ffi = { path = "../crates/camera-protocol-ffi" }
-camera-sim-service = { path = "../services/camera-sim-service" }
+camera-sim-server = { path = "../services/camera-sim-service/server" }
 camera-sim-tui = { path = "../tools/camera-sim-tui" }
 camera-initiator = { path = "../tools/camera-initiator", features = ["fuzzing"] }
 camera-media-store = { path = "../crates/camera-media-store", features = ["fuzzing"] }

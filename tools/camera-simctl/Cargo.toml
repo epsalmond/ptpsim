@@ -14,6 +14,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-camera-sim-service = { path = "../../services/camera-sim-service" }
+camera-sim-server = { path = "../../services/camera-sim-service/server" }
 tempfile = "3"
 tokio = { workspace = true }

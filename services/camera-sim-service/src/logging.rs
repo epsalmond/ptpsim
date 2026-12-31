@@ -1,7 +1,10 @@
 use std::io::IsTerminal;
 
 use clap::ValueEnum;
+use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
+
+use crate::reporting;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum LogFormat {
@@ -17,7 +20,7 @@ pub enum ColorChoice {
     Never,
 }
 
-pub fn init(format: LogFormat, color: ColorChoice) {
+pub fn init(format: LogFormat, color: ColorChoice, report_errors: bool) {
     let terminal = std::io::stdout().is_terminal();
     let format = match format {
         LogFormat::Auto if terminal => LogFormat::Compact,
@@ -30,16 +33,23 @@ pub fn init(format: LogFormat, color: ColorChoice) {
         ColorChoice::Never => false,
     };
 
+    let registry = tracing_subscriber::registry().with(report_errors.then(reporting::error_layer));
     match format {
-        LogFormat::Json => tracing_subscriber::fmt()
-            .with_env_filter(env_filter())
-            .with_ansi(false)
-            .json()
+        LogFormat::Json => registry
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .json()
+                    .with_filter(env_filter()),
+            )
             .init(),
-        LogFormat::Compact | LogFormat::Auto => tracing_subscriber::fmt()
-            .with_env_filter(env_filter())
-            .with_ansi(ansi)
-            .compact()
+        LogFormat::Compact | LogFormat::Auto => registry
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(ansi)
+                    .compact()
+                    .with_filter(env_filter()),
+            )
             .init(),
     }
 }

@@ -8,6 +8,7 @@ members = [
     "crates/protocol-primitives",
     "crates/camera-protocol-ffi",
     "services/camera-sim-service",
+    "services/camera-sim-service/server",
     "tools/camera-initiator",
     "tools/camera-simctl",
     "tools/camera-sim-tui",
@@ -56,3 +57,13 @@ rustix = { version = "1", features = ["fs"] }
 
 [profile.release]
 strip = true
+
+[profile.service-release]
+inherits = "release"
+strip = "none"
+
+[profile.service-release.package.camera-sim-service]
+debug = "line-tables-only"
+
+[profile.service-release.package.camera-sim-server]
+debug = "line-tables-only"

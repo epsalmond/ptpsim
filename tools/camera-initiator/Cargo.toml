@@ -30,4 +30,4 @@ tempfile = "3"
 [dev-dependencies]
 camera-config = { path = "../../crates/camera-config" }
 camera-sim = { path = "../../crates/camera-sim" }
-camera-sim-service = { path = "../../services/camera-sim-service" }
+camera-sim-server = { path = "../../services/camera-sim-service/server" }

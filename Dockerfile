@@ -63,7 +63,8 @@ RUN case "$TARGETARCH" in \
 FROM target AS dependencies
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY --from=planner /build/recipe.json .
-RUN cargo chef cook --release --zigbuild \
+# Keep symbol names and source line tables for service crash reports.
+RUN cargo chef cook --profile service-release --zigbuild \
       --target "$(cat /tmp/rust-target)" \
       --bin camera-sim-service \
       --recipe-path recipe.json
@@ -72,9 +73,9 @@ FROM dependencies AS builder
 COPY crates ./crates
 COPY services ./services
 COPY packages ./packages
-RUN cargo zigbuild --release -p camera-sim-service --bin camera-sim-service \
+RUN cargo zigbuild --profile service-release -p camera-sim-service --bin camera-sim-service \
       --target "$(cat /tmp/rust-target).2.36" \
- && cp "target/$(cat /tmp/rust-target)/release/camera-sim-service" \
+ && cp "target/$(cat /tmp/rust-target)/service-release/camera-sim-service" \
       /build/camera-sim-service
 
 # The target runtime contains no RUN instruction. Selecting the arm64 Debian
