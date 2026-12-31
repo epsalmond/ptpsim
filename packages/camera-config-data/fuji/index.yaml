@@ -588,12 +588,12 @@ families:
         # X-A7 registration. Mirrors the wire behavior of the legacy vendor
         # mobile app 4.10.2 as recorded in xa7/evidence/LEGACY_APP_4_10_2.md
         # and verified on fw 1.32 in xa7/evidence/XA7_FW132_SITTING_20261230.md.
-        # Controlled fresh-pair A/B runs (#606, #355) proved the camera leaves
-        # keyed pairing mode only after receiving the 7-byte 1-based-month
-        # localDateTime write in response to dateSyncState (01 00), which runs
-        # via notificationResponses rather than an inline step; accordingly no
-        # inline step is marked `confirms: registration` yet (#355). A read or
-        # CCCD error callback does not stop the app's registration, so those
+        # Controlled fresh-pair A/B runs (#606, #355) showed the camera stayed
+        # keyed when the 7-byte 1-based-month localDateTime write was withheld
+        # and transitioned to keyless registration-complete after acknowledging
+        # it in response to dateSyncState (01 00). Because that write runs via
+        # notificationResponses rather than an inline step, no inline step is
+        # marked `confirms: registration` yet (#355). A read or CCCD error callback does not stop the app's registration, so those
         # steps are tolerant unless a comment gives the reason they are strict.
         legacy-app-pair:
           mechanism: legacy-app-pair

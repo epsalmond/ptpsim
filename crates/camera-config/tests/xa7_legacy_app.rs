@@ -211,11 +211,14 @@ fn xa7_manifest_contains_only_public_relative_evidence_paths() {
     for (key, entry) in &manifest.evidence {
         let path = PathBuf::from(&entry.path);
         assert!(path.is_relative(), "evidence {key} path must be relative");
-        assert!(!entry.path.starts_with('~'), "evidence {key} uses home path");
+        assert!(
+            !entry.path.starts_with('~'),
+            "evidence {key} uses home path"
+        );
     }
     for code in [
-        "0x1004", "0x1005", "0x1006", "0x100e", "0x101b", "0x9020", "0x9021", "0x9022", "0x9026",
-        "0x9027", "0x902b", "0x902c", "0x902d", "0x902e",
+        "0x1004", "0x1006", "0x100e", "0x101b", "0x9020", "0x9021", "0x9022", "0x9026", "0x9027",
+        "0x902b", "0x902c", "0x902d", "0x902e",
     ] {
         assert!(
             manifest.operations.contains_key(code),
