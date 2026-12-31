@@ -501,26 +501,21 @@ fn wireless_tether_is_wire_confirmed_and_uses_absolute_big3() {
             "PCSS live-view lifecycle op 0x{op:04x} should be available"
         );
     }
-    // Image-transfer triad (wirePCSSShootDownload20260523): standard PTP ops
-    // gated to the wireless-tether image-transfer mode. Enumeration is also
-    // wire-confirmed while shooting/stills live view remains open. No 0x101B on PCSS.
-    for op in [0x1007u16, 0x1008, 0x1009, 0x100a, 0x100b] {
+    // PCSS drains whole objects without leaving stills live view.
+    for mode in ["image-transfer", "shooting/stills"] {
+        for op in [0x1007u16, 0x1008, 0x1009, 0x100a, 0x100b] {
+            assert_eq!(
+                m.operation_available("wireless-tether", mode, op, &any),
+                camera_config::Availability::Available,
+                "op 0x{op:04x} should be available on wireless-tether/{mode}"
+            );
+        }
         assert_eq!(
-            m.operation_available("wireless-tether", "image-transfer", op, &any),
-            camera_config::Availability::Available,
-            "op 0x{op:04x} should be available on wireless-tether/image-transfer"
+            m.operation_available("wireless-tether", mode, 0x101b, &any),
+            camera_config::Availability::WrongConnection,
+            "PCSS does not support GetPartialObject in {mode}"
         );
     }
-    assert_eq!(
-        m.operation_available("wireless-tether", "shooting/stills", 0x1007, &any),
-        camera_config::Availability::Available,
-        "PCSS GetObjectHandles remains available while live view is open"
-    );
-    assert_eq!(
-        m.operation_available("wireless-tether", "image-transfer", 0x101b, &any),
-        camera_config::Availability::WrongConnection,
-        "0x101b GetPartialObject must NOT be authorized on wireless-tether"
-    );
     assert_eq!(
         m.operation_available("wireless-tether", "shooting/stills", 0x1015, &any),
         camera_config::Availability::Available,

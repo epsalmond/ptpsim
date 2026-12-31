@@ -1116,7 +1116,7 @@ modes:
 operations:
   "0x1002": { name: OpenSession,          owner: standard-ptp, connections: [app, wireless-tether], evidence: [wirePCSSShootDownload20260523] }
   "0x1003": { name: CloseSession,         owner: standard-ptp, connections: [app, wireless-tether], evidence: [wirePCSSShootDownload20260523] }
-  # PCSS image-transfer triad (wireless-tether). Hyper-Utility's actual download path,
+  # PCSS drains the queue with stills live view open. Hyper-Utility's download path,
   # wire-confirmed: 0x1007(0xFFFFFFFF, 0) → 0x1008(handle) → 0x100A(handle, optional)
   # → 0x1009(handle) → 0x100B(handle, optional delete). No 0x101B chunking; whole
   # objects only on this connection. Evidence: wirePCSSShootDownload20260523.
@@ -1128,9 +1128,23 @@ operations:
     observedScopes:
       - { connection: wireless-tether, mode: shooting/video, state: open-capture }
     evidence: [wirePCSSShootDownload20260523, docPcssFw251]
-  "0x1008": { name: GetObjectInfo,        owner: standard-ptp, modes: [image-transfer, reserved-photo-receive], connections: [app, wireless-tether], evidence: [docImageTransfer, wireAutoImageTransfer, wirePCSSShootDownload20260523] }
-  "0x100a": { name: GetThumb,             owner: standard-ptp, modes: [image-transfer], connections: [app, wireless-tether], evidence: [docImageTransfer, wirePCSSShootDownload20260523] }
-  "0x100b": { name: DeleteObject,         owner: standard-ptp, modes: [image-transfer], connections: [wireless-tether], evidence: [wirePCSSShootDownload20260523] }
+  "0x1008":
+    name: GetObjectInfo
+    owner: standard-ptp
+    modes: [image-transfer, reserved-photo-receive]
+    modesByConnection:
+      wireless-tether: [shooting/stills, image-transfer, reserved-photo-receive]
+    connections: [app, wireless-tether]
+    evidence: [docImageTransfer, wireAutoImageTransfer, wirePCSSShootDownload20260523]
+  "0x100a":
+    name: GetThumb
+    owner: standard-ptp
+    modes: [image-transfer]
+    modesByConnection:
+      wireless-tether: [shooting/stills, image-transfer]
+    connections: [app, wireless-tether]
+    evidence: [docImageTransfer, wirePCSSShootDownload20260523]
+  "0x100b": { name: DeleteObject,         owner: standard-ptp, modes: [shooting/stills, image-transfer], connections: [wireless-tether], evidence: [wirePCSSShootDownload20260523] }
   # wireAppPostview describes the postview sequence on the app connection only.
   # The default modes list stays stills-only so app shooting/video refuses
   # 0x100E with 0x2005 in the simulator (on real firmware 2.51 hardware in app
@@ -1357,7 +1371,7 @@ operations:
   # filename. Seen 9× in May 1 sdcard_import flows; may be the wireless equivalent
   # of 0x100C SendObjectInfo for settings-checkpoint files. Source: single doc.
   "0x9040": { name: FujiSendObjectInfoDatHypothesis,  owner: fuji-vendor, modes: [image-transfer], connections: [app], evidence: [docFujiPtpPropReference] }
-  "0x1009": { name: GetObject,               owner: standard-ptp, modes: [image-transfer], connections: [wireless-tether], evidence: [wirePCSSShootDownload20260523] }
+  "0x1009": { name: GetObject,               owner: standard-ptp, modes: [shooting/stills, image-transfer], connections: [wireless-tether], evidence: [wirePCSSShootDownload20260523] }
   # PCSS live view polls 0x9018 in both stills and movie mode (docPcssFw251).
   # App live view uses the push socket after 0x101c.
   "0x9018":

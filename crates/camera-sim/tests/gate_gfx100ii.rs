@@ -77,11 +77,13 @@ fn entry_steps(entry: &ModeEntry) -> &[Step] {
     entry.ptp_steps().expect("PTP mode entry")
 }
 
+const FIXTURE_JPEG: &[u8] = b"\xFF\xD8HELLOJPEG\xFF\xD9";
+
 fn engine_with_manifest(manifest: CameraManifest) -> Engine {
     let root = unique_temp_root("ptpsim-gate");
     let dir = root.join("DCIM/100_FUJI");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("DSCF0001.JPG"), b"\xFF\xD8HELLOJPEG\xFF\xD9").unwrap();
+    std::fs::write(dir.join("DSCF0001.JPG"), FIXTURE_JPEG).unwrap();
     let mut store = MediaStore::open(&root).unwrap();
     store.scan().unwrap();
     Engine::new(manifest, store)
@@ -273,10 +275,14 @@ fn standard_object_handles(e: &mut Engine, tid: u32) -> Vec<u32> {
 fn drain_standard_object_queue(e: &mut Engine, first_tid: u32) -> Vec<u32> {
     let handles = standard_object_handles(e, first_tid);
     for (index, handle) in handles.iter().copied().enumerate() {
-        let tid = first_tid + 1 + (index as u32 * 3);
-        assert_ok(&e.on_operation(&req(0x1008, tid, vec![handle]), None));
-        assert!(!data_of(e.on_operation(&req(0x1009, tid + 1, vec![handle]), None)).is_empty());
-        assert_ok(&e.on_operation(&req(0x100b, tid + 2, vec![handle]), None));
+        let tid = first_tid + 1 + (index as u32 * 4);
+        let metadata = data_of(e.on_operation(&req(0x1008, tid, vec![handle]), None));
+        let info = ObjectInfo::decode(&metadata).expect("queued object metadata");
+        assert!(!data_of(e.on_operation(&req(0x100a, tid + 1, vec![handle]), None)).is_empty());
+        let object = data_of(e.on_operation(&req(0x1009, tid + 2, vec![handle]), None));
+        assert_eq!(object.len(), info.object_compressed_size as usize);
+        assert_eq!(object, FIXTURE_JPEG);
+        assert_ok(&e.on_operation(&req(0x100b, tid + 3, vec![handle]), None));
     }
     assert!(standard_object_handles(e, first_tid + 100).is_empty());
     handles
@@ -661,6 +667,8 @@ fn wireless_tether_drains_captured_objects_while_live_view_stays_open() {
         &serde_json::from_value(serde_json::json!({ "phase": "liveView" })).unwrap(),
     )
     .unwrap();
+    write_u16(&mut e, 2, 0xd037, 1);
+    assert_eq!(e.state().active_mode.as_deref(), Some("shooting/stills"));
 
     walk_ptpip_in(
         &mut e,
@@ -676,8 +684,10 @@ fn wireless_tether_drains_captured_objects_while_live_view_stays_open() {
     assert_eq!(shutter_outcome.retry_delays_ms, [100, 100, 100]);
     assert_eq!(e.transfer_queue_stats().standard.unwrap().queued, 1);
 
+    assert_eq!(e.state().active_mode.as_deref(), Some("shooting/stills"));
     let handles = drain_standard_object_queue(&mut e, 20);
     assert_eq!(handles.len(), 1);
+    assert_eq!(e.state().active_mode.as_deref(), Some("shooting/stills"));
     assert_eq!(e.phase(), Phase::Streaming, "drain does not enter a mode");
     walk_ptpip_in(
         &mut e,
@@ -686,6 +696,26 @@ fn wireless_tether_drains_captured_objects_while_live_view_stays_open() {
         Some("wireless-tether"),
     )
     .expect("terminate-first re-arm succeeds after the queue drains");
+}
+
+#[test]
+fn tethered_still_downloads_stay_unavailable_in_movie_and_app_live_view() {
+    let mut movie = engine();
+    movie.bind_connection("wireless-tether");
+    assert_ok(&movie.on_operation(&req(0x1002, 1, vec![1]), None));
+    write_u16(&mut movie, 2, 0xd037, 257);
+    assert_eq!(movie.state().active_mode.as_deref(), Some("shooting/video"));
+    let mut app = app_live_view();
+    for (tid, code) in (4..).zip([0x1008, 0x100a, 0x1009, 0x100b]) {
+        for e in [&mut movie, &mut app] {
+            assert_eq!(
+                response_code(&e.on_operation(&req(code, tid, vec![1]), None)),
+                0x2005,
+                "operation {code:#06x} in {:?}",
+                e.state().active_mode
+            );
+        }
+    }
 }
 
 #[test]

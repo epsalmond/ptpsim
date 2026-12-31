@@ -2220,6 +2220,11 @@ operations:
     modes:
     - image-transfer
     - reserved-photo-receive
+    modesByConnection:
+      wireless-tether:
+      - shooting/stills
+      - image-transfer
+      - reserved-photo-receive
     connections:
     - app
     - wireless-tether
@@ -2264,6 +2269,7 @@ operations:
     handler: null
     property: null
     modes:
+    - shooting/stills
     - image-transfer
     connections:
     - wireless-tether
@@ -2307,6 +2313,10 @@ operations:
     property: null
     modes:
     - image-transfer
+    modesByConnection:
+      wireless-tether:
+      - shooting/stills
+      - image-transfer
     connections:
     - app
     - wireless-tether
@@ -2350,6 +2360,7 @@ operations:
     handler: null
     property: null
     modes:
+    - shooting/stills
     - image-transfer
     connections:
     - wireless-tether

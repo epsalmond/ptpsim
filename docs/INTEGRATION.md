@@ -331,6 +331,11 @@ canonical JSON leaves so foreign bindings do not invent a second value grammar.
 5. **Detect state.** Feed observed prop values to `detect_mode` / `operation_available`
    (the predicate `requires`). You read them off the wire; the engine evaluates.
 
+On the GFX100 II, a `wireless-tether` client can drain the capture queue during
+`shooting/stills` with live view open. Enumerate handles, read object info and
+an optional thumbnail, then download the whole object. Delete the queued object
+after a successful download. This sequence needs no switch to `image-transfer`.
+
 For a camera-initiated transfer, retain the latest values for every returned BLE
 trigger state and act only when its match rule holds. Open the resolved endpoint,
 read the declared count, and execute the returned mode entry. Run the metadata
